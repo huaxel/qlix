@@ -1,0 +1,769 @@
+"""Offline ownership-aware planning; never an executable patch or live approval."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+from .compiler import compile_spec
+from .spec import FrontendSpec, QlikSpecError, parse_spec
+
+
+class PlanningError(QlikSpecError):
+    """Invalid or inconsistent planning input."""
+
+
+def canonical_json(value: Any) -> str:
+    """Canonical JSON for reproducible offline fingerprints and strict comparisons."""
+    try:
+        return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise PlanningError(f"Input is not finite, acyclic JSON: {exc}") from exc
+
+
+def _hash(value: Any) -> str:
+    return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def decode_plan_json(text: str, *, label: str = "input") -> Any:
+    """Decode strict JSON, refusing duplicate keys and non-finite numeric constants."""
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise PlanningError(f"Duplicate JSON key: {key!r}")
+            result[key] = value
+        return result
+
+    def invalid_constant(value: str) -> Any:
+        raise PlanningError(f"Non-finite JSON value: {value}")
+
+    try:
+        value = json.loads(
+            text,
+            object_pairs_hook=unique,
+            parse_constant=invalid_constant,
+        )
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise PlanningError(f"Invalid JSON in {label}: {exc}") from exc
+    canonical_json(value)
+    return value
+
+
+def load_plan_json(path: Path) -> dict[str, Any]:
+    return _mapping(decode_plan_json(path.read_text(encoding="utf-8"), label=str(path)), str(path))
+
+
+def _mapping(value: Any, label: str) -> dict[str, Any]:
+    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
+        raise PlanningError(f"{label} must be a JSON object with string keys.")
+    return value
+
+
+def _list(value: Any, label: str) -> list[Any]:
+    if not isinstance(value, list):
+        raise PlanningError(f"{label} must be a list.")
+    return value
+
+
+def _identifier(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise PlanningError(f"{label} must be a non-empty string.")
+    return value
+
+
+def _bind(value: dict[str, Any], app_id: str, label: str) -> None:
+    if value.get("appId") != app_id:
+        raise PlanningError(f"{label} belongs to a different app (expected {app_id}).")
+
+
+def matches_declared(expected: Any, actual: Any) -> bool:
+    """Allow additive Engine dictionary defaults, never changed values/list membership."""
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and all(
+            key in actual and matches_declared(value, actual[key])
+            for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return (
+            isinstance(actual, list)
+            and len(expected) == len(actual)
+            and all(
+                matches_declared(left, right) for left, right in zip(expected, actual, strict=True)
+            )
+        )
+    if type(expected) in (int, float) and type(actual) in (int, float):
+        canonical_json(actual)  # no NaN/Infinity equivalence
+        return expected == actual
+    return canonical_json(expected) == canonical_json(actual)
+
+
+def _project_owned(declared: Any, observed: Any) -> Any:
+    if isinstance(declared, dict):
+        return {key: _project_owned(value, observed[key]) for key, value in declared.items()}
+    return copy.deepcopy(observed)  # arrays are atomic, including normalized defaults
+
+
+def _matches_stacked_mode_migration(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
+    """Accept the earlier compiler's K mode only for the declared stacked-bar shape."""
+    expected_cube = expected.get("qHyperCubeDef")
+    actual_cube = actual.get("qHyperCubeDef")
+    if not isinstance(expected_cube, dict) or not isinstance(actual_cube, dict):
+        return False
+    if (
+        expected.get("barGrouping") != {"grouping": "stacked"}
+        or actual.get("barGrouping") != {"grouping": "stacked"}
+        or expected_cube.get("qMode") != "S"
+        or actual_cube.get("qMode") != "K"
+    ):
+        return False
+    expected_without_mode = copy.deepcopy(expected)
+    actual_without_mode = copy.deepcopy(actual)
+    del expected_without_mode["qHyperCubeDef"]["qMode"]
+    del actual_without_mode["qHyperCubeDef"]["qMode"]
+    return matches_declared(expected_without_mode, actual_without_mode)
+
+
+def _normalized_target(desired: Any, declared: Any, observed: Any) -> Any:
+    if (
+        isinstance(desired, dict)
+        and isinstance(declared, dict)
+        and isinstance(observed, dict)
+        and _matches_stacked_mode_migration(declared, observed)
+    ):
+        observed = copy.deepcopy(observed)
+        observed["qHyperCubeDef"]["qMode"] = "S"
+    if canonical_json(desired) == canonical_json(declared):
+        return copy.deepcopy(observed)
+    if isinstance(desired, dict) and isinstance(declared, dict) and isinstance(observed, dict):
+        return {
+            key: _normalized_target(value, declared[key], observed[key])
+            if key in declared and key in observed
+            else copy.deepcopy(value)
+            for key, value in desired.items()
+        }
+    return copy.deepcopy(desired)
+
+
+def ownership_baseline(
+    spec: FrontendSpec, app_id: str, observed_properties: dict[str, dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Create an explicit REVIEWED ownership claim, not proof of application/approval.
+
+    Only use the previous specification that a human has verified against the
+    app. A desired specification alone does not establish ownership.
+    """
+    app_id = _identifier(app_id, "app_id")
+    validated = parse_spec(spec.model_dump())
+    result: dict[str, Any] = {"schemaVersion": 1, "appId": app_id, "spec": validated.model_dump()}
+    if observed_properties is not None:
+        canonical_json(observed_properties)
+        declared = _target_index(compile_spec(validated))
+        if set(observed_properties) != set(declared):
+            raise PlanningError("Observed baseline IDs differ from specification IDs.")
+        projected = {}
+        for key, entity in declared.items():
+            actual = observed_properties[key]
+            if not matches_declared(entity["properties"], actual) and not (
+                entity["kind"] == "object"
+                and _matches_stacked_mode_migration(entity["properties"], actual)
+            ):
+                raise PlanningError(f"Observed properties do not match declared target for {key}.")
+            projected[key] = _project_owned(entity["properties"], actual)
+        result["observedProperties"] = projected
+    return result
+
+
+def _entity(kind: str, properties: dict[str, Any], parent: str | None = None) -> dict[str, Any]:
+    info = _mapping(properties.get("qInfo"), "properties.qInfo")
+    object_id = _identifier(info.get("qId"), "properties.qInfo.qId")
+    object_type = _identifier(info.get("qType"), "properties.qInfo.qType")
+    if kind != "object" and object_type != kind:
+        raise PlanningError(f"Object {object_id} has type {object_type}, expected {kind}.")
+    return {"kind": kind, "id": object_id, "sheetId": parent, "properties": properties}
+
+
+def _add(index: dict[str, dict[str, Any]], entity: dict[str, Any]) -> None:
+    key = entity["id"]
+    if key in index:
+        raise PlanningError(f"Duplicate or cross-kind object ID: {key}.")
+    index[key] = entity
+
+
+def _parent(entity: dict[str, Any]) -> str | None:
+    return entity.get("parentId", entity["sheetId"])
+
+
+def _cell_type_matches(cell_type: str, object_type: str) -> bool:
+    """Compare Qlik sheet-cell aliases with the Engine object's qInfo type."""
+
+    def normalize(value: str) -> str:
+        return "".join(char.casefold() for char in value if char.isalnum())
+
+    return normalize(cell_type) == normalize(object_type)
+
+
+def _add_descendants(
+    index: dict[str, dict[str, Any]],
+    children: Any,
+    sheet_id: str | None,
+    parent_id: str,
+    depth: int = 0,
+) -> None:
+    if depth > 100:
+        raise PlanningError("Nested object depth exceeds 100 levels.")
+    for raw in _list(children, "nested children"):
+        child = _mapping(raw, "nested child")
+        if "error" in child:
+            raise PlanningError("Snapshot contains an unreadable nested object.")
+        entity = _entity("object", _mapping(child.get("properties"), "child.properties"), sheet_id)
+        key = entity["id"]
+        if child.get("id") != key or entity["properties"]["qInfo"]["qType"] == "sheet":
+            raise PlanningError("Nested object ID/type is inconsistent.")
+        if "parentId" in child and child["parentId"] != parent_id:
+            raise PlanningError("Nested object parent is inconsistent.")
+        if "type" in child and child["type"] != entity["properties"]["qInfo"]["qType"]:
+            raise PlanningError("Nested object type is inconsistent.")
+        entity["parentId"] = parent_id
+        _add(index, entity)
+        _add_descendants(index, child.get("children", []), sheet_id, key, depth + 1)
+
+
+def _target_index(target: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    index: dict[str, dict[str, Any]] = {}
+    for key, kind in (("masterDimensions", "dimension"), ("masterMeasures", "measure")):
+        for properties in target[key]:
+            _add(index, _entity(kind, properties))
+    for sheet in target["sheets"]:
+        _add(index, _entity("sheet", sheet["properties"]))
+        for child in sheet["children"]:
+            _add(index, _entity("object", child["properties"], sheet["id"]))
+            _add_descendants(index, child.get("children", []), sheet["id"], child["id"])
+    return index
+
+
+def _snapshot_index(
+    snapshot: dict[str, Any],
+    library: dict[str, Any] | None,
+    app_id: str,
+    inspection_conflicts: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, dict[str, Any]], bool]:
+    _bind(snapshot, app_id, "Snapshot")
+    index: dict[str, dict[str, Any]] = {}
+    for raw_sheet in _list(snapshot.get("sheets"), "snapshot.sheets"):
+        sheet = _mapping(raw_sheet, "sheet")
+        if "error" in sheet:
+            raise PlanningError("Snapshot contains an unreadable sheet.")
+        properties = _mapping(sheet.get("properties"), "sheet.properties")
+        entity = _entity("sheet", properties)
+        if sheet.get("id") != entity["id"]:
+            raise PlanningError("Sheet ID differs from properties.qInfo.qId.")
+        _add(index, entity)
+        cells: dict[str, str] = {}
+        for raw_cell in _list(properties.get("cells"), "sheet.properties.cells"):
+            cell = _mapping(raw_cell, "cell")
+            key = _identifier(cell.get("name"), "cell.name")
+            if key in cells:
+                raise PlanningError(f"Duplicate sheet cell: {key}.")
+            cells[key] = _identifier(cell.get("type"), "cell.type")
+        seen: set[str] = set()
+        for raw_child in _list(sheet.get("visualizations"), "sheet.visualizations"):
+            child = _mapping(raw_child, "visualization")
+            if "error" in child:
+                raise PlanningError("Snapshot contains an unreadable visualization.")
+            child_entity = _entity(
+                "object",
+                _mapping(child.get("properties"), "visualization.properties"),
+                entity["id"],
+            )
+            key = child_entity["id"]
+            properties = child_entity["properties"]
+            resolved_type = properties["qInfo"]["qType"]
+            cell_type = cells.get(key)
+            if cell_type is None:
+                raise PlanningError(f"Visualization {key} has no matching sheet cell.")
+            compatible_type = _cell_type_matches(cell_type, resolved_type) or (
+                cell_type == "auto-chart" and properties.get("visualization") == resolved_type
+            )
+            declared_conflict = next(
+                (
+                    conflict
+                    for conflict in inspection_conflicts or []
+                    if conflict["objectId"] == key
+                    and conflict["declaredCellSheetId"] == entity["id"]
+                    and conflict.get("declaredCellType") == cell_type
+                    and conflict.get("observedEngineType") == resolved_type
+                ),
+                None,
+            )
+            compatible_type = compatible_type or declared_conflict is not None
+            if child.get("id") != key or not compatible_type:
+                raise PlanningError(f"Visualization {key} is inconsistent with its cell/ID/type.")
+            if "type" in child and child["type"] != cells[key]:
+                raise PlanningError(f"Visualization {key} has inconsistent declared type.")
+            _add(index, child_entity)
+            _add_descendants(index, child.get("children", []), entity["id"], key)
+            seen.add(key)
+        if set(cells) != seen:
+            raise PlanningError(f"Sheet {entity['id']} cells and visualizations differ.")
+        _add_descendants(index, sheet.get("children", []), entity["id"], entity["id"])
+
+    for raw in _list(snapshot.get("objects", []), "snapshot.objects"):
+        item = _mapping(raw, "orphan object")
+        if "error" in item or item.get("parentId") is not None:
+            raise PlanningError("Orphan object has an error or a parent.")
+        entity = _entity("object", _mapping(item.get("properties"), "object.properties"))
+        if item.get("id") != entity["id"] or entity["properties"]["qInfo"]["qType"] == "sheet":
+            raise PlanningError("Orphan object ID/type is inconsistent.")
+        _add(index, entity)
+        _add_descendants(index, item.get("children", []), None, entity["id"])
+
+    for raw_item in _list(snapshot.get("libraryObjects"), "snapshot.libraryObjects"):
+        item = _mapping(raw_item, "library object")
+        _add_library_item(index, item.get("id"), item)
+
+    if library is None:
+        return index, False
+    _bind(library, app_id, "Full library snapshot")
+    if library.get("masterLibraryComplete") is not True:
+        raise PlanningError("Full library snapshot does not attest complete enumeration.")
+    masters = _mapping(library.get("masters"), "library.masters")
+    full: dict[str, dict[str, Any]] = {}
+    for key, raw_item in masters.items():
+        _add_library_item(full, key, _mapping(raw_item, "full library item"))
+    for key, entity in index.items():
+        if entity["kind"] in {"measure", "dimension"}:
+            if key not in full or canonical_json(full[key]) != canonical_json(entity):
+                raise PlanningError(f"Referenced and full library snapshots disagree for {key}.")
+    for key, entity in full.items():
+        if key in index and index[key]["kind"] not in {"measure", "dimension"}:
+            raise PlanningError(f"Library ID collides with a sheet/visualization: {key}.")
+        index[key] = entity
+    return index, True
+
+
+def _add_library_item(index: dict[str, dict[str, Any]], key: Any, item: dict[str, Any]) -> None:
+    if "error" in item:
+        raise PlanningError(f"Library snapshot contains unreadable item {key}.")
+    kind = _identifier(item.get("type"), "library.type")
+    if kind not in {"dimension", "measure"}:
+        raise PlanningError(f"Unsupported library kind for {key}: {kind}.")
+    entity = _entity(kind, _mapping(item.get("properties"), "library.properties"))
+    if key != entity["id"]:
+        raise PlanningError(f"Library ID differs from properties.qInfo.qId: {key}.")
+    _add(index, entity)
+
+
+def _pointer(path: str, key: str) -> str:
+    return path + "/" + key.replace("~", "~0").replace("/", "~1")
+
+
+def _change(path: str, before: Any, after: Any, bp: bool, ap: bool) -> dict[str, Any]:
+    return {
+        "path": path,
+        "beforePresent": bp,
+        "afterPresent": ap,
+        "before": before if bp else None,
+        "after": after if ap else None,
+    }
+
+
+def _owned_differences(
+    expected: Any, actual: Any, present: bool = True, path: str = ""
+) -> list[dict[str, Any]]:
+    """Compare baseline-owned dictionary leaves; arrays are atomic, missing != null."""
+    if isinstance(expected, dict) and isinstance(actual, dict) and present:
+        differences: list[dict[str, Any]] = []
+        for key in sorted(expected):
+            differences.extend(
+                _owned_differences(
+                    expected[key], actual.get(key), key in actual, _pointer(path, key)
+                )
+            )
+        return differences
+    if not present or canonical_json(expected) != canonical_json(actual):
+        return [_change(path, expected, actual, True, present)]
+    return []
+
+
+def _merge_target(
+    desired: Any, current: Any, previous: Any, cp: bool = True, pp: bool = True, path: str = ""
+) -> tuple[Any, list[dict[str, Any]]]:
+    """Preserve unmanaged siblings and refuse newly-owned incompatible existing values."""
+    if isinstance(desired, dict) and (not cp or isinstance(current, dict)):
+        merged = copy.deepcopy(current) if cp else {}
+        conflicts: list[dict[str, Any]] = []
+        old = previous if pp and isinstance(previous, dict) else {}
+        for key in sorted(desired):
+            merged[key], issues = _merge_target(
+                desired[key],
+                merged.get(key),
+                old.get(key),
+                key in merged,
+                key in old,
+                _pointer(path, key),
+            )
+            conflicts.extend(issues)
+        return merged, conflicts
+    if cp and not pp and canonical_json(current) != canonical_json(desired):
+        return copy.deepcopy(current), [_change(path, current, desired, True, True)]
+    return copy.deepcopy(desired), []
+
+
+def _retire_named_button_target(
+    desired: dict[str, Any], previous: dict[str, Any], merged: dict[str, Any]
+) -> None:
+    """Drop previously owned named-target fields after switching to a relative action."""
+    if desired["qInfo"]["qType"] != "action-button":
+        return
+    target = desired.get("navigation")
+    old = previous.get("navigation")
+    if (
+        isinstance(target, dict)
+        and target.get("action") in ("nextSheet", "prevSheet", "firstSheet", "lastSheet")
+        and isinstance(old, dict)
+        and old.get("action") == "goToSheet"
+    ):
+        for key in ("sheet", "chartId"):
+            if key in old:
+                merged["navigation"].pop(key, None)
+
+
+def _changes(
+    before: Any, after: Any, bp: bool = True, ap: bool = True, path: str = ""
+) -> list[dict[str, Any]]:
+    if bp and ap and isinstance(before, dict) and isinstance(after, dict):
+        result: list[dict[str, Any]] = []
+        for key in sorted(before.keys() | after.keys()):
+            result.extend(
+                _changes(
+                    before.get(key),
+                    after.get(key),
+                    key in before,
+                    key in after,
+                    _pointer(path, key),
+                )
+            )
+        return result
+    if bp != ap or canonical_json(before) != canonical_json(after):
+        return [_change(path, before, after, bp, ap)]
+    return []
+
+
+def _unmanaged_consumers(
+    master_id: str,
+    actual: dict[str, dict[str, Any]],
+    previous: dict[str, dict[str, Any]],
+) -> list[str]:
+    consumers: list[str] = []
+    for key in sorted(actual.keys() - previous.keys()):
+        entity = actual[key]
+        if entity["kind"] != "object":
+            continue
+        cube = entity["properties"].get("qHyperCubeDef")
+        refs = []
+        if cube is not None:
+            cube = _mapping(cube, f"{key}.qHyperCubeDef")
+            for group in ("qDimensions", "qMeasures"):
+                for entry in _list(cube.get(group, []), f"{key}.{group}"):
+                    refs.append(_mapping(entry, "hypercube entry").get("qLibraryId"))
+        listing = entity["properties"].get("qListObjectDef")
+        if listing is not None:
+            refs.append(_mapping(listing, f"{key}.qListObjectDef").get("qLibraryId"))
+        if master_id in refs:
+            consumers.append(key)
+    return consumers
+
+
+def _resolve_baseline(
+    baseline: dict[str, Any] | None,
+    app_id: str,
+    spec: FrontendSpec,
+    desired: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Validate the explicit baseline and return its previously-owned target index.
+
+    ``desired`` is adjusted in place where the baseline observed properties apply.
+    """
+    previous: dict[str, dict[str, Any]] = {}
+    if baseline is not None:
+        baseline = _mapping(baseline, "baseline")
+        if (
+            not {"schemaVersion", "appId", "spec"}.issubset(baseline)
+            or not set(baseline).issubset({"schemaVersion", "appId", "spec", "observedProperties"})
+            or type(baseline["schemaVersion"]) is not int
+            or baseline["schemaVersion"] != 1
+        ):
+            raise PlanningError(
+                "Baseline must contain schemaVersion:1, appId, and previous spec only."
+            )
+        _bind(baseline, app_id, "Baseline")
+        old_spec = parse_spec(_mapping(baseline["spec"], "baseline.spec"))
+        if old_spec.app != spec.app:
+            raise PlanningError("Baseline logical app differs from desired specification.")
+        previous = _target_index(compile_spec(old_spec))
+        if "observedProperties" in baseline:
+            observations = _mapping(baseline["observedProperties"], "observedProperties")
+            verified = ownership_baseline(old_spec, app_id, observations)["observedProperties"]
+            if canonical_json(observations) != canonical_json(verified):
+                raise PlanningError("Observed baseline widens dictionary ownership.")
+            for key, entity in previous.items():
+                if key in desired:
+                    desired[key]["properties"] = _normalized_target(
+                        desired[key]["properties"], entity["properties"], observations[key]
+                    )
+                entity["properties"] = observations[key]
+    return previous
+
+
+def _normalize_inspection_conflicts(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize the snapshot's Engine/sheet ownership conflicts, refusing malformed rows."""
+    inspection_conflicts = _list(
+        snapshot.get("inspectionConflicts", []), "snapshot.inspectionConflicts"
+    )
+    normalized_inspection_conflicts = []
+    seen_conflicts: set[str] = set()
+    for raw_conflict in inspection_conflicts:
+        conflict = _mapping(raw_conflict, "snapshot inspection conflict")
+        if not set(conflict).issubset(
+            {
+                "objectId",
+                "declaredCellSheetId",
+                "observedEngineParentId",
+                "declaredCellType",
+                "observedEngineType",
+            }
+        ):
+            raise PlanningError("Snapshot inspection conflict has unexpected fields.")
+        object_id = _identifier(conflict.get("objectId"), "inspection conflict objectId")
+        sheet_id = _identifier(
+            conflict.get("declaredCellSheetId"), "inspection conflict declaredCellSheetId"
+        )
+        observed_parent = conflict.get("observedEngineParentId")
+        if observed_parent is not None and not isinstance(observed_parent, str):
+            raise PlanningError(
+                "Inspection conflict observedEngineParentId must be a string or null."
+            )
+        declared_type = conflict.get("declaredCellType")
+        observed_type = conflict.get("observedEngineType")
+        if (declared_type is None) != (observed_type is None) or (
+            declared_type is not None
+            and (not isinstance(declared_type, str) or not isinstance(observed_type, str))
+        ):
+            raise PlanningError("Inspection conflict cell types must both be strings or absent.")
+        if object_id in seen_conflicts:
+            raise PlanningError(f"Duplicate inspection ownership conflict: {object_id}.")
+        seen_conflicts.add(object_id)
+        normalized = {
+            "objectId": object_id,
+            "declaredCellSheetId": sheet_id,
+            "observedEngineParentId": observed_parent,
+        }
+        if declared_type is not None:
+            normalized["declaredCellType"] = declared_type
+            normalized["observedEngineType"] = observed_type
+        normalized_inspection_conflicts.append(normalized)
+    return normalized_inspection_conflicts
+
+
+def _plan_entities(
+    desired: dict[str, dict[str, Any]],
+    previous: dict[str, dict[str, Any]],
+    actual: dict[str, Any],
+    complete_library: bool,
+) -> list[dict[str, Any]]:
+    """Plan one entry per desired or previously-owned entity, with its reasons."""
+    entities: list[dict[str, Any]] = []
+    for key in sorted(desired.keys() | previous.keys()):
+        want, old, live = desired.get(key), previous.get(key), actual.get(key)
+        identity = want or old
+        if identity is None:
+            raise PlanningError(f"Missing target/baseline entity for {key}.")
+        item: dict[str, Any] = {k: identity[k] for k in ("id", "kind", "sheetId")}
+        if "parentId" in identity:
+            item["parentId"] = identity["parentId"]
+        item.update(action="conflict", changes=[], reasons=[])
+        if want is None:
+            item["reasons"].append(
+                "previously-owned entity removed from spec; deletion is not supported"
+            )
+        elif live is None:
+            if old is not None:
+                item["reasons"].append("previously-owned entity missing from snapshot (drift)")
+            elif want["kind"] in {"measure", "dimension"} and not complete_library:
+                item["reasons"].append(
+                    "library inventory incomplete; absence cannot be established"
+                )
+            else:
+                item.update(action="create", properties=copy.deepcopy(want["properties"]))
+                item["changes"] = _changes(None, want["properties"], False, True)
+        elif old is None:
+            item["reasons"].append("existing ID is not owned by the explicit baseline")
+        elif (live["kind"], live["sheetId"], _parent(live)) != (
+            want["kind"],
+            want["sheetId"],
+            _parent(want),
+        ):
+            item["reasons"].append("existing ID has a different kind or parent sheet/object")
+        elif {live["properties"]["qInfo"]["qType"], want["properties"]["qInfo"]["qType"]} == {
+            "table",
+            "sn-table",
+        }:
+            item["reasons"].append(
+                "in-place conversion between legacy and native tables is not supported"
+            )
+        else:
+            drift = _owned_differences(old["properties"], live["properties"])
+            if drift:
+                item["reasons"].append("baseline-owned properties changed in snapshot (drift)")
+                item["drift"] = drift
+            else:
+                merged, conflicts = _merge_target(
+                    want["properties"], live["properties"], old["properties"]
+                )
+                if conflicts:
+                    item["reasons"].append(
+                        "desired properties would overwrite previously-unmanaged values"
+                    )
+                    item["collisions"] = conflicts
+                else:
+                    _retire_named_button_target(want["properties"], old["properties"], merged)
+                    changes = _changes(live["properties"], merged)
+                    item.update(action="update" if changes else "noop", changes=changes)
+                    if changes:
+                        item["properties"] = merged
+        if want is not None and want["kind"] == "sheet" and live is not None:
+            desired_children = {k for k, e in desired.items() if e["sheetId"] == key}
+            extra_children = sorted(
+                k for k, e in actual.items() if e["sheetId"] == key and k not in desired_children
+            )
+            if extra_children:
+                item.update(action="conflict")
+                item.pop("properties", None)
+                item["reasons"].append(
+                    "target sheet contains children not declared by desired spec"
+                )
+                item["unmanagedChildren"] = extra_children
+        if want is not None and want["kind"] == "object" and live is not None:
+            declared_children = {k for k, e in desired.items() if _parent(e) == key}
+            extra_children = sorted(
+                k for k, e in actual.items() if _parent(e) == key and k not in declared_children
+            )
+            if extra_children:
+                item.update(action="conflict")
+                item.pop("properties", None)
+                item["reasons"].append("target object contains undeclared children")
+                item["unmanagedChildren"] = extra_children
+        if item["action"] == "update" and item["kind"] in {"measure", "dimension"}:
+            consumers = _unmanaged_consumers(key, actual, previous)
+            if consumers:
+                item.update(action="conflict")
+                item.pop("properties", None)
+                item["reasons"].append("owned master is referenced by unmanaged visualizations")
+                item["referencedBy"] = consumers
+        entities.append(item)
+    return entities
+
+
+def _apply_ancestor_blocks(entities: list[dict[str, Any]]) -> None:
+    """Record, per entity, the conflicting ancestors that block it."""
+    by_id = {item["id"]: item for item in entities}
+    for item in entities:
+        blocked = []
+        seen = {item["id"]}
+        parent = _parent(item)
+        while parent is not None:
+            if parent in seen:
+                raise PlanningError("Cycle in planned ancestor graph.")
+            seen.add(parent)
+            ancestor = by_id.get(parent)
+            if ancestor is None:
+                break
+            if ancestor["action"] == "conflict":
+                blocked.append(parent)
+            parent = _parent(ancestor)
+        if blocked:
+            item["blockedBy"] = blocked
+
+
+def _block_unresolved_conflicts(
+    entities: list[dict[str, Any]], normalized_inspection_conflicts: list[dict[str, Any]]
+) -> None:
+    """Refuse partial writes while an Engine/sheet ownership conflict is unresolved."""
+    if normalized_inspection_conflicts:
+        # The app-wide mutation preflight relies on a complete, unambiguous ownership
+        # graph. Preserve the inventory for review, but do not permit partial writes.
+        for item in entities:
+            if item["action"] in {"create", "update"}:
+                item["action"] = "conflict"
+                item.pop("properties", None)
+                item["reasons"].append(
+                    "unresolved Engine/sheet ownership conflict blocks app-wide changes"
+                )
+
+
+def plan_frontend(
+    spec: FrontendSpec,
+    snapshot: dict[str, Any],
+    *,
+    app_id: str,
+    baseline: dict[str, Any] | None = None,
+    library_snapshot: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return a deterministic offline review plan. No live safety claim or deletion.
+
+    A baseline is explicitly bound to the physical app and previous YAML spec.
+    IDs/prefixes alone NEVER establish ownership. A conflict-free plan still
+    requires complete live enumeration and guards before any future write.
+    """
+    app_id = _identifier(app_id, "app_id")
+    snapshot = _mapping(snapshot, "snapshot")
+    # Validate JSON representations before traversing potentially cyclic input.
+    input_hashes = {
+        "snapshot": _hash(snapshot),
+        "baseline": _hash(baseline),
+        "library": _hash(library_snapshot),
+    }
+    target = compile_spec(spec)
+    desired = _target_index(target)
+    previous = _resolve_baseline(baseline, app_id, spec, desired)
+    if library_snapshot is not None:
+        library_snapshot = _mapping(library_snapshot, "library snapshot")
+    normalized_inspection_conflicts = _normalize_inspection_conflicts(snapshot)
+    actual, complete_library = _snapshot_index(
+        snapshot, library_snapshot, app_id, normalized_inspection_conflicts
+    )
+    entities = _plan_entities(desired, previous, actual, complete_library)
+    _apply_ancestor_blocks(entities)
+    _block_unresolved_conflicts(entities, normalized_inspection_conflicts)
+    conflicts = sum(item["action"] == "conflict" for item in entities)
+    plan: dict[str, Any] = {
+        "schemaVersion": 1,
+        "appId": app_id,
+        "app": spec.app,
+        "status": "conflicts" if conflicts or normalized_inspection_conflicts else "reviewable",
+        "offlineOnly": True,
+        "hashes": {**input_hashes, "target": _hash(target)},
+        "entities": entities,
+        "summary": {
+            action: sum(item["action"] == action for item in entities)
+            for action in ("create", "update", "noop", "conflict")
+        },
+        "unmanaged": [
+            {k: actual[key][k] for k in ("id", "kind", "sheetId", "parentId") if k in actual[key]}
+            for key in sorted(actual.keys() - previous.keys())
+        ],
+        "inspectionConflicts": normalized_inspection_conflicts,
+        "limitations": [
+            "Offline snapshots and ownership claims are not live verification or approval.",
+            "inspect_app enumerates cells, not hidden/non-cell children or every generic object ID.",
+            "Future apply must enumerate live global IDs/children/masters and recheck all preconditions.",
+            "Arrays are atomic ownership units; engine-normalized array defaults may require reconciliation.",
+        ],
+    }
+    plan["planHash"] = _hash(plan)
+    return plan

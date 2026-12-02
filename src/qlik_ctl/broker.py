@@ -1,0 +1,1033 @@
+#!/usr/bin/env python3
+"""Manage local Qlik SSO connections. Only read-only Engine operations are exposed."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import suppress
+from pathlib import Path
+from threading import Timer
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import UUID
+
+MAX_REQUEST_BYTES = 4 * 1024 * 1024
+SESSION_LIMIT_BACKOFF_SECONDS = 300
+BACKENDS = ("playwright", "terminal-browser")
+
+
+def _terminal_browser_executable() -> Path:
+    found = shutil.which("terminal-browser")
+    if not found:
+        raise RuntimeError("terminal-browser executable not found on PATH")
+    path = Path(found).absolute()
+    if not path.is_absolute():
+        raise RuntimeError("terminal-browser executable must be an absolute path")
+    return path
+
+
+def _parse_backend(
+    backend: str | None, browser: str | None, target: str | None
+) -> tuple[str, str | None, str | None]:
+    selected = (backend or os.environ.get("QLIK_BROWSER_BACKEND") or "playwright").strip()
+    if selected not in BACKENDS:
+        raise ValueError(f"unsupported browser backend: {selected!r}")
+    if selected == "playwright":
+        if browser is not None or target is not None:
+            raise ValueError("--browser and --target require --backend terminal-browser")
+        return ("playwright", None, None)
+    if not browser or not target:
+        raise ValueError("--browser and --target are required for --backend terminal-browser")
+    if not re.fullmatch(r"[0-9]+-[0-9]+", browser):
+        raise ValueError("An explicit terminal-browser key is required.")
+    if not re.fullmatch(r"[A-Fa-f0-9]{32}", target):
+        raise ValueError("An explicit browser target ID is required.")
+    return ("terminal-browser", browser, target)
+
+
+def private_dir(path: Path) -> Path:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    s = path.lstat()
+    if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
+        raise ValueError(f"not a private directory: {path}")
+    return path
+
+
+def root() -> Path:
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    return private_dir(
+        Path(base) / "qlik-ctl" if base else Path(tempfile.gettempdir()) / f"qlik-ctl-{os.getuid()}"
+    )
+
+
+def _endpoint_key(url: str) -> str:
+    return hashlib.sha256(url.encode()).hexdigest()[:16]
+
+
+def note_session_limit(url: str) -> None:
+    with suppress(OSError):
+        (root() / f"{_endpoint_key(url)}.session-limit").touch(mode=0o600)
+
+
+def check_session_cooldown(url: str) -> None:
+    marker = root() / f"{_endpoint_key(url)}.session-limit"
+    try:
+        elapsed = time.time() - marker.stat().st_mtime
+    except FileNotFoundError:
+        return
+    remaining = math.ceil(SESSION_LIMIT_BACKOFF_SECONDS - elapsed)
+    if remaining > 0:
+        raise ValueError(
+            f"Engine session-limit cooldown: wait {remaining}s before another sign-in."
+        )
+
+
+def lock_endpoint(url: str) -> int:
+    """Prevent a second local proxy login while this endpoint is leased."""
+    fd = lock(root() / f"{_endpoint_key(url)}.endpoint-lock")
+    try:
+        check_session_cooldown(url)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def checked_name(name: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}", name):
+        raise ValueError("invalid connection name")
+    return name
+
+
+def endpoint(url: str) -> str:
+    p = urlsplit(url)
+    try:
+        port = p.port
+    except ValueError:
+        raise ValueError(
+            "use an HTTPS server/virtual-proxy URL without credentials or parameters"
+        ) from None
+    if (
+        p.scheme != "https"
+        or not p.hostname
+        or any(char.isspace() or ord(char) < 32 for char in url)
+        or (port is not None and not 1 <= port <= 65535)
+        or p.username is not None
+        or p.password is not None
+        or p.query
+        or p.fragment
+        or not re.fullmatch(r"(?:/[A-Za-z0-9_-]+)*/?", p.path)
+    ):
+        raise ValueError("use an HTTPS server/virtual-proxy URL without credentials or parameters")
+    path = p.path.rstrip("/")
+    segments = [s.lower() for s in path.split("/") if s]
+    if segments and (segments[-1] == "hub" or "sense" in segments or "app" in segments):
+        raise ValueError(
+            "use the HTTPS server/virtual-proxy base URL, not a Hub, app, or sheet URL"
+        )
+    host = p.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if port not in (None, 443) else host
+    return "https://" + netloc + path
+
+
+def _first_line(text: object, limit: int = 240) -> str:
+    lines = str(text).splitlines()
+    line = lines[0].strip() if lines else ""
+    return line[: limit - 1] + "…" if len(line) > limit else line
+
+
+def _public_error(exc: Exception) -> str:
+    kind = type(exc).__name__
+    if type(exc) is ValueError:
+        return _first_line(exc) or kind
+    if isinstance(
+        exc, (RuntimeError, PermissionError, FileNotFoundError, TimeoutError)
+    ) or kind in (
+        "QlikEngineError",
+        "QlikSessionLimitError",
+        "QlikApiError",
+        "TimeoutExpired",
+    ):
+        msg = _first_line(exc)
+        return f"{kind}: {msg}" if msg else kind
+    return kind
+
+
+def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
+    name = checked_name(name)
+    sock = root() / (name + ".sock")
+    payload = json.dumps(request, ensure_ascii=False).encode() + b"\n"
+    if len(payload) > MAX_REQUEST_BYTES:
+        raise ValueError("request exceeds the 4 MiB broker message limit")
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(timeout)
+            s.connect(str(sock))
+            s.sendall(payload)
+            with s.makefile("rb") as f:
+                raw = f.readline()
+    except (FileNotFoundError, ConnectionRefusedError):
+        raise ConnectionError(
+            f"no active connection named {name!r}; run qlik-ctl connections"
+        ) from None
+    except TimeoutError:
+        raise TimeoutError(f"timed out waiting for connection {name!r}") from None
+    if not raw:
+        raise ConnectionError(f"connection {name!r} closed without a reply")
+    try:
+        reply = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ValueError(f"invalid reply from connection {name!r}") from None
+    if "error" in reply:
+        raise ValueError(reply["error"])
+    return reply["result"]
+
+
+def lock(path: Path) -> int:
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def wait_for_ready(name: str, status: dict[str, Any], timeout: float) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    pid = status["pid"]
+    while status.get("state") == "signing-in":
+        time.sleep(min(0.25, max(0, deadline - time.monotonic())))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(
+                f"timed out waiting for {name!r} to finish sign-in; check qlik-ctl connections"
+            )
+        status = ask(name, timeout=min(5, remaining), op="status")
+        if status["pid"] != pid:
+            raise ValueError(f"connection {name!r} was replaced during sign-in")
+    if status.get("state") != "ready":
+        reason = status.get("reason")
+        msg = f"connection is {status.get('state')}"
+        if reason:
+            msg += f" ({reason})"
+        raise ValueError(msg)
+    return status
+
+
+DEFAULT_IDLE_TIMEOUT = 1200.0
+
+
+def _parse_idle_timeout(value: float | None) -> float:
+    if value is None:
+        raw = os.environ.get("QLIK_IDLE_TIMEOUT", "").strip()
+        if not raw:
+            return DEFAULT_IDLE_TIMEOUT
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError("QLIK_IDLE_TIMEOUT must be a non-negative number") from None
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("--idle-timeout must be finite and non-negative")
+    return float(value)
+
+
+def start(
+    name: str,
+    url: str,
+    *,
+    wait: bool = False,
+    timeout: float = 300,
+    idle_timeout: float | None = None,
+    backend: str | None = None,
+    browser: str | None = None,
+    target: str | None = None,
+) -> dict[str, Any]:
+    path = root()
+    name = checked_name(name)
+    url = endpoint(url)
+    idle_timeout = _parse_idle_timeout(idle_timeout)
+    backend_name, browser_id, target_id = _parse_backend(backend, browser, target)
+    if backend_name == "terminal-browser":
+        _terminal_browser_executable()
+    lock_path = path / (name + ".lock")
+    fd = None
+    deadline = time.monotonic() + 45
+    while fd is None:
+        try:
+            fd = lock(lock_path)
+        except BlockingIOError:
+            try:
+                status = ask(name, timeout=5, op="status")
+            except ConnectionError:
+                if time.monotonic() >= deadline:
+                    raise ValueError(
+                        "connection is starting or closing; inspect connections"
+                    ) from None
+                time.sleep(0.1)
+                continue
+            if status.get("state") in ("disconnecting", "disconnected"):
+                if time.monotonic() >= deadline:
+                    raise ValueError(
+                        "connection is still disconnecting; inspect connections"
+                    ) from None
+                time.sleep(0.1)
+                continue
+            if status["url"] != url:
+                raise ValueError("name already bound to another endpoint") from None
+            if status.get("backend", "playwright") != backend_name or (
+                backend_name == "terminal-browser"
+                and (status.get("browser"), status.get("target")) != (browser_id, target_id)
+            ):
+                raise ValueError("name already bound to another browser target") from None
+            return wait_for_ready(name, status, timeout) if wait else status
+    try:
+        try:
+            server_fd = lock_endpoint(url)
+        except BlockingIOError:
+            raise ValueError(
+                "endpoint already managed under another name; use connections"
+            ) from None
+        log_path = path / (name + ".log")
+        try:
+            log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            cmd = [
+                sys.executable,
+                "-m",
+                "qlik_ctl.broker",
+                name,
+                url,
+                str(idle_timeout),
+            ]
+            if backend_name == "terminal-browser":
+                assert browser_id is not None and target_id is not None
+                cmd.extend([backend_name, browser_id, target_id])
+            with os.fdopen(log_fd, "wb") as log:
+                child = subprocess.Popen(
+                    cmd,
+                    pass_fds=(fd, server_fd),
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=log,
+                )
+        finally:
+            os.close(server_fd)
+    finally:
+        # Only the broker owns the lease after spawn, even while --wait polls.
+        os.close(fd)
+
+    deadline = time.monotonic() + 45
+    while (remaining := deadline - time.monotonic()) > 0:
+        if child.poll() is not None:
+            raise ValueError(f"broker exited during startup; see private log {log_path}")
+        try:
+            status = ask(name, timeout=min(5, remaining), op="status")
+        except ConnectionError:
+            time.sleep(0.1)
+            continue
+        if status["pid"] != child.pid:
+            raise ValueError(f"connection {name!r} was replaced during startup")
+        return wait_for_ready(name, status, timeout) if wait else status
+    raise ValueError("startup pending; check connections")
+
+
+def disconnect(name: str) -> dict[str, Any]:
+    name = checked_name(name)
+    res = ask(name, timeout=10, op="disconnect")
+    lock_path = root() / (name + ".lock")
+    deadline = time.monotonic() + 20
+    stopped = False
+    while time.monotonic() < deadline:
+        try:
+            fd = lock(lock_path)
+        except BlockingIOError:
+            if "pid" in res:
+                with suppress(ConnectionError, TimeoutError):
+                    if ask(name, timeout=0.25, op="status")["pid"] != res["pid"]:
+                        stopped = True
+                        break
+            time.sleep(0.05)
+            continue
+        os.close(fd)
+        stopped = True
+        break
+    return {**res, "stopped": stopped}
+
+
+def disconnect_all() -> dict[str, Any]:
+    disconnected = []
+    cleaned = []
+    for s in sorted(root().glob("*.sock")):
+        try:
+            name = checked_name(s.stem)
+        except ValueError:
+            continue
+        try:
+            disconnected.append(disconnect(name))
+        except ConnectionError:
+            lock_path = root() / (name + ".lock")
+            try:
+                fd = lock(lock_path)
+            except BlockingIOError:
+                continue
+            try:
+                s.unlink(missing_ok=True)
+                cleaned.append(name)
+            finally:
+                os.close(fd)
+    return {"disconnected": disconnected, "cleaned": cleaned}
+
+
+def reconnect(
+    name: str,
+    *,
+    url: str | None = None,
+    wait: bool = False,
+    timeout: float = 300,
+    idle_timeout: float | None = None,
+    backend: str | None = None,
+    browser: str | None = None,
+    target: str | None = None,
+) -> dict[str, Any]:
+    name = checked_name(name)
+    existing = None
+    try:
+        existing = ask(name, timeout=5, op="status")
+    except ConnectionError:
+        if not url:
+            raise ValueError(
+                f"no active connection named {name!r}; supply --url or run qlik-ctl connect"
+            ) from None
+    if url is None and existing is None:
+        raise ValueError("a connection URL is required")
+    target_url = endpoint(url) if url else existing["url"] if existing else ""
+    check_session_cooldown(target_url)
+    if idle_timeout is None and existing is not None:
+        prev = existing.get("idle_timeout")
+        idle_timeout = 0.0 if prev is None else prev
+    if backend is None and existing is not None:
+        backend = existing.get("backend", "playwright")
+    if backend == "terminal-browser" and existing is not None:
+        if browser is None:
+            browser = existing.get("browser")
+        if target is None:
+            target = existing.get("target")
+    if existing is not None:
+        res = disconnect(name)
+        if not res.get("stopped"):
+            raise ValueError(f"connection {name!r} did not stop cleanly")
+    return start(
+        name,
+        target_url,
+        wait=wait,
+        timeout=timeout,
+        idle_timeout=idle_timeout,
+        backend=backend,
+        browser=browser,
+        target=target,
+    )
+
+
+async def browser_environment() -> None:
+
+    # Downloaded Playwright Chromium is not Nix-patched. Derive a coherent
+    # library set (never glob arbitrary /nix/store versions or architectures).
+    if Path("/etc/NIXOS").exists() and not os.getenv("LD_LIBRARY_PATH"):
+        expr = """let p = import <nixpkgs> {}; in p.lib.makeLibraryPath (with p; [
+          glib nss nspr at-spi2-core dbus cups expat libxcb libxkbcommon alsa-lib
+          libgbm libx11 libxext cairo pango systemd libxcomposite libxdamage
+          libxfixes libxrandr libglvnd sqlite ])"""
+        proc = await asyncio.create_subprocess_exec(
+            "nix",
+            "eval",
+            "--raw",
+            "--impure",
+            "--expr",
+            expr,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        output = asyncio.create_task(proc.communicate())
+        try:
+            stdout, _ = await asyncio.wait_for(asyncio.shield(output), 60)
+        except (TimeoutError, asyncio.CancelledError):
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await output
+            raise
+        if proc.returncode != 0:
+            raise RuntimeError(f"Nix Chromium library lookup failed (exit {proc.returncode})")
+        os.environ["LD_LIBRARY_PATH"] = stdout.decode().strip()
+
+
+async def serve(
+    name: str,
+    url: str,
+    idle_timeout_text: str,
+    shutdown_deadline: Timer,
+    *,
+    backend: str = "playwright",
+    browser: str | None = None,
+    target: str | None = None,
+) -> None:
+    backend, browser, target = _parse_backend(backend, browser, target)
+    idle_timeout = _parse_idle_timeout(float(idle_timeout_text))
+    sock_path = root() / (name + ".sock")
+    log_path = root() / (name + ".log")
+    sock_path.unlink(missing_ok=True)  # parent owns exclusive lease
+    key = _endpoint_key(url)
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    os.environ["QLIK_BROWSER_PROFILE"] = str(
+        private_dir(private_dir(state_home / "qlik-ctl") / key)
+    )
+    started_at = time.time()
+    last_used_at = started_at
+    last_used_mono = time.monotonic()
+    state: dict[str, Any] = {
+        "name": name,
+        "url": url,
+        "pid": os.getpid(),
+        "state": "signing-in",
+        "backend": backend,
+    }
+    if backend == "terminal-browser":
+        state["browser"] = browser
+        state["target"] = target
+    selected: dict[str, str] = {}
+    stop = asyncio.Event()
+    release_browser = asyncio.Event()
+    serial = asyncio.Lock()
+    page: Any = None
+    engine: Any = None
+    engine_route: str | None = None
+    document: Any = None
+    socket_opens = 0
+    active_operation: asyncio.Task[Any] | None = None
+    waiting_for_stop = False
+
+    def touch() -> None:
+        nonlocal last_used_at, last_used_mono
+        last_used_at = time.time()
+        last_used_mono = time.monotonic()
+
+    def request_stop() -> None:
+        if stop.is_set():
+            return
+        if state["state"] != "disconnected":
+            state["state"] = "disconnecting"
+        shutdown_deadline.start()
+        stop.set()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with suppress(NotImplementedError):
+            loop.add_signal_handler(sig, request_stop)
+
+    async def close_engine() -> None:
+        nonlocal engine, engine_route, document
+        previous = engine
+        engine, engine_route, document = None, None, None
+        if previous is not None:
+            await previous.close()
+
+    async def open_engine(route: str, *, transient: bool) -> Any:
+        nonlocal engine, engine_route, socket_opens
+        if transient or route != engine_route:
+            await close_engine()
+        if engine is None:
+            from qlik_ctl.engine.client import BrowserEngineTransport, EngineSession
+
+            new = EngineSession(
+                BrowserEngineTransport(page, rpc_timeout_ms=30000),
+                "wss://" + url[8:] + "/app/" + route,
+            )
+            await new.connect()
+            engine, engine_route = new, route
+            socket_opens += 1
+        return engine
+
+    async def perform(req: dict[str, Any]) -> Any:
+        nonlocal document
+        op = req["op"]
+        ctx = req.get("context")
+        if ctx is not None and not isinstance(ctx, str):
+            raise ValueError("context must be a string")
+        if op not in (
+            "apps",
+            "use",
+            "sheets",
+            "fields",
+            "inspect",
+            "script_hash",
+            "script_plan_basis",
+            "check_script",
+            "check_frontend",
+            "qrs_apps",
+            "qrs_masters",
+        ):
+            raise ValueError("unknown operation")
+        if op in {"check_script", "check_frontend"} and not isinstance(req.get("text"), str):
+            raise ValueError("missing check input")
+        if op == "qrs_apps":
+            from qlik_ctl.engine.qrs import list_apps
+
+            return await list_apps(page, url)
+        needs_app = op not in {"apps", "check_script"}
+        if op == "use" and not (ctx and ctx.strip()):
+            raise ValueError("context is required")
+        target = req.get("app") or (selected.get(ctx) if ctx else None)
+        if needs_app and not isinstance(target, str):
+            raise ValueError("no app selected in this context; use --app or qlik-ctl use")
+        app = str(UUID(target)) if needs_app else ""
+        route = app or "engineData"
+        seeds: list[str] = []
+        if op == "check_script":
+            anchor = req.get("anchor")
+            if anchor is not None:
+                if not isinstance(anchor, str):
+                    raise ValueError("anchor app must be a UUID")
+                route = str(UUID(anchor))
+            seeds = req.get("seed_zero", [])
+            if not isinstance(seeds, list) or not all(isinstance(name, str) for name in seeds):
+                raise ValueError("syntax-only variable names must be an array of strings")
+        session = await open_engine(route, transient=op == "check_script")
+        try:
+            if op == "check_script":
+                from qlik_ctl.checks import check_script
+
+                return await check_script(session, req["text"], seed_zero=tuple(seeds))
+            if op == "apps":
+                rows = (await session.rpc(-1, "GetDocList")).get("qDocList") or []
+                apps = [
+                    {"id": r["qDocId"], "name": r.get("qTitle") or r.get("qDocName")} for r in rows
+                ]
+                return sorted(apps, key=lambda r: ((r["name"] or "").lower(), r["id"]))
+            if document is None:
+                document = await session.open_doc(app)
+            doc = document
+            if op == "qrs_masters":
+                from qlik_ctl.engine.qrs import snapshot_masters
+
+                return await snapshot_masters(page, url, doc)
+            if op == "check_frontend":
+                from qlik_ctl.checks import check_frontend
+
+                return await check_frontend(doc, req["text"])
+            if op == "use" and ctx is not None:
+                selected[ctx] = app
+                return {"context": ctx, "app": app}
+            if op == "inspect":
+                from qlik_ctl.dsl.runtime import capture_live, inspection_documents
+
+                state = await capture_live(doc)
+                snapshot, library = inspection_documents(state, app)
+                return {"snapshot": snapshot, "library": library}
+            if op in {"script_hash", "script_plan_basis"}:
+                from qlik_ctl.engine.load_script import get_script
+
+                script = await get_script(session, doc.handle)
+                digest = {"appId": app, "sha256": hashlib.sha256(script.encode()).hexdigest()}
+                if op == "script_plan_basis":
+                    digest["endpoint"] = url
+                return digest
+            if op == "fields":
+                result = await session.rpc(doc.handle, "GetTablesAndKeys", [{}, {}, 0, True, False])
+                return sorted(
+                    {
+                        f["qName"]
+                        for t in (result.get("qtr") or [])
+                        for f in (t.get("qFields") or [])
+                    }
+                )
+            rows = (
+                await session.rpc(
+                    doc.handle,
+                    "GetObjects",
+                    [{"qTypes": ["sheet"], "qIncludeSessionObjects": False}],
+                )
+            ).get("qList") or []
+            return [
+                {"id": r["qInfo"]["qId"], "title": (r.get("qMeta") or {}).get("title")}
+                for r in rows
+            ]
+        except BaseException:
+            # Never replay failed calls; discard their handles before the next request.
+            with suppress(Exception, asyncio.CancelledError):
+                await close_engine()
+            raise
+        finally:
+            if op == "check_script":
+                await close_engine()
+
+    async def dispatch(req: Any) -> Any:
+        nonlocal active_operation
+        if not isinstance(req, dict) or not isinstance(req.get("op"), str):
+            raise ValueError("invalid request")
+        op = req["op"]
+        if op == "status":
+            return {
+                **state,
+                "contexts": dict(selected),
+                "engine_socket_opens": socket_opens,
+                "engine_session_cached": engine is not None,
+                "started_at": round(started_at, 1),
+                "last_used_at": round(last_used_at, 1),
+                "idle_seconds": round(max(0.0, time.monotonic() - last_used_mono), 1),
+                "idle_timeout": idle_timeout or None,
+            }
+        if op == "disconnect":
+            request_stop()
+            return {"disconnecting": name, "pid": state["pid"]}
+        if stop.is_set():
+            raise ValueError("connection is " + state["state"])
+        async with serial:
+            if state["state"] != "ready":
+                raise ValueError("connection is " + state["state"])
+            touch()
+            active_operation = asyncio.create_task(perform(req))
+            try:
+                return await active_operation
+            except asyncio.CancelledError:
+                if stop.is_set() and active_operation.cancelled():
+                    raise ValueError("operation cancelled during broker shutdown") from None
+                raise
+            except Exception as exc:
+                if type(exc).__name__ == "QlikSessionLimitError" and not stop.is_set():
+                    state["state"] = "session-limit"  # no automatic retry
+                    note_session_limit(url)
+                    release_browser.set()
+                elif type(exc).__name__ == "TerminalPageUnavailableError" and not stop.is_set():
+                    state.update(state="disconnected", reason="terminal-browser target unavailable")
+                    request_stop()
+                raise
+            finally:
+                active_operation = None
+                touch()
+
+    async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            try:
+                raw = await asyncio.wait_for(reader.readline(), 5)
+                if not raw:
+                    return
+                reply = {"result": await dispatch(json.loads(raw))}
+            except Exception as exc:
+                reply = {"error": _public_error(exc)}
+            writer.write(json.dumps(reply).encode() + b"\n")
+            await writer.drain()
+        except OSError:
+            pass
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+
+    async def _hold_ready_session() -> None:
+        nonlocal waiting_for_stop
+        state["state"] = "ready"
+        touch()
+        waiting_for_stop = True
+        stop_waiter = asyncio.create_task(stop.wait())
+        release_waiter = asyncio.create_task(release_browser.wait())
+        try:
+            _, pending_waiters = await asyncio.wait(
+                (stop_waiter, release_waiter),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for waiter in pending_waiters:
+                waiter.cancel()
+            await asyncio.gather(*pending_waiters, return_exceptions=True)
+        finally:
+            stop_waiter.cancel()
+            release_waiter.cancel()
+        # Let the active Engine operation close its session before proxy
+        # logout. If it stalls, cancel it and give cleanup a short grace.
+        if (operation := active_operation) is not None:
+            _, pending = await asyncio.wait((operation,), timeout=5)
+            if pending:
+                operation.cancel()
+                await asyncio.wait((operation,), timeout=2)
+        await close_engine()
+
+    async def login() -> None:
+        nonlocal page, waiting_for_stop
+        try:
+            if backend == "terminal-browser":
+                from qlik_ctl.engine.terminal_page import TerminalPage
+
+                assert browser is not None and target is not None
+                page = TerminalPage(_terminal_browser_executable(), browser, target, url)
+                await page.evaluate("() => location.origin")
+                await _hold_ready_session()
+            else:
+                from qlik_ctl.engine.client import browser_page
+
+                try:
+                    import playwright.async_api  # noqa: F401
+                except ModuleNotFoundError as exc:
+                    if exc.name != "playwright":
+                        raise
+                    raise RuntimeError("install qlik-ctl[browser] for live commands") from None
+                await browser_environment()
+                async with browser_page(url) as page:
+
+                    def on_close(*_args: Any) -> None:
+                        if not stop.is_set() and not release_browser.is_set():
+                            state.update(state="disconnected", reason="browser closed")
+                            request_stop()
+
+                    if hasattr(page, "on"):
+                        with suppress(Exception):
+                            page.on("close", on_close)
+                    await _hold_ready_session()
+            page = None
+            if not stop.is_set():
+                await stop.wait()
+        except Exception as exc:
+            if stop.is_set():
+                print(f"Qlik browser cleanup failed: {_public_error(exc)}", file=sys.stderr)
+                return
+            state.update(state="sign-in-failed", reason=_public_error(exc))
+            waiting_for_stop = True
+            await stop.wait()
+
+    async def idle_watchdog() -> None:
+        if idle_timeout <= 0:
+            return
+        while not stop.is_set():
+            if state["state"] == "signing-in" or active_operation is not None:
+                step = min(1.0, idle_timeout)
+            else:
+                remaining = idle_timeout - (time.monotonic() - last_used_mono)
+                if remaining <= 0:
+                    state["reason"] = "idle timeout"
+                    request_stop()
+                    return
+                step = min(remaining, 1.0)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=step)
+
+    server = await asyncio.start_unix_server(
+        handler, path=str(sock_path), limit=MAX_REQUEST_BYTES - 1
+    )
+    task = asyncio.create_task(login())
+    watchdog = asyncio.create_task(idle_watchdog())
+    try:
+        async with server:
+            await stop.wait()
+            if not waiting_for_stop:
+                task.cancel()
+            watchdog.cancel()
+            await asyncio.gather(task, watchdog, return_exceptions=True)
+    finally:
+        server.close()
+        with suppress(TimeoutError):
+            await asyncio.wait_for(server.wait_closed(), timeout=5)
+        sock_path.unlink(missing_ok=True)
+        with suppress(OSError):
+            if log_path.exists() and log_path.stat().st_size == 0:
+                log_path.unlink(missing_ok=True)
+
+
+def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    def _add_backend_args(cmd: argparse.ArgumentParser) -> None:
+        cmd.add_argument(
+            "--backend",
+            choices=BACKENDS,
+            default=None,
+            help="browser backend (default: playwright, or QLIK_BROWSER_BACKEND)",
+        )
+        cmd.add_argument(
+            "--browser",
+            default=None,
+            help="terminal-browser key (e.g. 123-1) when --backend terminal-browser",
+        )
+        cmd.add_argument(
+            "--target",
+            default=None,
+            help="terminal-browser CDP target ID when --backend terminal-browser",
+        )
+
+    a = sub.add_parser("connect")
+    a.add_argument("name")
+    a.add_argument("--url", required=True)
+    a.add_argument(
+        "--wait",
+        action="store_true",
+        help="wait until sign-in completes and the connection is ready",
+    )
+    a.add_argument(
+        "--timeout",
+        type=float,
+        default=300,
+        help="seconds to wait with --wait (default: 300)",
+    )
+    a.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=None,
+        help="seconds of inactivity before auto-logout (default: 1200, 0 disables)",
+    )
+    _add_backend_args(a)
+    r = sub.add_parser("reconnect")
+    r.add_argument("name")
+    r.add_argument("--url", help="override endpoint URL (defaults to current connection URL)")
+    r.add_argument(
+        "--wait",
+        action="store_true",
+        help="wait until sign-in completes and the connection is ready",
+    )
+    r.add_argument(
+        "--timeout",
+        type=float,
+        default=300,
+        help="seconds to wait with --wait (default: 300)",
+    )
+    r.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=None,
+        help="seconds of inactivity before auto-logout (0 disables)",
+    )
+    _add_backend_args(r)
+    sub.add_parser("connections")
+    d = sub.add_parser("disconnect")
+    d.add_argument("name", nargs="?")
+    d.add_argument(
+        "--all",
+        action="store_true",
+        help="disconnect all active connections and clean up stale sockets",
+    )
+    for op in ("apps", "use", "sheets", "fields"):
+        a = sub.add_parser(op)
+        a.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
+        if op == "apps":
+            a.add_argument("--source", choices=("engine", "qrs"), default="engine")
+        if op == "use":
+            a.add_argument("app", type=UUID)
+        if op in ("sheets", "fields"):
+            a.add_argument("--app", type=UUID)
+        if op != "apps":
+            a.add_argument("--context", default=os.getenv("QLIK_CONTEXT"))
+
+
+def connections() -> list[dict[str, Any]]:
+    rows = []
+    for path in sorted(root().glob("*.sock")):
+        try:
+            checked_name(path.stem)
+        except ValueError:
+            continue
+        try:
+            rows.append(ask(path.stem, timeout=5, op="status"))
+        except ConnectionError:
+            continue
+        except TimeoutError:
+            rows.append({"name": path.stem, "state": "unresponsive"})
+    return rows
+
+
+def run_command(args: argparse.Namespace) -> Any:
+    op = args.op
+    if op == "connect":
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            raise ValueError("--timeout must be finite and positive")
+        return start(
+            args.name,
+            args.url,
+            wait=args.wait,
+            timeout=args.timeout,
+            idle_timeout=args.idle_timeout,
+            backend=args.backend,
+            browser=args.browser,
+            target=args.target,
+        )
+    if op == "reconnect":
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            raise ValueError("--timeout must be finite and positive")
+        return reconnect(
+            args.name,
+            url=args.url,
+            wait=args.wait,
+            timeout=args.timeout,
+            idle_timeout=args.idle_timeout,
+            backend=args.backend,
+            browser=args.browser,
+            target=args.target,
+        )
+    if op == "connections":
+        return connections()
+    if op == "disconnect":
+        if args.all and args.name:
+            raise ValueError("pass either a connection name or --all, not both")
+        if args.all:
+            return disconnect_all()
+        if not args.name:
+            raise ValueError("connection name is required (or pass --all)")
+        return disconnect(args.name)
+    app = str(args.app) if getattr(args, "app", None) else None
+    ctx = getattr(args, "context", None)
+    if isinstance(ctx, str):
+        ctx = ctx.strip() or None
+    if not ctx and op != "apps" and (op == "use" or not app):
+        try:
+            ctx = os.ttyname(sys.stdin.fileno())
+        except OSError:
+            if op == "use":
+                raise ValueError(
+                    "noninteractive: supply a unique --context (or set QLIK_CONTEXT)"
+                ) from None
+            raise ValueError(
+                "noninteractive: supply --app or a unique --context (or set QLIK_CONTEXT)"
+            ) from None
+    if op == "apps" and args.source == "qrs":
+        op = "qrs_apps"
+    return ask(args.connection, op=op, context=ctx, app=app)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if len(sys.argv) in (4, 7):
+        # Keep the deadline armed through asyncio.run's own task cancellation.
+        # It must expire before the client's 20-second lease wait.
+        # No I/O in the fallback. Closing the Playwright pipe hands Chromium
+        # shutdown to its driver; leave all browser profile locks untouched.
+        shutdown_deadline = Timer(15, os._exit, args=(1,))
+        shutdown_deadline.daemon = True
+        try:
+            name, url, timeout = sys.argv[1:4]
+            backend_arg = sys.argv[4] if len(sys.argv) == 7 else "playwright"
+            browser_arg = sys.argv[5] if len(sys.argv) == 7 else None
+            target_arg = sys.argv[6] if len(sys.argv) == 7 else None
+            asyncio.run(
+                serve(
+                    checked_name(name),
+                    endpoint(url),
+                    timeout,
+                    shutdown_deadline,
+                    backend=backend_arg,
+                    browser=browser_arg,
+                    target=target_arg,
+                )
+            )
+        finally:
+            shutdown_deadline.cancel()
+    else:
+        raise SystemExit("internal broker entry point; use qlik-ctl")

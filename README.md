@@ -1,0 +1,89 @@
+# qlik-ctl
+
+A standalone CLI and Python library for the Qlik Sense Engine API (QIX) and a declarative frontend YAML DSL. No Project Atom checkout, Dotfiles install, or organization-specific endpoint is required.
+
+## Install a local build
+
+Requires Python 3.12+ on Unix. This is a private alpha; it has not been published to PyPI.
+
+```sh
+uv build
+uv tool install 'qlik-ctl[browser]' --find-links ./dist
+uv tool run --from 'qlik-ctl[browser]' --find-links ./dist playwright install chromium
+```
+
+The `browser` extra is only needed for live commands. Chromium needs its platform libraries and a graphical display for interactive sign-in. The existing browser profile can be reused with `QLIK_HEADLESS=1` if sign-in does not require interaction.
+
+## Connect and inspect
+
+```sh
+qlik-ctl connect default --url https://qlik.example.com/proxy --wait
+qlik-ctl connections
+qlik-ctl apps
+qlik-ctl apps --source qrs
+qlik-ctl masters --app "$APP_ID" --output ./masters.json
+qlik-ctl sheets --app "$APP_ID"
+qlik-ctl fields --app "$APP_ID"
+qlik-ctl inspect --app "$APP_ID" --output-dir ./inspection
+qlik-ctl script-hash --app "$APP_ID"
+qlik-ctl disconnect default
+```
+
+The Unix broker owns the browser and serializes Engine calls. It keeps SSO alive across CLI invocations until explicit disconnect or idle timeout (20 minutes by default). Repeated metadata commands for the same app reuse its Engine socket and document handle. Switching apps or running a transient syntax check first closes the old socket; a syntax-check socket is not retained. Failed operations are not replayed. `connections` reports `engine_socket_opens` (successful opens for that broker) and `engine_session_cached` (a retained session, not a liveness probe). Disconnect affects all users of that named local connection. Use `--connection NAME` on inspection commands or set `QLIK_CONNECTION`. `use UUID --context NAME` remembers an app for `sheets` and `fields` for the lifetime of the broker. The broker and interactive apply commands take the same local endpoint lease: a second one cannot start until the first is closed. Engine handshakes do not retry automatically. A suspected session-limit refusal releases the browser, leaves `session-limit` visible, and blocks a fresh sign-in to that endpoint on this host for five minutes—even after disconnect or under another connection name. This is a local cooldown, not confirmation that Qlik freed an upstream slot; wait longer if your proxy requires it. Other clients and hosts do not share the lease. `connections` reports local broker status, not Engine health. `apps` defaults to Engine `GetDocList`; `--source qrs` uses the session's configured QRS access without opening an Engine socket. `masters` compares the QRS master inventory against QIX and refuses to write a file if they disagree. Use `inspect` for Engine-only inspection.
+
+`inspect` captures app structure and master definitions, not data pages, in a new private directory. Treat definitions, field names, and embedded literals as sensitive. `script-hash` returns a SHA-256 digest, not live script contents. `qlik-ctl script check candidate.qvs` uses a transient Engine app; it does not reload, save, or open a persistent app. Use `--anchor-app UUID` if the proxy needs an app route and repeat `--seed-zero NAME` for parser defaults that a reload would otherwise assign. It reports a digest and error count, not raw Engine diagnostics. Broker requests are capped at 4 MiB including JSON encoding. The broker does not expose arbitrary RPC, export rows, or write persistent apps. The low-level `qlik_ctl.engine.client` library exposes Engine session/RPC methods to Python callers; do not assume those methods are read-only.
+
+To prepare a load-script candidate offline from a reviewed JSON manifest:
+
+```sh
+qlik-ctl script patch original.qvs --manifest changes.json --output candidate.qvs
+```
+
+The manifest has a `changes` array with `name`, `before`, and `after` strings. Each `before` must occur exactly once in the original; overlapping edits are refused. The command writes a new owner-only file and prints source and candidate hashes, not script contents. This prepares a candidate; it does not connect, validate, or deploy it.
+
+To compare that candidate with the current live script without sending its contents to Qlik:
+
+```sh
+qlik-ctl script plan candidate.qvs --connection work --app "$APP_ID" --output script-plan.json
+```
+
+To review the text as well, run `qlik-ctl script diff before.qvs candidate.qvs --output review.diff` on two local files. The diff is private and the JSON summary contains only hashes, a change flag, and the output path. Compare those hashes to the live plan before treating the diff as evidence for that plan.
+
+The private plan binds the endpoint and app ID to the live and candidate SHA-256 digests. `noop` means the UTF-8 bytes match exactly; line-ending differences count as changes. The plan does not check syntax, authorize deployment, reload, or save.
+
+`qlik-ctl script apply candidate.qvs --review-plan script-plan.json` rehearses offline. Saving requires `--apply --confirm-plan HASH --base-url URL --artifacts-dir EXISTING_DIR`, an exact candidate and target match, a transient syntax check, and a fresh live script comparison. It backs up the old script privately, journals attempts, and reopens the app to verify the script after saving. It does **not** reload, verify the data model, or roll back automatically. This path is covered by fake Engine tests; do not treat it as live acceptance.
+
+## Frontend DSL
+
+```sh
+qlik-ctl dsl schema > frontend.schema.json
+qlik-ctl dsl compile examples/synthetic-smoke.yaml --check
+qlik-ctl dsl compile examples/synthetic-smoke.yaml > compiled.json
+qlik-ctl dsl validate-fields spec.yaml inspection/app.json
+qlik-ctl dsl validate-expressions spec.yaml --app "$APP_ID"
+qlik-ctl dsl ui-manifest spec.yaml acceptance.yaml --app "$APP_ID" \
+  --base-url https://qlik.example.com/proxy --output acceptance.json
+qlik-ctl dsl plan spec.yaml --app "$APP_ID" --snapshot inspection/app.json \
+  --library inspection/library.json > review.json
+qlik-ctl dsl apply spec.yaml --app "$APP_ID" --snapshot inspection/app.json \
+  --library inspection/library.json --review-plan review.json
+```
+
+Compilation, field auditing, UI manifest generation, planning, and apply preview are offline. `validate-expressions` uses the named broker for metadata-only checks of expressions, fields, variables, and bookmarks. Use `qlik-ctl dsl ui-schema` to export the acceptance suite schema. To run a compiled manifest, use `qlik-ctl dsl ui-run manifest.json --driver /path/to/trusted-driver.mjs --output report.json` (requires Node.js).
+
+The driver is executable local code, not a downloaded manifest dependency. It exports `async withTab({baseUrl, appId}, run)`, supplies an authenticated tab on the intended disposable app's sheet, awaits `run(tab)` once, and owns cleanup. The tab must expose `playwright`, `goto`, `reload`, `getAXState`, and `dev.logs` as used by the packaged runner. Keep driver stdout clear. The CLI writes a new private report and exits nonzero on assertion failure. It does not open a browser, start SSO, or manage Qlik slots on the driver's behalf; use a driver that reuses the authorized browser session. This integration is tested offline, not live.
+
+`dsl apply` defaults to an offline rehearsal against the exact reviewed plan. Only `--apply --confirm-plan HASH --base-url URL --artifacts-dir DIR` enables persistent writes. The endpoint must be the one reviewed by the operator: the plan binds the app ID, not the server. Live apply uses its own browser session, not the read-only broker. Coordinate with other users before ending a shared connection; do not run duplicate sign-ins or concurrent writers. The runtime checks for live drift, journals before mutation, saves and verifies, and writes a new ownership baseline; it does not provide automatic rollback. Start on a disposable app.
+
+Direct certificate/API-key transports and administrative QRS lifecycle commands are not implemented. The Python-only `qlik_ctl.engine.reload.reload_open_document` configures and monitors a full reload on a caller-owned, dedicated Engine session; it does not save, cancel, or retry. It requires positive Engine success, terminal progress, and no reported reload or indexing errors. Qlik documents that `GetProgress(0)` provides reduced information, so missing terminal evidence fails closed. A reload can already have written shared outputs even if no app save occurs. The caller must handle authorization, backups, domain checks, recovery, and saving. The existing transient-only monitor remains separate and can request cancellation of its owned temporary reload.
+
+## Consumer cutover
+
+`qlik-ctl` owns generic connection, Engine/QRS client, and frontend delivery code. Atom keeps deployment URLs and app bindings, QVS/DSL assets, and domain validation. Dotfiles keeps installation and shell/Rex wiring plus personal defaults, not a second broker. Dotfiles retired its implementation after a live two-terminal SSO and metadata smoke test; installation consumes a verified wheel. Atom still has its original implementation until a pinned build is available for reproducible installation and its caller migration is complete. Do not replace either with an absolute checkout path. See [the capability crosswalk](CAPABILITIES.md) for what has moved and how it compares with Qlik's tools, and [the cutover checklist](CUTOVER.md) for switching consumers.
+
+## Provenance and release gate
+
+- Connection broker and lifecycle test patterns: Dotfiles `bin/qlik` and `scripts/tests/qlik-cli.test.py` from the local worktree based on `8a15e10` (including uncommitted broker lifecycle changes).
+- Engine client, browser auth, frontend DSL and examples: Project Atom `qlik/tools/`, `python/libs/core/qlik_frontend/`, and `qlik/specs/` at `96805840f` (local extraction). Domain-specific operations and production fixtures are not part of this package.
+- License: [MIT](LICENSE), selected by the owner of the extracted code. `qlik-ctl` is an independent project, not an official Qlik product.
+- Before a PyPI upload: verify the exact release artifacts, confirm package-name acceptance and branding, and get explicit release approval. Browser SSO and read-only inventory were smoke-tested on one client-managed deployment; live writes were not tested. See [RELEASE.md](RELEASE.md).
