@@ -71,7 +71,7 @@ def private_dir(path: Path) -> Path:
 def root() -> Path:
     base = os.environ.get("XDG_RUNTIME_DIR")
     return private_dir(
-        Path(base) / "qlik-ctl" if base else Path(tempfile.gettempdir()) / f"qlik-ctl-{os.getuid()}"
+        Path(base) / "qlix" if base else Path(tempfile.gettempdir()) / f"qlix-{os.getuid()}"
     )
 
 
@@ -185,7 +185,7 @@ def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
                 raw = f.readline()
     except (FileNotFoundError, ConnectionRefusedError):
         raise ConnectionError(
-            f"no active connection named {name!r}; run qlik-ctl connections"
+            f"no active connection named {name!r}; run qlix connections"
         ) from None
     except TimeoutError:
         raise TimeoutError(f"timed out waiting for connection {name!r}") from None
@@ -218,7 +218,7 @@ def wait_for_ready(name: str, status: dict[str, Any], timeout: float) -> dict[st
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ValueError(
-                f"timed out waiting for {name!r} to finish sign-in; check qlik-ctl connections"
+                f"timed out waiting for {name!r} to finish sign-in; check qlix connections"
             )
         status = ask(name, timeout=min(5, remaining), op="status")
         if status["pid"] != pid:
@@ -311,7 +311,7 @@ def start(
             cmd = [
                 sys.executable,
                 "-m",
-                "qlik_ctl.broker",
+                "qlix.broker",
                 name,
                 url,
                 str(idle_timeout),
@@ -414,7 +414,7 @@ def reconnect(
     except ConnectionError:
         if not url:
             raise ValueError(
-                f"no active connection named {name!r}; supply --url or run qlik-ctl connect"
+                f"no active connection named {name!r}; supply --url or run qlix connect"
             ) from None
     if url is None and existing is None:
         raise ValueError("a connection URL is required")
@@ -494,9 +494,7 @@ async def serve(
     sock_path.unlink(missing_ok=True)  # parent owns exclusive lease
     key = _endpoint_key(url)
     state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    os.environ["QLIK_BROWSER_PROFILE"] = str(
-        private_dir(private_dir(state_home / "qlik-ctl") / key)
-    )
+    os.environ["QLIK_BROWSER_PROFILE"] = str(private_dir(private_dir(state_home / "qlix") / key))
     started_at = time.time()
     last_used_at = started_at
     last_used_mono = time.monotonic()
@@ -552,7 +550,7 @@ async def serve(
         if transient or route != engine_route:
             await close_engine()
         if engine is None:
-            from qlik_ctl.engine.client import BrowserEngineTransport, EngineSession
+            from qlix.engine.client import BrowserEngineTransport, EngineSession
 
             new = EngineSession(
                 BrowserEngineTransport(page, rpc_timeout_ms=30000),
@@ -586,7 +584,7 @@ async def serve(
         if op in {"check_script", "check_frontend"} and not isinstance(req.get("text"), str):
             raise ValueError("missing check input")
         if op == "qrs_apps":
-            from qlik_ctl.engine.qrs import list_apps
+            from qlix.engine.qrs import list_apps
 
             return await list_apps(page, url)
         needs_app = op not in {"apps", "check_script"}
@@ -594,7 +592,7 @@ async def serve(
             raise ValueError("context is required")
         target = req.get("app") or (selected.get(ctx) if ctx else None)
         if needs_app and not isinstance(target, str):
-            raise ValueError("no app selected in this context; use --app or qlik-ctl use")
+            raise ValueError("no app selected in this context; use --app or qlix use")
         app = str(UUID(target)) if needs_app else ""
         route = app or "engineData"
         seeds: list[str] = []
@@ -610,7 +608,7 @@ async def serve(
         session = await open_engine(route, transient=op == "check_script")
         try:
             if op == "check_script":
-                from qlik_ctl.checks import check_script
+                from qlix.checks import check_script
 
                 return await check_script(session, req["text"], seed_zero=tuple(seeds))
             if op == "apps":
@@ -623,24 +621,24 @@ async def serve(
                 document = await session.open_doc(app)
             doc = document
             if op == "qrs_masters":
-                from qlik_ctl.engine.qrs import snapshot_masters
+                from qlix.engine.qrs import snapshot_masters
 
                 return await snapshot_masters(page, url, doc)
             if op == "check_frontend":
-                from qlik_ctl.checks import check_frontend
+                from qlix.checks import check_frontend
 
                 return await check_frontend(doc, req["text"])
             if op == "use" and ctx is not None:
                 selected[ctx] = app
                 return {"context": ctx, "app": app}
             if op == "inspect":
-                from qlik_ctl.dsl.runtime import capture_live, inspection_documents
+                from qlix.dsl.runtime import capture_live, inspection_documents
 
                 state = await capture_live(doc)
                 snapshot, library = inspection_documents(state, app)
                 return {"snapshot": snapshot, "library": library}
             if op in {"script_hash", "script_plan_basis"}:
-                from qlik_ctl.engine.load_script import get_script
+                from qlix.engine.load_script import get_script
 
                 script = await get_script(session, doc.handle)
                 digest = {"appId": app, "sha256": hashlib.sha256(script.encode()).hexdigest()}
@@ -770,21 +768,21 @@ async def serve(
         nonlocal page, waiting_for_stop
         try:
             if backend == "terminal-browser":
-                from qlik_ctl.engine.terminal_page import TerminalPage
+                from qlix.engine.terminal_page import TerminalPage
 
                 assert browser is not None and target is not None
                 page = TerminalPage(_terminal_browser_executable(), browser, target, url)
                 await page.evaluate("() => location.origin")
                 await _hold_ready_session()
             else:
-                from qlik_ctl.engine.client import browser_page
+                from qlix.engine.client import browser_page
 
                 try:
                     import playwright.async_api  # noqa: F401
                 except ModuleNotFoundError as exc:
                     if exc.name != "playwright":
                         raise
-                    raise RuntimeError("install qlik-ctl[browser] for live commands") from None
+                    raise RuntimeError("install qlix[browser] for live commands") from None
                 await browser_environment()
                 async with browser_page(url) as page:
 
@@ -1030,4 +1028,4 @@ if __name__ == "__main__":
         finally:
             shutdown_deadline.cancel()
     else:
-        raise SystemExit("internal broker entry point; use qlik-ctl")
+        raise SystemExit("internal broker entry point; use qlix")

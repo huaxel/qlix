@@ -1263,7 +1263,7 @@ async def browser_page(base_url: str) -> AsyncIterator[Any]:
                 "A Qlik browser for another base URL is already open in this run; "
                 "the shared SSO profile supports one at a time."
             )
-        from qlik_ctl.auth.browser import open_hub_page
+        from qlix.auth.browser import open_hub_page
 
         page = await open_hub_page(context, clean_base)
         try:
@@ -1275,7 +1275,7 @@ async def browser_page(base_url: str) -> AsyncIterator[Any]:
 
     from playwright.async_api import async_playwright
 
-    from qlik_ctl.auth.browser import open_authenticated_page
+    from qlix.auth.browser import open_authenticated_page
 
     async with async_playwright() as playwright:
         context, page = await open_authenticated_page(playwright, clean_base)

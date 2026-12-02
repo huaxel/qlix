@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from qlik_ctl.cli import main
-from qlik_ctl.script_patch import patch_script
+from qlix.cli import main
+from qlix.script_patch import patch_script
 
 
 def change(before, after):

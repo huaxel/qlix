@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from playwright.async_api import BrowserContext, Page, Playwright
 from playwright.async_api import Error as PlaywrightError
 
-DEFAULT_PROFILE = Path.home() / ".local/state/qlik-ctl/browser"
+DEFAULT_PROFILE = Path.home() / ".local/state/qlix/browser"
 
 
 def _is_hub_path(path: str, expected_path: str) -> bool:

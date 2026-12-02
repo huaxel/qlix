@@ -3,7 +3,7 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-from qlik_ctl.cli import main
+from qlix.cli import main
 
 APP = "00000000-0000-0000-0000-000000000001"
 SPEC = Path(__file__).resolve().parents[1] / "examples/synthetic-smoke.yaml"

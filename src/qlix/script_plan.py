@@ -28,7 +28,7 @@ def plan_script(candidate: bytes, app: UUID, observed: Mapping[str, Any]) -> dic
     candidate_digest = hashlib.sha256(candidate).hexdigest()
     plan: dict[str, Any] = {
         "schemaVersion": 1,
-        "kind": "qlik-ctl/script-plan",
+        "kind": "qlix/script-plan",
         "target": {"appId": str(app), "endpoint": target},
         "observedScriptSha256": live_digest,
         "candidateScriptSha256": candidate_digest,

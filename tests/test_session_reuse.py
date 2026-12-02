@@ -10,8 +10,8 @@ from typing import Any
 
 import pytest
 
-from qlik_ctl.auth import browser as auth
-from qlik_ctl.engine import client as qlik_engine
+from qlix.auth import browser as auth
+from qlix.engine import client as qlik_engine
 
 BASE = "https://example.invalid/azure"
 

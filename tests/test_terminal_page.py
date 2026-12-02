@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from qlik_ctl.engine.client import BrowserEngineTransport, QlikEngineError, QlikSessionLimitError
-from qlik_ctl.engine.terminal_page import (
+from qlix.engine.client import BrowserEngineTransport, QlikEngineError, QlikSessionLimitError
+from qlix.engine.terminal_page import (
     TerminalPage,
     TerminalPageError,
     TerminalPageUnavailableError,

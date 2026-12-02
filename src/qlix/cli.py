@@ -15,8 +15,8 @@ from . import broker
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="qlik-ctl", description=__doc__)
-    parser.add_argument("--version", action="version", version=version("qlik-ctl"))
+    parser = argparse.ArgumentParser(prog="qlix", description=__doc__)
+    parser.add_argument("--version", action="version", version=version("qlix"))
     commands = parser.add_subparsers(dest="op", required=True)
     broker.add_commands(commands)
     for name in ("inspect", "script-hash", "masters"):

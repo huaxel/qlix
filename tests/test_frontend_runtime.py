@@ -8,9 +8,9 @@ import json
 
 import pytest
 
-from qlik_ctl.dsl.planner import plan_frontend
-from qlik_ctl.dsl.runtime import ApplyError, apply_frontend, capture_live
-from qlik_ctl.dsl.spec import parse_spec
+from qlix.dsl.planner import plan_frontend
+from qlix.dsl.runtime import ApplyError, apply_frontend, capture_live
+from qlix.dsl.spec import parse_spec
 
 APP = "00000000-0000-0000-0000-000000000001"
 
@@ -528,8 +528,8 @@ def test_additive_normalization_is_not_permission_to_change_declared_values(inpu
 
 
 def test_cli_dry_run_is_offline_and_apply_requires_hash(inputs, tmp_path, monkeypatch):
-    from qlik_ctl import frontend_apply as tool
-    from qlik_ctl.cli import main
+    from qlix import frontend_apply as tool
+    from qlix.cli import main
 
     paths = {}
     for key, value in zip(
@@ -563,8 +563,8 @@ def test_cli_dry_run_is_offline_and_apply_requires_hash(inputs, tmp_path, monkey
 
 
 def test_cli_durable_artifacts_and_verified_baseline(inputs, tmp_path, monkeypatch):
-    from qlik_ctl import frontend_apply as tool
-    from qlik_ctl.cli import main
+    from qlix import frontend_apply as tool
+    from qlix.cli import main
 
     doc = FakeDocument()
 
@@ -674,7 +674,7 @@ def test_wrong_layout_type_is_refused_before_save(inputs, monkeypatch):
 
 
 def test_single_state_inspection_is_complete_and_independent(inputs):
-    from qlik_ctl.dsl.runtime import inspection_documents
+    from qlix.dsl.runtime import inspection_documents
 
     doc = FakeDocument()
     baseline = run_apply(doc, inputs)["baseline"]
@@ -704,7 +704,7 @@ def test_single_state_inspection_is_complete_and_independent(inputs):
 
 
 def test_inspection_reports_the_expected_and_observed_visualization_parent(inputs):
-    from qlik_ctl.dsl.runtime import inspection_documents
+    from qlix.dsl.runtime import inspection_documents
 
     doc = FakeDocument()
     baseline = run_apply(doc, inputs)["baseline"]
@@ -736,7 +736,7 @@ def test_inspection_reports_the_expected_and_observed_visualization_parent(input
 
 
 def test_inspection_normalizes_engine_cell_type_aliases(inputs):
-    from qlik_ctl.dsl.runtime import inspection_documents
+    from qlix.dsl.runtime import inspection_documents
 
     doc = FakeDocument()
     run_apply(doc, inputs)
@@ -784,7 +784,7 @@ def test_master_object_listing_must_match_the_persistent_inventory(inputs):
 
 
 def test_verified_post_state_can_drive_offline_noop_replay(inputs):
-    from qlik_ctl.dsl.runtime import inspection_documents
+    from qlix.dsl.runtime import inspection_documents
 
     doc = FakeDocument()
     result = run_apply(doc, inputs)

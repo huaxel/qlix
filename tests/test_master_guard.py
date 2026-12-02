@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from qlik_ctl.engine.master_guard import verify_and_get_live_dimension, verify_and_get_live_measure
+from qlix.engine.master_guard import verify_and_get_live_dimension, verify_and_get_live_measure
 
 
 async def test_missing_review_fails_without_reading_engine():

@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from qlik_ctl.engine.reload import (
+from qlix.engine.reload import (
     ReloadRejectedError,
     ReloadUncertainError,
     reload_open_document,
