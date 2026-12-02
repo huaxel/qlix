@@ -208,7 +208,10 @@ function fakeTab({buttonState = enabled, delayedEffect = false, transientEffect 
         return target?.[1] === "absent" ? 0 : 1;
       },
       getByTestId: () => locator(selector, "value"),
-      waitFor: async ({state}) => {
+      waitFor: async (opts) => {
+        const {state} = opts;
+        assert.equal(Object.hasOwn(opts, "timeoutMs"), false);
+        assert.ok(Number.isInteger(opts.timeout) && opts.timeout > 0);
         if (kind === "button" && initialLoading) throw new Error("Initial DOM not yet available");
         if (selector === ".senseloader-block-ui" && state === "hidden" && loading) {
           observedTime += 10;
@@ -241,9 +244,15 @@ function fakeTab({buttonState = enabled, delayedEffect = false, transientEffect 
         if (changeAppDuringRead && selector.includes(id("go"))) url = url.replace("/physical/", "/other/");
         return kind === "button" ? (selector.includes(id("reset")) ? enabled : buttonState) : {color: "rgb(34, 85, 170)", opaque};
       },
-      innerText: async () => beforeValues && !clicks.includes("go")
-        ? beforeValues[valueReads++ % beforeValues.length] : value,
-      click: async () => {
+      innerText: async (opts) => {
+        assert.equal(Object.hasOwn(opts, "timeoutMs"), false);
+        assert.ok(Number.isInteger(opts.timeout) && opts.timeout > 0);
+        return beforeValues && !clicks.includes("go")
+          ? beforeValues[valueReads++ % beforeValues.length] : value;
+      },
+      click: async (opts) => {
+        assert.equal(Object.hasOwn(opts, "timeoutMs"), false);
+        assert.ok(Number.isInteger(opts.timeout) && opts.timeout > 0);
         if (loading) throw new Error("client still loading");
         if (selector.includes(id("linked_kpi"))) {
           clicks.push("kpi_link");
@@ -262,7 +271,10 @@ function fakeTab({buttonState = enabled, delayedEffect = false, transientEffect 
     clicks, rowOrderCalls, get kpiClicks() { return kpiClicks; },
     dev: {logs: async () => logs},
     playwright: {evaluate: async () => url, locator,
-      getByText: () => ({waitFor: async () => {}, isVisible: async () => false})},
+      getByText: () => ({waitFor: async (opts) => {
+        assert.equal(Object.hasOwn(opts, "timeoutMs"), false);
+        assert.ok(Number.isInteger(opts.timeout) && opts.timeout > 0);
+      }, isVisible: async () => false})},
     goto: async target => {url = target;},
     reload: async () => {loading = reloadLoading;},
     getAXState: async () => {
@@ -756,7 +768,9 @@ function fakeNativeTab({switches = true, inactiveVisible = false, duplicate = fa
       assert.equal(child, '[role="tab"][aria-selected="true"]');
       return locator(selector, active, "dismiss");
     },
-    waitFor: async () => {
+    waitFor: async (opts) => {
+      assert.equal(Object.hasOwn(opts, "timeoutMs"), false);
+      assert.ok(Number.isInteger(opts.timeout) && opts.timeout > 0);
       if (kind === "option" && limitAfterOptionWait) {
         refused = true;
         if (optionWaitFails) throw new Error("option did not render");
@@ -774,8 +788,14 @@ function fakeNativeTab({switches = true, inactiveVisible = false, duplicate = fa
       kind === "tablist" ? (tabRowVisible || lateTabRow && tablistReads >= 5) :
       selector.includes(panel) ? containerVisible : target !== null || selector.includes(active) || inactiveVisible,
     getAttribute: async () => target === active ? "true" : "false",
-    innerText: async () => "Synthetic bridge contains 115 PRIVATE_SENTINEL",
-    click: async () => {
+    innerText: async (opts) => {
+      assert.equal(Object.hasOwn(opts, "timeoutMs"), false);
+      assert.ok(Number.isInteger(opts.timeout) && opts.timeout > 0);
+      return "Synthetic bridge contains 115 PRIVATE_SENTINEL";
+    },
+    click: async (opts) => {
+      assert.equal(Object.hasOwn(opts, "timeoutMs"), false);
+      assert.ok(Number.isInteger(opts.timeout) && opts.timeout > 0);
       if (kind === "menu") {assert.equal(startup, false); menuOpen = true; clicks.push("menu"); return;}
       if (kind === "dismiss") {assert.equal(target, active); menuOpen = false; return;}
       clicks.push(target); if (switches) active = target; menuOpen = false;
@@ -785,7 +805,12 @@ function fakeNativeTab({switches = true, inactiveVisible = false, duplicate = fa
     dev: {logs: async () => errorTime === null ? [] :
       [{timestamp: new Date(errorTime).toISOString(), message: "PRIVATE_ERROR_SENTINEL"}]},
     playwright: {evaluate: async () => url, locator, getByRole: () => locator("native-list", null, "list"),
-      getByText: text => ({waitFor: async ({state}) => {assert.equal(state, "hidden"); startup = false;},
+      getByText: text => ({waitFor: async (opts) => {
+        const {state} = opts;
+        assert.equal(Object.hasOwn(opts, "timeoutMs"), false);
+        assert.ok(Number.isInteger(opts.timeout) && opts.timeout > 0);
+        assert.equal(state, "hidden"); startup = false;
+      },
         isVisible: async () => (["Opening the sheet", "Loading..."].includes(text) && startup) ||
           (text.includes("too many sessions") && (refused ||
            menuOpen && (limitOnOpen || limitAfterMenuChecks > 0 && ++menuLimitChecks >= limitAfterMenuChecks)))})},

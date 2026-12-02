@@ -92,6 +92,22 @@ def _object_expressions(obj: ObjectSpec, prefix: str) -> list[ExpressionUse]:
                 _engine_expression(condition.expression),
             )
         )
+    for index, tab in enumerate(obj.tabs or []):
+        if tab.show_condition is not None:
+            uses.append(
+                ExpressionUse(
+                    f"{prefix}.tabs[{index}].show_condition",
+                    _engine_expression(tab.show_condition.expression),
+                )
+            )
+    for index, item in enumerate(obj.layout_items or []):
+        if item.show_condition is not None:
+            uses.append(
+                ExpressionUse(
+                    f"{prefix}.layout_items[{index}].show_condition",
+                    _engine_expression(item.show_condition.expression),
+                )
+            )
     for column_key, column in (obj.columns or {}).items():
         for attribute in (
             "background_expression",
@@ -129,6 +145,8 @@ def _object_expressions(obj: ObjectSpec, prefix: str) -> list[ExpressionUse]:
         "others_label_expression",
         "cell_background_expression",
         "enable_condition",
+        "gauge_min_expression",
+        "gauge_max_expression",
     ):
         expression = getattr(obj, attribute)
         if expression is not None:

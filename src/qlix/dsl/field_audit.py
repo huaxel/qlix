@@ -164,6 +164,13 @@ def collect_fields(spec: FrontendSpec) -> list[FieldUse]:
                     uses.append(
                         FieldUse(f"{prefix}.columns.{column_key}.field_dependencies[{index}]", name)
                     )
+                if column.mini_chart is not None:
+                    uses.append(
+                        FieldUse(
+                            f"{prefix}.columns.{column_key}.mini_chart.dimension_field",
+                            column.mini_chart.dimension_field,
+                        )
+                    )
                 if column.link is not None:
                     for index, name in enumerate(column.link.field_dependencies):
                         uses.append(

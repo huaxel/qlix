@@ -5,6 +5,7 @@ import pytest
 from qlix.engine.reload import (
     ReloadRejectedError,
     ReloadUncertainError,
+    monitored_reload,
     reload_open_document,
 )
 
@@ -111,3 +112,9 @@ async def test_invalid_inputs_never_call_engine():
         with pytest.raises(ValueError):
             await reload_open_document(engine, handle, timeout_seconds=timeout)
     assert not engine.calls
+
+    events = []
+    for bad in (float("nan"), float("inf"), 0.0, -1.0):
+        with pytest.raises(ValueError, match="positive and finite"):
+            await monitored_reload(engine, 7, "SessionApp_1", events.append, timeout_seconds=bad)
+    assert not events and not engine.calls

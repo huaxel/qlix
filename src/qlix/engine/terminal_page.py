@@ -36,9 +36,17 @@ class TerminalPage:
         timeout_seconds: float = 150,
     ) -> None:
         parsed = urlsplit(base_url)
+        try:
+            port = parsed.port
+        except ValueError:
+            raise ValueError(
+                "An HTTPS Qlik endpoint without credentials or query is required."
+            ) from None
         if (
             parsed.scheme != "https"
             or not parsed.hostname
+            or any(char.isspace() or ord(char) < 32 for char in base_url)
+            or (port is not None and not 1 <= port <= 65535)
             or parsed.username is not None
             or parsed.password is not None
             or parsed.query
@@ -56,7 +64,11 @@ class TerminalPage:
         self.executable = executable
         self.browser = browser
         self.target = target
-        self.origin = f"https://{parsed.netloc}"
+        host = parsed.hostname.lower()
+        if ":" in host:
+            host = f"[{host}]"
+        netloc = f"{host}:{port}" if port not in (None, 443) else host
+        self.origin = f"https://{netloc}"
         self.timeout_seconds = timeout_seconds
 
     async def evaluate(self, expression: str, arg: Any = None) -> Any:

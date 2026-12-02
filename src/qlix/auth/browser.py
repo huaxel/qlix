@@ -7,17 +7,32 @@ import os
 import sys
 from contextlib import suppress
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 from playwright.async_api import BrowserContext, Page, Playwright
 from playwright.async_api import Error as PlaywrightError
 
 DEFAULT_PROFILE = Path.home() / ".local/state/qlix/browser"
+_HUB_READY_JS = (
+    "({origin, path}) => location.origin === origin && "
+    "(location.pathname === path || location.pathname.startsWith(path + '/'))"
+)
 
 
 def _is_hub_path(path: str, expected_path: str) -> bool:
     """Match the hub path itself or a descendant, not a prefix collision."""
     return path == expected_path or path.startswith(f"{expected_path}/")
+
+
+def _canonical_origin(parsed: ParseResult) -> str:
+    """Build the HTTP(S) origin with the default port omitted."""
+    host = (parsed.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = parsed.port
+    default_port = 443 if parsed.scheme == "https" else 80 if parsed.scheme == "http" else None
+    authority = f"{host}:{port}" if port not in (None, default_port) else host
+    return f"{parsed.scheme}://{authority}"
 
 
 def _profile_directory() -> Path:
@@ -84,12 +99,14 @@ async def open_authenticated_page(
     try:
         page = context.pages[0] if context.pages else await context.new_page()
         parsed = urlparse(base_url)
+        expected_origin = _canonical_origin(parsed)
         hub_url = f"{base_url.rstrip('/')}/hub/"
         expected_path = f"{parsed.path.rstrip('/')}/hub"
         await page.goto(hub_url, wait_until="domcontentloaded")
         current_url = urlparse(page.url)
         if not (
-            current_url.netloc == parsed.netloc and _is_hub_path(current_url.path, expected_path)
+            _canonical_origin(current_url) == expected_origin
+            and _is_hub_path(current_url.path, expected_path)
         ):
             if headless:
                 raise RuntimeError(
@@ -103,9 +120,8 @@ async def open_authenticated_page(
                 flush=True,
             )
         await page.wait_for_function(
-            "({host, path}) => location.host === host && "
-            "(location.pathname === path || location.pathname.startsWith(path + '/'))",
-            arg={"host": parsed.netloc, "path": expected_path},
+            _HUB_READY_JS,
+            arg={"origin": expected_origin, "path": expected_path},
             timeout=sso_timeout_ms,
         )
         return context, page
@@ -134,15 +150,15 @@ async def open_hub_page(context: BrowserContext, base_url: str, timeout_ms: int 
     The page shares the context's cookies, so it reuses the same Qlik proxy session
     instead of signing in again. It never waits for interactive SSO.
     """
-    page = await context.new_page()
     parsed = urlparse(base_url)
+    expected_origin = _canonical_origin(parsed)
     expected_path = f"{parsed.path.rstrip('/')}/hub"
+    page = await context.new_page()
     try:
         await page.goto(f"{base_url.rstrip('/')}/hub/", wait_until="domcontentloaded")
         await page.wait_for_function(
-            "({host, path}) => location.host === host && "
-            "(location.pathname === path || location.pathname.startsWith(path + '/'))",
-            arg={"host": parsed.netloc, "path": expected_path},
+            _HUB_READY_JS,
+            arg={"origin": expected_origin, "path": expected_path},
             timeout=timeout_ms,
         )
         return page

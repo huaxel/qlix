@@ -49,6 +49,8 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote, urlparse
 
+from .terminal_page import TerminalPageUnavailableError
+
 # A cell position on a sheet grid: (col, row, colspan, rowspan).
 Cell = tuple[int, int, int, int]
 
@@ -437,6 +439,8 @@ class BrowserEngineTransport:
             return await self._page.evaluate(
                 "(url) => window.__qlikEngine.open(url)", websocket_url
             )
+        except TerminalPageUnavailableError:
+            raise
         except Exception as error:
             raise _translate_error(str(error)) from error
 
@@ -454,6 +458,8 @@ class BrowserEngineTransport:
                 " window.__qlikEngine.rpc(handle, method, params, timeoutMs)",
                 payload,
             )
+        except TerminalPageUnavailableError:
+            raise
         except Exception as error:
             raise _translate_error(str(error)) from error
 
@@ -495,9 +501,13 @@ class EngineSession:
         try:
             return await self._transport.rpc(handle, method, params or [], timeout_ms)
         except QlikSessionLimitError as exc:
-            raise QlikSessionLimitError(f"{method} failed: {exc}") from exc
+            wrapped: QlikEngineError = QlikSessionLimitError(f"{method} failed: {exc}")
+            wrapped.detail = exc.detail
+            raise wrapped from exc
         except QlikEngineError as exc:
-            raise QlikEngineError(f"{method} failed: {exc}") from exc
+            wrapped = QlikEngineError(f"{method} failed: {exc}")
+            wrapped.detail = exc.detail
+            raise wrapped from exc
 
     async def open_doc(self, app_id: str) -> Document:
         """Open an existing app and return its document handle."""
@@ -1168,6 +1178,8 @@ def valid_base_url(value: str) -> str:
         raise argparse.ArgumentTypeError("URL must be an absolute https:// URL with a host")
     if parsed.username is not None or parsed.password is not None:
         raise argparse.ArgumentTypeError("URL must not include userinfo credentials")
+    if parsed.params:
+        raise argparse.ArgumentTypeError("URL must not include path parameters")
     if parsed.query or parsed.fragment:
         raise argparse.ArgumentTypeError("URL must not include a query string or fragment")
     try:
@@ -1178,7 +1190,11 @@ def valid_base_url(value: str) -> str:
         raise argparse.ArgumentTypeError("URL port is out of range")
     if any(char.isspace() for char in parsed.path):
         raise argparse.ArgumentTypeError("URL path must not contain whitespace")
-    return value.rstrip("/")
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if port not in (None, 443) else host
+    return f"https://{netloc}{parsed.path.rstrip('/')}"
 
 
 def add_base_url_argument(parser: argparse.ArgumentParser, default: str | None = None) -> None:
@@ -1376,7 +1392,7 @@ async def engine_session(
 ) -> AsyncIterator[EngineSession]:
     """Open the authenticated browser and yield one connected Engine session."""
     async with browser_page(base_url) as page:
-        clean_base = base_url.rstrip("/")
+        clean_base = valid_base_url(base_url)
         app_path = f"/app/{quote(app_id, safe='')}" if app_id else "/app/"
         websocket_url = f"wss://{clean_base[8:]}{app_path}"
         session = EngineSession(

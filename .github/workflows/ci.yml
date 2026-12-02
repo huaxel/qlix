@@ -18,5 +18,6 @@ jobs:
       - run: uv run --extra browser ruff format --check src tests
       - run: uv run --extra browser mypy src
       - run: uv run --extra browser pytest -q
+      - run: node --test tests/frontend_ui_acceptance.test.mjs
       - run: uv build
       - run: uv run twine check --strict dist/*
