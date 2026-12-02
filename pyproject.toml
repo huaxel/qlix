@@ -31,6 +31,10 @@ browser = ["playwright>=1.45.0"]
 [project.scripts]
 qlik-ctl = "qlik_ctl.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/huaxel/qlik-ctl"
+Repository = "https://github.com/huaxel/qlik-ctl"
+
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",

@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv sync --extra browser
+      - run: uv run --extra browser ruff check src tests
+      - run: uv run --extra browser ruff format --check src tests
+      - run: uv run --extra browser mypy src
+      - run: uv run --extra browser pytest -q
+      - run: uv build
+      - run: uv run twine check --strict dist/*
