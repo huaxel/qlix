@@ -1,0 +1,43 @@
+# Synthetic frontend smoke test: no data fields, load scripts, or live app binding.
+# Compile offline; any live application still requires an inspected disposable app
+# and separate approval of the exact generated plan.
+version: 1
+app: frontend_smoke
+
+dimensions:
+  step:
+    expression: "=ValueLoop(1,3)"
+    label: "Pas synthétique"
+    field_dependencies: []
+
+measures:
+  constant:
+    expression: "1"
+    label: "Valeur synthétique (attendue : 1)"
+    format: integer
+
+sheets:
+  pilot:
+    title: "Validation DSL — test synthétique"
+    description: "Tests isolés : KPI, série et tableau synthétiques, sans champs fiscaux"
+    grid: [24, 12]
+    objects:
+      constant:
+        type: kpi
+        title: "KPI synthétique : 1"
+        subtitle: "Validation du compilateur DSL, sans lecture des données fiscales"
+        measure: constant
+        position: [0, 0, 12, 3]
+      series:
+        type: line
+        title: "Série synthétique — trois points"
+        dimension: step
+        measure: constant
+        position: [0, 3, 12, 9]
+      rows:
+        type: table
+        show_totals: false
+        title: "Tableau synthétique — trois lignes"
+        dimension: step
+        measure: constant
+        position: [12, 3, 12, 9]

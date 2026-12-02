@@ -1,0 +1,796 @@
+"""Fake-Engine tests; no authentication, Qlik hosts, hypercube reads or estate."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+
+import pytest
+
+from qlik_ctl.dsl.planner import plan_frontend
+from qlik_ctl.dsl.runtime import ApplyError, apply_frontend, capture_live
+from qlik_ctl.dsl.spec import parse_spec
+
+APP = "00000000-0000-0000-0000-000000000001"
+
+
+@pytest.fixture
+def inputs():
+    spec = parse_spec(
+        {
+            "version": 1,
+            "app": "sample",
+            "dimensions": {},
+            "measures": {
+                "count": {"expression": "Sum(Count)", "label": "Nombre", "format": "integer"}
+            },
+            "sheets": {
+                "overview": {
+                    "title": "Vue",
+                    "grid": [24, 12],
+                    "objects": {
+                        "count": {"type": "kpi", "measure": "count", "position": [0, 0, 6, 3]}
+                    },
+                }
+            },
+        }
+    )
+    snapshot = {
+        "appId": APP,
+        "sheets": [],
+        "libraryObjects": [],
+        "modelFields": ["Count", "FixtureCategory", "FixtureYear"],
+    }
+    library = {"appId": APP, "masterLibraryComplete": True, "masters": {}}
+    plan = plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library)
+    return spec, snapshot, library, plan
+
+
+class FakeHandle:
+    def __init__(self, doc, key):
+        self.doc, self.id = doc, key
+
+    async def resolved_id(self):
+        return self.id
+
+    async def get_properties(self):
+        return copy.deepcopy(self.doc.props[self.id])
+
+    async def get_child_infos(self):
+        return [
+            copy.deepcopy(self.doc.props[key]["qInfo"])
+            for key, parent in sorted(self.doc.parents.items())
+            if parent == self.id
+        ]
+
+    async def get_layout(self):
+        return {
+            "qInfo": copy.deepcopy(self.doc.props[self.id]["qInfo"]),
+            "qHyperCube": {
+                "qError": {"qErrorCode": self.doc.layout_error},
+                "qDataPages": [{"qMatrix": [[{"qText": "NEVER_JOURNAL_THIS"}]]}],
+            },
+        }
+
+    async def set_properties(self, properties):
+        self.doc.before_write(self.id)
+        if self.doc.fail_write:
+            raise RuntimeError("Simulated mutation failure")
+        self.doc.props[self.id] = self.doc.normalized(properties)
+        if self.doc.drop_value:
+            self.doc.props[self.id]["title"] = "wrong"
+
+    async def create_child(self, properties, parent_properties=None):
+        key = self.doc.create(properties)
+        self.doc.parents[key] = self.id
+        if parent_properties is not None:
+            self.doc.props[self.id] = self.doc.normalized(parent_properties)
+        self.doc.child_parent_updates.append(parent_properties)
+        if self.doc.remove_child_after_next_capture == "on-create":
+            self.doc.remove_child_after_next_capture = ("delayed", key)
+        return key
+
+
+class FakeFieldList:
+    def __init__(self, fields):
+        self.fields = fields
+
+    async def get_layout(self):
+        return {"qFieldList": {"qItems": [{"qName": field} for field in self.fields]}}
+
+
+class FakeDocument:
+    app_id = APP
+
+    def __init__(self):
+        self.props = {}
+        self.parents = {}
+        self.records = []
+        self.calls = []
+        self.saves = 0
+        self.layout_error = 0
+        self.fail_write = False
+        self.fail_save = False
+        self.drop_value = False
+        self.substitute = False
+        self.change_after_save = False
+        self.normalize = True
+        self.drift_on_next_inventory_after_sheet = False
+        self.child_parent_updates = []
+        self.remove_child_after_next_capture = None
+        self.model_fields = ["Count", "FixtureCategory", "FixtureYear"]
+
+    def checkpoint(self, record):
+        self.records.append(copy.deepcopy(record))
+
+    def before_write(self, key):
+        assert self.records and self.records[-1]["status"] == "mutating"
+        assert self.records[-1]["attempts"][-1]["id"] == key
+        assert self.records[-1]["attempts"][-1]["status"] == "attempted"
+        self.calls.append(key)
+
+    def normalized(self, properties):
+        value = copy.deepcopy(properties)
+        if self.normalize:
+            for item in value.get("qHyperCubeDef", {}).get("qMeasures", []):
+                item["engineDefault"] = {"auto": True}
+        return value
+
+    def create(self, properties):
+        key = properties["qInfo"]["qId"]
+        self.before_write(key)
+        if self.fail_write:
+            raise RuntimeError("Simulated creation failure")
+        if self.substitute:
+            key += "-unexpected"
+        value = self.normalized(properties)
+        value["qInfo"]["qId"] = key
+        self.props[key] = value
+        return key
+
+    async def list_objects(self):
+        if (
+            isinstance(self.remove_child_after_next_capture, tuple)
+            and self.remove_child_after_next_capture[0] == "delayed"
+        ):
+            self.remove_child_after_next_capture = self.remove_child_after_next_capture[1]
+        elif self.remove_child_after_next_capture not in (None, "on-create"):
+            key = self.remove_child_after_next_capture
+            self.remove_child_after_next_capture = None
+            self.props.pop(key, None)
+            self.parents.pop(key, None)
+        if self.drift_on_next_inventory_after_sheet == "ready":
+            self.props["concurrent"] = {"qInfo": {"qId": "concurrent", "qType": "story"}}
+            self.drift_on_next_inventory_after_sheet = False
+        result = [
+            {"qInfo": copy.deepcopy(props["qInfo"])}
+            for key, props in sorted(self.props.items())
+            if props["qInfo"]["qType"] not in {"dimension", "measure"}
+        ]
+        if self.drift_on_next_inventory_after_sheet is True and any(
+            item["qInfo"]["qType"] == "sheet" for item in result
+        ):
+            self.drift_on_next_inventory_after_sheet = "ready"
+        return result
+
+    async def list_master_ids(self):
+        return {
+            kind: sorted(
+                key for key, props in self.props.items() if props["qInfo"]["qType"] == kind
+            )
+            for kind in ("dimension", "measure", "masterobject")
+        }
+
+    async def get_object(self, key):
+        return FakeHandle(self, key)
+
+    async def get_measure(self, key):
+        return FakeHandle(self, key)
+
+    async def get_dimension(self, key):
+        return FakeHandle(self, key)
+
+    async def create_session_object(self, properties):
+        assert properties["qInfo"]["qType"] == "QlikCtlFieldInventory"
+        assert getattr(self, "field_object", None) is None
+        self.field_object = FakeFieldList(self.model_fields)
+        return self.field_object
+
+    async def destroy_session_object(self, handle):
+        assert handle is self.field_object
+        self.field_object = None
+
+    async def create_object(self, properties):
+        return FakeHandle(self, self.create(properties))
+
+    async def create_library_dimension(self, properties):
+        return self.create(properties)
+
+    async def create_library_measure(self, properties):
+        return self.create(properties)
+
+    async def do_save(self):
+        assert self.records[-1]["status"] == "pending-save"
+        assert self.records[-1]["saveAttempted"] is True
+        self.saves += 1
+        if self.fail_save:
+            raise RuntimeError("Simulated save failure")
+        if self.change_after_save:
+            self.props[next(iter(self.props))]["manual-change"] = True
+
+
+def run_apply(doc, inputs, *, baseline=None, checkpoint=None, reviewed=None, confirm=None):
+    spec, snapshot, library, plan = inputs
+    return asyncio.run(
+        apply_frontend(
+            doc,
+            spec,
+            snapshot,
+            app_id=APP,
+            reviewed_plan=reviewed or plan,
+            confirm_plan=confirm or plan["planHash"],
+            checkpoint=checkpoint or doc.checkpoint,
+            baseline=baseline,
+            library_snapshot=library,
+        )
+    )
+
+
+def saved_inputs(doc, spec, baseline):
+    snapshot = {
+        "appId": APP,
+        "sheets": [],
+        "libraryObjects": [],
+        "modelFields": list(doc.model_fields),
+    }
+    masters = {}
+    for key, props in doc.props.items():
+        kind = props["qInfo"]["qType"]
+        if kind in {"measure", "dimension"}:
+            item = {"id": key, "type": kind, "properties": copy.deepcopy(props)}
+            snapshot["libraryObjects"].append(item)
+            masters[key] = {"type": kind, "properties": copy.deepcopy(props)}
+        elif kind == "sheet":
+            snapshot["sheets"].append(
+                {
+                    "id": key,
+                    "properties": copy.deepcopy(props),
+                    "visualizations": [
+                        {
+                            "id": child,
+                            "type": doc.props[child]["qInfo"]["qType"],
+                            "properties": copy.deepcopy(doc.props[child]),
+                        }
+                        for child in sorted(doc.parents)
+                        if doc.parents[child] == key
+                    ],
+                }
+            )
+    library = {"appId": APP, "masterLibraryComplete": True, "masters": masters}
+    plan = plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library, baseline=baseline)
+    return spec, snapshot, library, plan
+
+
+def test_creates_in_dependency_order_and_records_verified_baseline(inputs):
+    doc = FakeDocument()
+    result = run_apply(doc, inputs)
+    assert doc.calls == [
+        "sample__meas__count",
+        "sample__sheet__overview",
+        "sample__sheet__overview__obj__count",
+    ]
+    assert doc.saves == 1 and result["saved"] is True and result["status"] == "verified"
+    assert result["backup"]["objects"] == {} and result["backup"]["masters"] == {}
+    assert all(item["status"] == "verified" for item in result["attempts"])
+    assert "observedProperties" in result["baseline"]
+    assert "NEVER_JOURNAL_THIS" not in json.dumps(result)
+    assert doc.props["sample__sheet__overview"]["cells"][0]["name"] in doc.props
+    assert len(doc.child_parent_updates) == 1
+    assert doc.child_parent_updates[0]["cells"][0]["name"] == (
+        "sample__sheet__overview__obj__count"
+    )
+
+
+def test_saved_normalization_is_idempotent_and_noop_does_not_save(inputs):
+    doc = FakeDocument()
+    result = run_apply(doc, inputs)
+    baseline = result["baseline"]
+    second = saved_inputs(doc, inputs[0], baseline)
+    assert second[3]["summary"]["noop"] == 3
+    assert second[3]["status"] == "reviewable"
+    old_calls = list(doc.calls)
+    second_result = run_apply(doc, second, baseline=baseline)
+    assert doc.calls == old_calls and doc.saves == 1
+    assert second_result["saved"] is False
+
+
+def test_intended_update_preserves_unmanaged_properties(inputs):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    doc.props["sample__meas__count"]["unmanaged-color"] = "blue"
+    spec = parse_spec(inputs[0].model_dump())
+    spec.measures["count"].expression = "Sum(NewCount)"
+    changed = saved_inputs(doc, spec, baseline)
+    result = run_apply(doc, changed, baseline=baseline)
+    assert result["saved"] is True
+    assert doc.props["sample__meas__count"]["unmanaged-color"] == "blue"
+    assert doc.props["sample__meas__count"]["qMeasure"]["qDef"] == "Sum(NewCount)"
+
+
+@pytest.mark.parametrize("which", ["hash", "plan", "app"])
+def test_confirmation_and_bound_app_fail_before_any_write(inputs, which):
+    doc = FakeDocument()
+    reviewed = copy.deepcopy(inputs[3])
+    kwargs = {}
+    if which == "hash":
+        kwargs["confirm"] = "wrong"
+    elif which == "plan":
+        reviewed["entities"][0]["properties"]["qMeasure"]["qDef"] = "tampered"
+        kwargs["reviewed"] = reviewed
+    else:
+        doc.app_id = "other-app"
+    with pytest.raises(ApplyError):
+        run_apply(doc, inputs, **kwargs)
+    assert not doc.calls and not doc.records
+
+
+def test_hidden_global_collision_fails_before_backup(inputs):
+    doc = FakeDocument()
+    doc.props["sample__meas__count"] = {"qInfo": {"qId": "sample__meas__count", "qType": "story"}}
+    with pytest.raises(ApplyError, match="already exists"):
+        run_apply(doc, inputs)
+    assert not doc.calls and not doc.records
+
+
+def test_unmanaged_dangling_reference_cannot_be_bound_by_master_create(inputs):
+    doc = FakeDocument()
+    doc.props["story"] = {
+        "qInfo": {"qId": "story", "qType": "story"},
+        "custom": {"qLibraryId": "sample__meas__count"},
+    }
+    with pytest.raises(ApplyError, match="unmanaged reference"):
+        run_apply(doc, inputs)
+    assert not doc.calls
+
+
+def test_live_drift_in_unmanaged_property_of_managed_entity_blocks_apply(inputs):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    reviewed = saved_inputs(doc, inputs[0], baseline)
+    doc.props["sample__meas__count"]["unmanaged"] = "new-live-edit"
+    before = len(doc.calls)
+    with pytest.raises(ApplyError, match="drifted"):
+        run_apply(doc, reviewed, baseline=baseline)
+    assert len(doc.calls) == before
+
+
+def test_live_field_inventory_drift_blocks_apply_before_mutation(inputs):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    reviewed = saved_inputs(doc, inputs[0], baseline)
+    doc.model_fields = ["DifferentField"]
+    before = len(doc.calls)
+    with pytest.raises(ApplyError, match="field inventory differs"):
+        run_apply(doc, reviewed, baseline=baseline)
+    assert len(doc.calls) == before and doc.saves == 1
+
+
+def test_hidden_children_and_wrong_parent_are_detected(inputs):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    reviewed = saved_inputs(doc, inputs[0], baseline)
+    doc.props["hidden"] = {"qInfo": {"qId": "hidden", "qType": "text"}}
+    doc.parents["hidden"] = "sample__sheet__overview"
+    with pytest.raises(ApplyError, match="hidden/non-cell"):
+        run_apply(doc, reviewed, baseline=baseline)
+    del doc.props["hidden"], doc.parents["hidden"]
+    doc.parents["sample__sheet__overview__obj__count"] = "other"
+    with pytest.raises(ApplyError, match="hidden/non-cell|parent"):
+        run_apply(doc, reviewed, baseline=baseline)
+
+
+def test_failed_backup_prevents_mutations(inputs):
+    doc = FakeDocument()
+
+    def fail(record):
+        raise OSError("disk unavailable")
+
+    with pytest.raises(OSError):
+        run_apply(doc, inputs, checkpoint=fail)
+    assert not doc.calls
+
+
+@pytest.mark.parametrize("phase", ["prepared", "mutating", "pending-save"])
+def test_drift_during_checkpoint_is_not_silently_overwritten(inputs, phase):
+    doc = FakeDocument()
+
+    def checkpoint(record):
+        doc.checkpoint(record)
+        if record["status"] == phase:
+            doc.props["concurrent"] = {"qInfo": {"qId": "concurrent", "qType": "story"}}
+
+    with pytest.raises(ApplyError, match="changed"):
+        run_apply(doc, inputs, checkpoint=checkpoint)
+    assert doc.saves == 0
+    if phase != "pending-save":
+        assert not doc.calls
+    if phase == "mutating":
+        assert doc.records[-1]["status"] == "failed"
+        assert "/objects/concurrent" in doc.records[-1]["errorMessage"]
+        assert "new-live-edit" not in doc.records[-1]["errorMessage"]
+
+
+def test_inventory_drift_after_sheet_creation_is_path_journaled(inputs):
+    doc = FakeDocument()
+    doc.drift_on_next_inventory_after_sheet = True
+
+    with pytest.raises(ApplyError, match="changed between reviewed mutations"):
+        run_apply(doc, inputs)
+
+    record = doc.records[-1]
+    assert record["status"] == "failed"
+    assert record["attempts"][-1]["kind"] == "sheet"
+    assert record["attempts"][-1]["status"] == "verified"
+    assert "/objects/concurrent" in record["errorMessage"]
+    assert "expected missing, actual dict[1 keys]" in record["errorMessage"]
+    assert "qInfo" not in record["errorMessage"]
+    assert doc.saves == 0
+
+
+def test_disappearing_child_is_shape_journaled_and_stops_before_save(inputs):
+    doc = FakeDocument()
+    doc.remove_child_after_next_capture = "on-create"
+    data = inputs[0].model_dump()
+    data["sheets"]["overview"]["objects"]["second"] = {
+        "type": "kpi",
+        "measure": "count",
+        "position": [6, 0, 6, 3],
+    }
+    spec = parse_spec(data)
+    plan = plan_frontend(spec, inputs[1], app_id=APP, library_snapshot=inputs[2])
+    two_child_inputs = (spec, inputs[1], inputs[2], plan)
+
+    with pytest.raises(ApplyError, match="changed between reviewed mutations"):
+        run_apply(doc, two_child_inputs)
+
+    record = doc.records[-1]
+    assert record["status"] == "failed"
+    assert record["attempts"][-1]["kind"] == "object"
+    assert record["attempts"][-1]["status"] == "verified"
+    assert "expected dict[" in record["errorMessage"]
+    assert "actual missing" in record["errorMessage"]
+    assert "qDef" not in record["errorMessage"]
+    assert doc.saves == 0
+
+
+@pytest.mark.parametrize("failure", ["mutation", "layout", "save", "post-save", "substituted-id"])
+def test_partial_failure_is_journaled_without_automatic_rollback(inputs, failure):
+    doc = FakeDocument()
+    if failure == "mutation":
+        doc.fail_write = True
+    elif failure == "layout":
+        doc.layout_error = 99
+    elif failure == "save":
+        doc.fail_save = True
+    elif failure == "post-save":
+        doc.change_after_save = True
+    else:
+        doc.substitute = True
+    with pytest.raises((ApplyError, RuntimeError)):
+        run_apply(doc, inputs)
+    record = doc.records[-1]
+    assert record["status"] == "failed" and "rollback" in record["recovery"]
+    assert "baseline" not in record
+    assert record["saved"] is (failure == "post-save")
+    if failure == "substituted-id":
+        assert record["attempts"][0]["actualId"].endswith("-unexpected")
+    if failure in {"mutation", "layout", "substituted-id"}:
+        assert doc.saves == 0
+
+
+def test_recovery_journal_failure_after_mutation_does_not_claim_success(inputs):
+    doc = FakeDocument()
+
+    def checkpoint(record):
+        doc.checkpoint(record)
+        if any(item["status"] == "verified" for item in record["attempts"]):
+            raise OSError("disk full")
+
+    with pytest.raises(ApplyError, match="journal"):
+        run_apply(doc, inputs, checkpoint=checkpoint)
+    assert doc.props and doc.saves == 0
+
+
+def test_corrupt_graph_cycles_are_refused():
+    doc = FakeDocument()
+    doc.props = {key: {"qInfo": {"qId": key, "qType": "text"}} for key in ("a", "b")}
+    doc.parents = {"a": "b", "b": "a"}
+    with pytest.raises(ApplyError, match="Cycle"):
+        asyncio.run(capture_live(doc))
+
+
+def test_observed_baseline_cannot_widen_dictionary_ownership(inputs):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    baseline["observedProperties"]["sample__meas__count"]["manual-ownership"] = True
+    with pytest.raises(Exception, match="widens dictionary ownership"):
+        saved_inputs(doc, inputs[0], baseline)
+
+
+def test_additive_normalization_is_not_permission_to_change_declared_values(inputs):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    chart = "sample__sheet__overview__obj__count"
+    baseline["observedProperties"][chart]["qHyperCubeDef"]["qMeasures"][0]["qLibraryId"] = "wrong"
+    with pytest.raises(Exception, match="do not match declared"):
+        saved_inputs(doc, inputs[0], baseline)
+
+
+def test_cli_dry_run_is_offline_and_apply_requires_hash(inputs, tmp_path, monkeypatch):
+    from qlik_ctl import frontend_apply as tool
+    from qlik_ctl.cli import main
+
+    paths = {}
+    for key, value in zip(
+        ("spec", "snapshot", "library", "plan"), (inputs[0].model_dump(), *inputs[1:]), strict=True
+    ):
+        paths[key] = tmp_path / (key + ".json")
+        paths[key].write_text(json.dumps(value), encoding="utf-8")
+    arguments = [
+        str(paths["spec"]),
+        "--snapshot",
+        str(paths["snapshot"]),
+        "--app",
+        APP,
+        "--library",
+        str(paths["library"]),
+        "--review-plan",
+        str(paths["plan"]),
+        "--artifacts-dir",
+        str(tmp_path / "artifacts"),
+    ]
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("dry-run opened a live session")
+
+    monkeypatch.setattr(tool, "engine_session", forbidden)
+    assert main(["dsl", "apply"] + arguments) == 0
+    assert not (tmp_path / "artifacts").exists()
+    assert main(["dsl", "apply"] + arguments + ["--apply"]) == 1
+    assert main(["dsl", "apply"] + arguments + ["--apply", "--confirm-plan", "wrong"]) == 1
+    assert not (tmp_path / "artifacts").exists()
+
+
+def test_cli_durable_artifacts_and_verified_baseline(inputs, tmp_path, monkeypatch):
+    from qlik_ctl import frontend_apply as tool
+    from qlik_ctl.cli import main
+
+    doc = FakeDocument()
+
+    async def execute(args, spec, snapshot, reviewed, baseline, library, journal):
+        # Use the real journaling callback and real guarded runtime, fake Engine only.
+        doc.checkpoint = journal.checkpoint
+        return await apply_frontend(
+            doc,
+            spec,
+            snapshot,
+            app_id=APP,
+            reviewed_plan=reviewed,
+            confirm_plan=args.confirm_plan,
+            checkpoint=journal.checkpoint,
+            baseline=baseline,
+            library_snapshot=library,
+        )
+
+    monkeypatch.setattr(tool, "execute", execute)
+
+    # Fake write assertion normally inspects memory journals; real callback persists instead.
+    def before_write(key):
+        runs = list((tmp_path / "artifacts").iterdir())
+        record = json.loads((runs[0] / "journal.json").read_text())
+        assert record["attempts"][-1]["id"] == key
+        assert (runs[0] / "backup.json").exists()
+        doc.calls.append(key)
+
+    doc.before_write = before_write
+
+    async def save():
+        doc.saves += 1
+
+    doc.do_save = save
+    paths = {}
+    for key, value in zip(
+        ("spec", "snapshot", "library", "plan"), (inputs[0].model_dump(), *inputs[1:]), strict=True
+    ):
+        paths[key] = tmp_path / (key + ".json")
+        paths[key].write_text(json.dumps(value), encoding="utf-8")
+    code = main(
+        [
+            "dsl",
+            "apply",
+            str(paths["spec"]),
+            "--snapshot",
+            str(paths["snapshot"]),
+            "--app",
+            APP,
+            "--library",
+            str(paths["library"]),
+            "--review-plan",
+            str(paths["plan"]),
+            "--artifacts-dir",
+            str(tmp_path / "artifacts"),
+            "--apply",
+            "--base-url",
+            "https://example.invalid/proxy",
+            "--confirm-plan",
+            inputs[3]["planHash"],
+        ]
+    )
+    assert code == 0
+    run = next((tmp_path / "artifacts").iterdir())
+    assert run.stat().st_mode & 0o777 == 0o700
+    for name in ("backup.json", "journal.json", "baseline.json"):
+        assert (run / name).stat().st_mode & 0o777 == 0o600
+    assert json.loads((run / "journal.json").read_text())["status"] == "verified"
+    assert "observedProperties" in json.loads((run / "baseline.json").read_text())
+
+
+def test_engine_ignoring_update_is_detected_before_save(inputs):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    spec = parse_spec(inputs[0].model_dump())
+    spec.sheets["overview"].objects["count"].title = "Reviewed title"
+    changed = saved_inputs(doc, spec, baseline)
+    doc.drop_value = True
+    with pytest.raises(ApplyError, match="did not retain"):
+        run_apply(doc, changed, baseline=baseline)
+    assert doc.saves == 1
+    assert doc.records[-1]["status"] == "failed"
+
+
+def test_failed_observed_baseline_id_set_is_rejected(inputs):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    baseline["observedProperties"].pop(next(iter(baseline["observedProperties"])))
+    with pytest.raises(Exception, match="IDs differ"):
+        saved_inputs(doc, inputs[0], baseline)
+
+
+def test_wrong_layout_type_is_refused_before_save(inputs, monkeypatch):
+    original = FakeHandle.get_layout
+
+    async def mismatched(handle):
+        layout = await original(handle)
+        if handle.id.endswith("__obj__count"):
+            layout["qInfo"]["qType"] = "table"
+        return layout
+
+    monkeypatch.setattr(FakeHandle, "get_layout", mismatched)
+    doc = FakeDocument()
+    with pytest.raises(ApplyError, match="layout identity"):
+        run_apply(doc, inputs)
+    assert doc.saves == 0
+
+
+def test_single_state_inspection_is_complete_and_independent(inputs):
+    from qlik_ctl.dsl.runtime import inspection_documents
+
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    state = asyncio.run(capture_live(doc))
+    snapshot, library = inspection_documents(state, APP)
+    assert len(snapshot["sheets"]) == 1
+    assert (
+        snapshot["modelFields"]
+        == state["modelFields"]
+        == [
+            "Count",
+            "FixtureCategory",
+            "FixtureYear",
+        ]
+    )
+    assert library["masterLibraryComplete"] is True
+    plan = plan_frontend(
+        inputs[0], snapshot, app_id=APP, baseline=baseline, library_snapshot=library
+    )
+    assert plan["summary"]["noop"] == 3
+    snapshot["libraryObjects"][0]["properties"]["new"] = True
+    assert "new" not in next(iter(library["masters"].values()))["properties"]
+    assert "new" not in next(iter(state["masters"].values()))
+    state["objects"]["sample__sheet__overview"]["cells"][0]["name"] = "missing"
+    with pytest.raises(ApplyError, match="missing visualization"):
+        inspection_documents(state, APP)
+
+
+def test_inspection_reports_the_expected_and_observed_visualization_parent(inputs):
+    from qlik_ctl.dsl.runtime import inspection_documents
+
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    state = asyncio.run(capture_live(doc))
+    sheet = next(
+        key for key, value in state["objects"].items() if value["qInfo"]["qType"] == "sheet"
+    )
+    cell_id = state["objects"][sheet]["cells"][0]["name"]
+    state["parents"][cell_id] = "unexpected-parent"
+    state["children"][sheet].remove(cell_id)
+    state["objects"][cell_id]["qInfo"]["qType"] = "unexpected-type"
+
+    snapshot, library = inspection_documents(state, APP)
+    assert snapshot["inspectionConflicts"] == [
+        {
+            "objectId": cell_id,
+            "declaredCellSheetId": sheet,
+            "observedEngineParentId": "unexpected-parent",
+            "declaredCellType": "kpi",
+            "observedEngineType": "unexpected-type",
+        }
+    ]
+    plan = plan_frontend(
+        inputs[0], snapshot, app_id=APP, baseline=baseline, library_snapshot=library
+    )
+    assert plan["status"] == "conflicts"
+    assert plan["inspectionConflicts"] == snapshot["inspectionConflicts"]
+    assert not any(entity["action"] in {"create", "update"} for entity in plan["entities"])
+
+
+def test_inspection_normalizes_engine_cell_type_aliases(inputs):
+    from qlik_ctl.dsl.runtime import inspection_documents
+
+    doc = FakeDocument()
+    run_apply(doc, inputs)
+    state = asyncio.run(capture_live(doc))
+    sheet = next(value for value in state["objects"].values() if value["qInfo"]["qType"] == "sheet")
+    sheet["cells"][0]["type"] = "K-P_I"
+    snapshot, _ = inspection_documents(state, APP)
+    assert "inspectionConflicts" not in snapshot
+
+
+def test_empty_master_inventory_cannot_hide_known_references(inputs):
+    doc = FakeDocument()
+    run_apply(doc, inputs)
+
+    async def empty():
+        return {"dimension": [], "measure": []}
+
+    doc.list_master_ids = empty
+    with pytest.raises(ApplyError, match="Master inventory omits"):
+        asyncio.run(capture_live(doc))
+
+
+def test_master_object_listing_must_match_the_persistent_inventory(inputs):
+    """The Engine lists master visualizations beside masters (0dc70d74e)."""
+    doc = FakeDocument()
+    run_apply(doc, inputs)
+    doc.props["mviz"] = {"qInfo": {"qId": "mviz", "qType": "masterobject"}}
+    state = asyncio.run(capture_live(doc))
+    assert state["objects"]["mviz"]["qInfo"]["qType"] == "masterobject"
+    assert "mviz" not in state["masters"]
+
+    async def listed_but_absent():
+        return {"dimension": [], "measure": [], "masterobject": ["ghost"]}
+
+    doc.list_master_ids = listed_but_absent
+    with pytest.raises(ApplyError, match="Master object outside the persistent inventory"):
+        asyncio.run(capture_live(doc))
+
+    async def unknown_kind():
+        return {"dimension": [], "measure": [], "bookmark": []}
+
+    doc.list_master_ids = unknown_kind
+    with pytest.raises(ApplyError, match="Incomplete master inventory"):
+        asyncio.run(capture_live(doc))
+
+
+def test_verified_post_state_can_drive_offline_noop_replay(inputs):
+    from qlik_ctl.dsl.runtime import inspection_documents
+
+    doc = FakeDocument()
+    result = run_apply(doc, inputs)
+    snapshot, library = inspection_documents(result["post"], APP)
+    replay = plan_frontend(
+        inputs[0], snapshot, app_id=APP, baseline=result["baseline"], library_snapshot=library
+    )
+    assert replay["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+    assert "NEVER_JOURNAL_THIS" not in json.dumps(result["post"])

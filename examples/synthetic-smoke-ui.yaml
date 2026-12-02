@@ -1,0 +1,42 @@
+# UI acceptance over the synthetic smoke specification: three objects, no fiscal
+# fields. Compiles offline; running it needs an inspected disposable app because
+# every checkpoint performs a real browser action.
+version: 1
+start_sheet: pilot
+steps:
+  - name: loaded
+    sheet: pilot
+    values:
+      - object: constant
+        text: "1"
+    texts:
+      - object: series
+        text: "Série synthétique"
+    table_headers:
+      - object: rows
+        text: "Pas synthétique"
+        visible: true
+    table_rows:
+      - object: rows
+        cells: ["1", "1"]
+      # The ordering form: row 4 appears below row 5 on the rendered axis.
+      - object: rows
+        cells: ["4", "1"]
+        before_cells: ["5", "1"]
+      # The absence form: no rendered row may match a fourth synthetic step.
+      - object: rows
+        cells: ["99", "1"]
+        visible: false
+  - name: reloaded
+    sheet: pilot
+    reload: true
+    values:
+      - object: constant
+        text: "1"
+cleanup:
+  - name: release
+    sheet: pilot
+    reload: true
+    values:
+      - object: constant
+        text: "1"

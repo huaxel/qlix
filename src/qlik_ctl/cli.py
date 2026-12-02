@@ -1,0 +1,269 @@
+"""Manage local Qlik SSO connections, inspect apps, and compile frontend specs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from importlib.metadata import version
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+from . import broker
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="qlik-ctl", description=__doc__)
+    parser.add_argument("--version", action="version", version=version("qlik-ctl"))
+    commands = parser.add_subparsers(dest="op", required=True)
+    broker.add_commands(commands)
+    for name in ("inspect", "script-hash", "masters"):
+        live = commands.add_parser(name)
+        live.add_argument("--app", type=UUID, required=True)
+        live.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
+        if name == "inspect":
+            live.add_argument("--output-dir", type=Path, required=True)
+        if name == "masters":
+            live.add_argument("--output", type=Path, required=True)
+
+    script = commands.add_parser("script", help="load-script preparation and validation")
+    script_ops = script.add_subparsers(dest="script_op", required=True)
+    patch = script_ops.add_parser("patch", help="apply reviewed literal edits offline")
+    patch.add_argument("source", type=Path)
+    patch.add_argument("--manifest", required=True, type=Path)
+    patch.add_argument("--output", required=True, type=Path)
+    diff = script_ops.add_parser("diff", help="write a private unified diff of two local scripts")
+    diff.add_argument("before", type=Path)
+    diff.add_argument("candidate", type=Path)
+    diff.add_argument("--output", type=Path, required=True)
+    script_plan = script_ops.add_parser(
+        "plan", help="compare candidate to live script without writing"
+    )
+    script_plan.add_argument("file", type=Path)
+    script_plan.add_argument("--app", type=UUID, required=True)
+    script_plan.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
+    script_plan.add_argument("--output", type=Path, required=True)
+    script_apply = script_ops.add_parser(
+        "apply", help="preview or explicitly save a reviewed script"
+    )
+    script_apply.add_argument("file", type=Path)
+    script_apply.add_argument("--review-plan", type=Path, required=True)
+    script_apply.add_argument(
+        "--apply", action="store_true", help="enable a persistent script save"
+    )
+    script_apply.add_argument("--confirm-plan", help="exact reviewed planHash")
+    script_apply.add_argument(
+        "--base-url", help="reviewed target endpoint, required for live apply"
+    )
+    script_apply.add_argument("--artifacts-dir", type=Path, help="existing recovery directory")
+    script_check = script_ops.add_parser("check", help="syntax check in a transient app")
+    script_check.add_argument("file", type=Path)
+    script_check.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
+    script_check.add_argument("--anchor-app", type=UUID, help="proxy route only; never opened")
+    script_check.add_argument(
+        "--seed-zero",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="set a numeric parser default only in the transient app; repeat as needed",
+    )
+
+    dsl = commands.add_parser("dsl", help="frontend authoring, validation, and delivery")
+    operations = dsl.add_subparsers(dest="dsl_op", required=True)
+    compile_cmd = operations.add_parser("compile")
+    compile_cmd.add_argument("spec", type=Path)
+    compile_cmd.add_argument("--check", action="store_true", help="validate without JSON output")
+    operations.add_parser("schema")
+    operations.add_parser("ui-schema", help="print the UI acceptance suite JSON Schema")
+    ui_run = operations.add_parser(
+        "ui-run", help="run a compiled suite through an explicit local browser driver"
+    )
+    ui_run.add_argument("manifest", type=Path)
+    ui_run.add_argument(
+        "--driver", type=Path, required=True, help="trusted local ES module exporting withTab"
+    )
+    ui_run.add_argument("--output", type=Path, required=True, help="new private report path")
+    for name in ("plan", "apply"):
+        review = operations.add_parser(name)
+        review.add_argument("spec", type=Path)
+        review.add_argument("--app", type=UUID, required=True)
+        review.add_argument("--snapshot", type=Path, required=True)
+        review.add_argument("--library", type=Path, dest="library_snapshot")
+        review.add_argument("--baseline", type=Path)
+        if name == "apply":
+            review.add_argument("--review-plan", type=Path, required=True)
+            review.add_argument("--apply", action="store_true", help="enable persistent writes")
+            review.add_argument("--confirm-plan", help="exact reviewed planHash")
+            review.add_argument("--base-url", help="required for live apply")
+            review.add_argument("--artifacts-dir", type=Path, help="required for live apply")
+    fields = operations.add_parser("validate-fields")
+    fields.add_argument("spec", type=Path)
+    fields.add_argument("inventory", type=Path)
+    fields.add_argument("--require-semantic-contracts", action="store_true")
+    expressions = operations.add_parser("validate-expressions")
+    expressions.add_argument("spec", type=Path)
+    expressions.add_argument("--app", type=UUID, required=True)
+    expressions.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
+    manifest = operations.add_parser("ui-manifest")
+    manifest.add_argument("spec", type=Path)
+    manifest.add_argument("suite", type=Path)
+    manifest.add_argument("--base-url", required=True)
+    manifest.add_argument("--app", type=UUID, required=True)
+    manifest.add_argument("--output", type=Path, required=True)
+    return parser
+
+
+def _read_broker_input(path: Path) -> str:
+    with path.open("rb") as source:
+        data = source.read(broker.MAX_REQUEST_BYTES + 1)
+    if len(data) > broker.MAX_REQUEST_BYTES:
+        raise ValueError("input exceeds the 4 MiB broker message limit")
+    return data.decode("utf-8")
+
+
+def _dsl(args: argparse.Namespace) -> Any:
+    from .dsl.compiler import compile_spec_to_dict
+    from .dsl.planner import load_plan_json, plan_frontend
+    from .dsl.schema import frontend_json_schema
+    from .dsl.spec import QlikSpecError, parse_spec
+
+    try:
+        if args.dsl_op == "schema":
+            return frontend_json_schema()
+        if args.dsl_op == "compile":
+            compiled = compile_spec_to_dict(args.spec)
+            return None if args.check else compiled
+        if args.dsl_op == "validate-fields":
+            from .field_check import check_fields
+
+            return check_fields(args.spec, args.inventory, args.require_semantic_contracts)
+        if args.dsl_op == "validate-expressions":
+            text = _read_broker_input(args.spec)
+            parse_spec(text)
+            return broker.ask(args.connection, op="check_frontend", app=str(args.app), text=text)
+        if args.dsl_op == "ui-schema":
+            from .dsl.ui_acceptance import UiSuite
+
+            return UiSuite.model_json_schema()
+        if args.dsl_op == "ui-run":
+            from .ui_run import run_ui
+
+            return run_ui(args.manifest, args.driver, args.output)
+        if args.dsl_op == "ui-manifest":
+            from .artifacts import durable_json
+            from .dsl.ui_acceptance import compile_ui_acceptance, load_ui_acceptance
+
+            manifest = compile_ui_acceptance(
+                parse_spec(args.spec),
+                load_ui_acceptance(args.suite),
+                broker.endpoint(args.base_url),
+                str(args.app),
+            )
+            durable_json(args.output, manifest)
+            return {"output": str(args.output), "steps": len(manifest["steps"])}
+        return plan_frontend(
+            parse_spec(args.spec),
+            load_plan_json(args.snapshot),
+            app_id=str(args.app),
+            library_snapshot=load_plan_json(args.library_snapshot)
+            if args.library_snapshot
+            else None,
+            baseline=load_plan_json(args.baseline) if args.baseline else None,
+        )
+    except QlikSpecError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _run(args: argparse.Namespace) -> Any:
+    if args.op == "dsl":
+        return _dsl(args)
+    if args.op == "script":
+        if args.script_op == "patch":
+            from .script_patch import prepare
+
+            return prepare(args.source, args.manifest, args.output)
+        if args.script_op == "diff":
+            from .script_diff import write_diff
+
+            return write_diff(args.before, args.candidate, args.output)
+        if args.script_op == "plan":
+            from .artifacts import durable_json
+            from .script_plan import plan_script
+
+            if args.output.exists() or args.output.is_symlink():
+                raise FileExistsError(f"Artifact already exists: {args.output}")
+            candidate = args.file.read_bytes()
+            observed = broker.ask(args.connection, op="script_plan_basis", app=str(args.app))
+            plan = plan_script(candidate, args.app, observed)
+            durable_json(args.output, plan)
+            return {
+                "status": plan["status"],
+                "planHash": plan["planHash"],
+                "output": str(args.output),
+            }
+        return broker.ask(
+            args.connection,
+            op="check_script",
+            text=_read_broker_input(args.file),
+            anchor=str(args.anchor_app) if args.anchor_app else None,
+            seed_zero=args.seed_zero,
+        )
+    if args.op == "masters":
+        from .artifacts import durable_json
+
+        if args.output.exists():
+            raise FileExistsError(f"Artifact already exists: {args.output}")
+        report = broker.ask(args.connection, op="qrs_masters", app=str(args.app), timeout=600)
+        durable_json(args.output, report)
+        return {
+            "appId": report["appId"],
+            "output": str(args.output),
+            "masters": len(report["masters"]),
+        }
+    if args.op in {"inspect", "script-hash"}:
+        if args.op == "script-hash":
+            return broker.ask(args.connection, op="script_hash", app=str(args.app))
+        from .engine.client import write_private_json
+
+        directory = args.output_dir
+        if directory.exists():
+            raise FileExistsError(f"Inspection directory already exists: {directory}")
+        result = broker.ask(args.connection, op="inspect", app=str(args.app), timeout=600)
+        directory.mkdir(mode=0o700)
+        write_private_json(directory / "app.json", result["snapshot"])
+        write_private_json(directory / "library.json", result["library"])
+        return {"appId": str(args.app), "outputDir": str(directory)}
+    return broker.run_command(args)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    try:
+        if args.op == "script" and args.script_op == "apply":
+            from .script_apply import run as run_script_apply
+
+            return run_script_apply(args)
+        if args.op == "dsl" and args.dsl_op == "apply":
+            from .frontend_apply import run
+
+            return run(args)
+        result = _run(args)
+        if result is not None:
+            print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
+        if args.op == "dsl" and args.dsl_op == "ui-run" and result["passed"] is not True:
+            return 1
+        if (
+            (args.op == "script" and args.script_op == "check")
+            or (args.op == "dsl" and args.dsl_op in {"validate-fields", "validate-expressions"})
+        ) and result["valid"] is not True:
+            return 1
+    except (ValueError, OSError) as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
