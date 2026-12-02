@@ -5,9 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +63,73 @@ async def execute(
         )
 
 
+@dataclass(frozen=True)
+class BrokeredApply:
+    spec: FrontendSpec
+    snapshot: dict[str, Any]
+    reviewed: dict[str, Any]
+    baseline: dict[str, Any] | None
+    library: dict[str, Any] | None
+    confirm: str
+    app: str
+    journal: RecoveryJournal
+
+
+def prepare_brokered_apply(req: dict[str, Any], endpoint: str, app: str) -> BrokeredApply:
+    if req.get("endpoint") != endpoint:
+        raise ValueError("Broker endpoint does not match the confirmed apply target.")
+    spec_data, snapshot, reviewed = (req.get(key) for key in ("spec", "snapshot", "reviewed"))
+    baseline, library = req.get("baseline"), req.get("library")
+    confirm, path = req.get("confirm"), req.get("recovery_dir")
+    if (
+        not isinstance(spec_data, dict)
+        or not isinstance(snapshot, dict)
+        or not isinstance(reviewed, dict)
+        or any(item is not None and not isinstance(item, dict) for item in (baseline, library))
+        or not isinstance(confirm, str)
+        or not isinstance(path, str)
+    ):
+        raise ValueError("Invalid brokered frontend apply input.")
+    spec = parse_spec(spec_data)
+    require_live_supported(spec)
+    computed = plan_frontend(
+        spec, snapshot, app_id=app, baseline=baseline, library_snapshot=library
+    )
+    if (
+        computed["status"] != "reviewable"
+        or confirm != computed["planHash"]
+        or canonical_json(computed) != canonical_json(reviewed)
+    ):
+        raise ValueError("Broker requires the exact conflict-free reviewed plan.")
+    directory = broker.recovery_directory(path)
+    return BrokeredApply(
+        spec,
+        snapshot,
+        reviewed,
+        baseline,
+        library,
+        confirm,
+        app,
+        RecoveryJournal(directory, endpoint),
+    )
+
+
+async def brokered_apply(doc: Any, prepared: BrokeredApply) -> dict[str, Any]:
+    result = await apply_frontend(
+        doc,
+        prepared.spec,
+        prepared.snapshot,
+        app_id=prepared.app,
+        reviewed_plan=prepared.reviewed,
+        confirm_plan=prepared.confirm,
+        checkpoint=prepared.journal.checkpoint,
+        baseline=prepared.baseline,
+        library_snapshot=prepared.library,
+    )
+    durable_json(prepared.journal.directory / "baseline.json", result["baseline"])
+    return {"saved": result["saved"]}
+
+
 def run(args: argparse.Namespace) -> int:
     run_directory: Path | None = None
     try:
@@ -94,29 +161,34 @@ def run(args: argparse.Namespace) -> int:
                 "Live apply requires a conflict-free plan and its exact reviewed planHash."
             )
         require_live_supported(spec)
-        try:
-            lock = broker.lock_endpoint(args.base_url)
-        except BlockingIOError:
-            raise ValueError(
-                "Another local broker or apply holds this endpoint; coordinate before applying."
-            ) from None
-        try:
-            # Only now, after explicit confirmation, create private recovery artifacts.
-            run_directory = args.artifacts_dir.resolve() / uuid.uuid4().hex
-            run_directory.mkdir(parents=True, mode=0o700, exist_ok=False)
-            journal = RecoveryJournal(run_directory, args.base_url)
-            try:
-                result = asyncio.run(
-                    execute(args, spec, snapshot, reviewed, baseline, library, journal)
-                )
-            except QlikSessionLimitError:
-                broker.note_session_limit(args.base_url)
-                raise ValueError("Engine refused the session; endpoint cooldown started.") from None
+        # Only now, after explicit confirmation, create private recovery artifacts.
+        run_directory = args.artifacts_dir.resolve() / uuid.uuid4().hex
+        run_directory.mkdir(parents=True, mode=0o700, exist_ok=False)
+        journal = RecoveryJournal(run_directory, args.base_url)
+        if args.connection:
+            result = broker.ask(
+                args.connection,
+                timeout=300,
+                op="apply_frontend",
+                app=args.app_id,
+                endpoint=args.base_url,
+                spec=spec.model_dump(mode="json"),
+                snapshot=snapshot,
+                reviewed=reviewed,
+                baseline=baseline,
+                library=library,
+                confirm=args.confirm_plan,
+                recovery_dir=str(run_directory),
+            )
+        else:
+            result = asyncio.run(
+                execute(args, spec, snapshot, reviewed, baseline, library, journal)
+            )
             durable_json(run_directory / "baseline.json", result["baseline"])
-        finally:
-            os.close(lock)
         print(f"Verified frontend; saved={result['saved']}; recovery/baseline: {run_directory}")
         return 0
+    except QlikSessionLimitError:
+        print("Error: Engine refused the session; endpoint cooldown started.", file=sys.stderr)
     except (QlikSpecError, OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
     except Exception as exc:

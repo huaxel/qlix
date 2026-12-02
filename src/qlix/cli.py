@@ -58,6 +58,7 @@ def _parser() -> argparse.ArgumentParser:
         "--base-url", help="reviewed target endpoint, required for live apply"
     )
     script_apply.add_argument("--artifacts-dir", type=Path, help="existing recovery directory")
+    script_apply.add_argument("--connection", help="reuse an explicitly script-enabled broker")
     script_check = script_ops.add_parser("check", help="syntax check in a transient app")
     script_check.add_argument("file", type=Path)
     script_check.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
@@ -97,6 +98,7 @@ def _parser() -> argparse.ArgumentParser:
             review.add_argument("--apply", action="store_true", help="enable persistent writes")
             review.add_argument("--confirm-plan", help="exact reviewed planHash")
             review.add_argument("--base-url", help="required for live apply")
+            review.add_argument("--connection", help="reuse an explicitly write-enabled broker")
             review.add_argument("--artifacts-dir", type=Path, help="required for live apply")
     fields = operations.add_parser("validate-fields")
     fields.add_argument("spec", type=Path)

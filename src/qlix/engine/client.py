@@ -38,6 +38,7 @@ import asyncio
 import copy
 import json
 import logging
+import os
 import secrets
 import shutil
 import string
@@ -1261,7 +1262,32 @@ async def end_proxy_session(page: Any, base_url: str) -> bool:
 
 @asynccontextmanager
 async def browser_page(base_url: str) -> AsyncIterator[Any]:
-    """Yield one authenticated Qlik browser page.
+    """Yield an authenticated page under the same endpoint lease as the CLI broker."""
+    from qlix import broker
+
+    clean_base = broker.endpoint(base_url)
+    fd = None
+    if _ACTIVE_BROWSER.get() is None:
+        try:
+            fd = broker.lock_endpoint(clean_base)
+        except BlockingIOError:
+            raise ValueError(
+                "Qlik endpoint already leased locally; use the existing broker or wait for release."
+            ) from None
+    try:
+        async with _browser_page(clean_base) as page:
+            yield page
+    except QlikSessionLimitError:
+        broker.note_session_limit(clean_base)
+        raise
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+@asynccontextmanager
+async def _browser_page(base_url: str) -> AsyncIterator[Any]:
+    """Yield an authenticated page; the caller must already hold the endpoint lease.
 
     This shared sign-in supports both the Engine WebSocket and cookie-authenticated
     QRS REST calls. The outermost call launches the browser and, on exit, ends its
