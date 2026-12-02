@@ -1,7 +1,7 @@
 import hashlib
 import json
 
-from qlik_ctl.cli import main
+from qlix.cli import main
 
 
 def test_private_offline_diff_preserves_line_endings_and_never_clobbers(tmp_path, capsys):

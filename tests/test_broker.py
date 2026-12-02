@@ -14,8 +14,8 @@ import time
 import unittest
 from pathlib import Path
 
-CLI = [sys.executable, "-m", "qlik_ctl.cli"]
-PACKAGE = Path(__file__).resolve().parents[1] / "src/qlik_ctl"
+CLI = [sys.executable, "-m", "qlix.cli"]
+PACKAGE = Path(__file__).resolve().parents[1] / "src/qlix"
 
 FAKE = """
 import asyncio
@@ -116,7 +116,7 @@ class EngineSession:
     async def rpc(self, h, m, *args):
         if m == 'GetDocList':
             if os.environ.get('FAKE_TERMINAL_UNAVAILABLE'):
-                from qlik_ctl.engine.terminal_page import TerminalPageUnavailableError
+                from qlix.engine.terminal_page import TerminalPageUnavailableError
                 raise TerminalPageUnavailableError('terminal-browser evaluation failed')
             if os.environ.get('FAKE_SESSION_LIMIT'):
                 raise QlikSessionLimitError('session limit reached (code 1001)')
@@ -161,15 +161,17 @@ class EngineSession:
 
 def make_env(tmp, **extra):
     p = Path(tmp)
-    package = p / "qlik_ctl"
+    package = p / "qlix"
     shutil.copytree(PACKAGE, package, dirs_exist_ok=True)
     (package / "engine/client.py").rename(package / "engine/real_client.py")
     (package / "engine/client.py").write_text(FAKE)
+    runtime = p / "runtime"
+    runtime.mkdir(mode=0o700, exist_ok=True)
     return dict(
         os.environ,
         HOME=tmp,
         PYTHONPATH=tmp,
-        XDG_RUNTIME_DIR=tmp,
+        XDG_RUNTIME_DIR=str(runtime),
         XDG_STATE_HOME=tmp + "/state",
         QLIK_CONNECTION="work",
         LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH") or "/nonexistent",
@@ -456,7 +458,7 @@ class Lifecycle(unittest.TestCase):
                 self.assertIn("timed out waiting", error["error"])
                 with socket.socket(socket.AF_UNIX) as client:
                     client.settimeout(3)
-                    client.connect(str(p / "qlik-ctl/work.sock"))
+                    client.connect(str(p / "runtime/qlix/work.sock"))
                     client.shutdown(socket.SHUT_WR)
                     self.assertEqual(client.recv(1), b"")
                 self.assertTrue(self._call(env, "disconnect", "work")["stopped"])
@@ -514,7 +516,7 @@ class Lifecycle(unittest.TestCase):
                 error = self._call(env, "connect", "alias", "--url", url, "--wait", ok=False)
                 self.assertIn("session-limit cooldown", error["error"])
                 self.assertEqual((p / "logins").read_text(), "login\n")
-                (marker,) = (p / "qlik-ctl").glob("*.session-limit")
+                (marker,) = (p / "runtime/qlix").glob("*.session-limit")
                 past = time.time() - 301
                 os.utime(marker, (past, past))
                 env_ok = dict(env)
@@ -543,7 +545,7 @@ class Lifecycle(unittest.TestCase):
             # disconnect --all stops active brokers and removes stale sockets.
             self._call(env, "connect", "work", "--url", url, "--wait")
             self._call(env, "connect", "other", "--url", "https://other.invalid/proxy", "--wait")
-            stale = p / "qlik-ctl/stale.sock"
+            stale = p / "runtime/qlix/stale.sock"
             stale.touch()
             res = self._call(env, "disconnect", "--all")
             self.assertEqual(

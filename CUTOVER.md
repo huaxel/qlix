@@ -1,6 +1,6 @@
 # Remove the old Qlik implementations
 
-`qlik-ctl` owns generic connection, QIX/QRS and frontend delivery code. Atom owns deployment defaults and business behavior. Dotfiles owns installation, operator defaults and Rex wiring. Do not retain local import shims or vendor the package in either repository.
+`qlix` owns generic connection, QIX/QRS and frontend delivery code. Atom owns deployment defaults and business behavior. Dotfiles owns installation, operator defaults and Rex wiring. Do not retain local import shims or vendor the package in either repository.
 
 ## Cutover criteria
 
@@ -21,20 +21,20 @@ Do not remove the remaining Atom implementation merely because a wheel builds or
 
 1. Configure the package source and regenerate the Python lock with `uv`. Verify a clean sync without local `PYTHONPATH` additions.
 2. Put the virtual-proxy URL in Atom deployment configuration. Calls that depended on Atom's implicit default must pass it explicitly; the package intentionally has no deployment-specific default. Keep vehicle-specific `qlik_frontend.operational` logic in its Atom domain, not in the distributed DSL.
-3. Switch callers to `qlik_ctl.engine.client`, `qlik_ctl.auth.browser`, and `qlik_ctl.dsl`. Replace generic CLI invocations with the packaged commands once their flags and output formats are validated. Keep domain validators, script builders, QVS/DSL project assets and application bindings in Atom. Repoint any domain CLI that depends on a helper in an old standalone file before removing that file.
+3. Switch callers to `qlix.engine.client`, `qlix.auth.browser`, and `qlix.dsl`. Replace generic CLI invocations with the packaged commands once their flags and output formats are validated. Keep domain validators, script builders, QVS/DSL project assets and application bindings in Atom. Repoint any domain CLI that depends on a helper in an old standalone file before removing that file.
 4. Run Atom's data-free gate. On an authorized disposable test environment, verify client authentication, representative inspection, syntax check, and a dry-run plan made from a real snapshot. Verify any workflows that use raw Engine RPC or produce local artifacts, not just imports.
 5. Delete superseded implementations and duplicate tests after the callers pass; retain Atom-specific integration and domain regression tests. Search for old imports, CLI names, path setup and docs. Package QRS app discovery emits JSON, whereas the old app listing also wrote CSV; check consumers before treating those surfaces as identical.
 
 ## Dotfiles
 
-1. Replace the `home/common.nix` symlink to `bin/qlik` with installation wiring for the pinned package, browser extra and a supported Chromium runtime. If the `qlik` alias is kept, it must only exec `qlik-ctl`. Update `skills/qlik/SKILL.md` and the Justfile test target; remove `QLIK_ATOM_ROOT` setup.
+1. Replace the `home/common.nix` symlink to `bin/qlik` with installation wiring for the pinned package, browser extra and a supported Chromium runtime. If the `qlik` alias is kept, it must only exec `qlix`. Update `skills/qlik/SKILL.md` and the Justfile test target; remove `QLIK_ATOM_ROOT` setup.
 2. In your Rex session, verify named connection reuse between terminals, Engine availability, and metadata commands. Brokers have separate profiles; coordinate reuse and shut down the old broker with its own command only when no other terminal needs it. Never copy cookies or remove active browser locks.
 3. Remove `bin/qlik` and the duplicated broker lifecycle tests once the installed replacement is working. Keep only a small wiring smoke test if needed.
 
 ## Disposable rehearsal (local `0.1.0` wheel)
 
-- `uv run --with` exercised Atom after removing its Engine, browser auth and generic DSL files in an archived copy and remapping 149 Python files. The Qlik-focused data-free suite passed 2,420 tests. One hidden dependency surfaced: the PRI review bundle hashes compiler source files. At cutover, fingerprint the installed `qlik_ctl.dsl` resources and distribution version, not absent `python/libs/core/qlik_frontend/*.py` paths.
-- An isolated `uv tool install` proved the installed executable works without the Atom checkout and that a thin alias can call it. Tested version, local connection listing and offline compile only; Rex live session reuse was not tested. If official `qlik` is installed alongside this tool, use `qlik-ctl` as the entry point rather than shadowing it with an alias.
+- `uv run --with` exercised Atom after removing its Engine, browser auth and generic DSL files in an archived copy and remapping 149 Python files. The Qlik-focused data-free suite passed 2,420 tests. One hidden dependency surfaced: the PRI review bundle hashes compiler source files. At cutover, fingerprint the installed `qlix.dsl` resources and distribution version, not absent `python/libs/core/qlik_frontend/*.py` paths.
+- An isolated `uv tool install` proved the installed executable works without the Atom checkout and that a thin alias can call it. Tested version, local connection listing and offline compile only; Rex live session reuse was not tested. If official `qlik` is installed alongside this tool, use `qlix` as the entry point rather than shadowing it with an alias.
 
 ## Dotfiles live smoke and retirement
 

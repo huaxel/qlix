@@ -4,9 +4,9 @@ from uuid import UUID
 
 import pytest
 
-from qlik_ctl import broker
-from qlik_ctl.cli import main
-from qlik_ctl.script_plan import plan_script
+from qlix import broker
+from qlix.cli import main
+from qlix.script_plan import plan_script
 
 APP = UUID("00000000-0000-0000-0000-000000000001")
 ENDPOINT = "https://example.invalid/proxy"

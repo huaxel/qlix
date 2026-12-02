@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buttonEnabled, countVisibleMatchingRows, decodeImageUrl, manifestDigest, opaqueHex, readOpaqueColor, runUiAcceptance, validateManifest, visibleBackgroundUrl, visibleButtonBackground, visibleSheetLogoUrl } from "../src/qlik_ctl/dsl/frontend_ui_acceptance.mjs";
+import { buttonEnabled, countVisibleMatchingRows, decodeImageUrl, manifestDigest, opaqueHex, readOpaqueColor, runUiAcceptance, validateManifest, visibleBackgroundUrl, visibleButtonBackground, visibleSheetLogoUrl } from "../src/qlix/dsl/frontend_ui_acceptance.mjs";
 
 // Advance fake browser time on observations instead of depending on CI scheduling.
 let observedTime;

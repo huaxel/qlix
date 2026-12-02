@@ -1,6 +1,6 @@
 # Preparing a release
 
-`qlik-ctl` is MIT-licensed. Source provenance is documented in [README.md](README.md). Qlik is not the publisher of this package.
+`qlix` is MIT-licensed. Source provenance is documented in [README.md](README.md). Qlik is not the publisher of this package.
 
 1. Choose a new version if the same version was ever uploaded. Check PyPI name acceptance separately; a missing listing does not reserve the name.
 2. Verify and build from the intended source revision with `uv run --extra browser ruff check`, `uv run --extra browser mypy src`, `uv run --extra browser pytest`, then `uv build`.

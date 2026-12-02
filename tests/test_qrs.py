@@ -3,8 +3,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from qlik_ctl.engine import qrs
-from qlik_ctl.engine.client import QlikApiError
+from qlix.engine import qrs
+from qlix.engine.client import QlikApiError
 
 APP = "00000000-0000-0000-0000-000000000001"
 OTHER = "00000000-0000-0000-0000-000000000002"

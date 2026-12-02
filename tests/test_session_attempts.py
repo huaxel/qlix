@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from qlik_ctl.engine.client import _ENGINE_SHIM_JS
+from qlix.engine.client import _ENGINE_SHIM_JS
 
 
 @pytest.mark.parametrize("code", [1001, 1006])

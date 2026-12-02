@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from qlik_ctl.auth import browser as auth
+from qlix.auth import browser as auth
 
 
 @pytest.mark.parametrize(

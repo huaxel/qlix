@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from qlik_ctl.cli import main
+from qlix.cli import main
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 APP = "00000000-0000-0000-0000-000000000001"

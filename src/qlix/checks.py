@@ -47,7 +47,7 @@ async def check_script(
                 "CreateVariableEx",
                 [
                     {
-                        "qInfo": {"qId": f"qlik-ctl-syntax-{name}", "qType": "Variable"},
+                        "qInfo": {"qId": f"qlix-syntax-{name}", "qType": "Variable"},
                         "qName": name,
                         "qDefinition": "0",
                     }
