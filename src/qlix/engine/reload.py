@@ -126,8 +126,11 @@ async def monitored_reload(
     """
     if not session_app_id.startswith("SessionApp_"):
         raise ValueError("Only a temporary session app may be monitored")
-    if min(timeout_seconds, poll_seconds, cancel_wait_seconds) <= 0:
-        raise ValueError("Monitoring durations must be positive")
+    if not all(
+        math.isfinite(value) and value > 0
+        for value in (timeout_seconds, poll_seconds, cancel_wait_seconds)
+    ):
+        raise ValueError("Monitoring durations must be positive and finite")
     record({"event": "start", "session_app_id": session_app_id, "handle": handle})
     task = asyncio.create_task(
         session.rpc(

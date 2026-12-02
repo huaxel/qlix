@@ -435,7 +435,7 @@ export async function runUiAcceptance(tab, manifest, { timeoutMs = 10000, disabl
     for (const label of ["Opening the sheet", "Loading..."]) {
       const startup = tab.playwright.getByText(label, {exact: true});
       if (immediate) requireThat(!await startup.isVisible());
-      else await startup.waitFor({state: "hidden", timeoutMs});
+      else await startup.waitFor({state: "hidden", timeout: timeoutMs});
     }
   }
   async function readButton(item, immediate = false) {
@@ -471,7 +471,7 @@ export async function runUiAcceptance(tab, manifest, { timeoutMs = 10000, disabl
     else await poll(() => content(s.readyObject).isVisible());
     stage = "client_readiness";
     if (unchanged) requireThat(!await loader().isVisible());
-    else await loader().waitFor({state: "hidden", timeoutMs});
+    else await loader().waitFor({state: "hidden", timeout: timeoutMs});
     // Qlik renders container controls before the initial sheet-opening overlay clears.
     await startupHidden(unchanged);
     for (const [i, row] of (s.tabRows ?? []).entries()) {
@@ -527,13 +527,13 @@ export async function runUiAcceptance(tab, manifest, { timeoutMs = 10000, disabl
       requireThat(menuCount <= 1);
       if (menuCount === 0) continue; // Qlik omits overflow controls when only one tab is visible.
       await requireActionSheet(s.expectSheet);
-      await menu.click({timeoutMs});
+      await menu.click({timeout: timeoutMs});
       await observe();
       await checkSessionLimit();
       const list = tab.playwright.getByRole("list");
       try {
         stage = `hidden_tab_menu_readiness_${i + 1}`;
-        await list.waitFor({state: "visible", timeoutMs});
+        await list.waitFor({state: "visible", timeout: timeoutMs});
         stage = `hidden_tab_menu_${i + 1}`;
         await verifyAbsent(async () => await list.getByText(hidden.label, {exact: true}).count() === 0);
       } finally {
@@ -545,9 +545,9 @@ export async function runUiAcceptance(tab, manifest, { timeoutMs = 10000, disabl
           const active = content(hidden.id).locator('[role="tab"][aria-selected="true"]');
           requireThat(await active.count() === 1);
           await requireActionSheet(s.expectSheet);
-          await active.click({timeoutMs});
+          await active.click({timeout: timeoutMs});
           await observe();
-          await list.waitFor({state: "hidden", timeoutMs});
+          await list.waitFor({state: "hidden", timeout: timeoutMs});
           stage = assertionStage;
         }
       }
@@ -556,7 +556,7 @@ export async function runUiAcceptance(tab, manifest, { timeoutMs = 10000, disabl
       stage = `text_${i + 1}`;
       const target = content(t.id);
       await verify(async () => await target.isVisible() &&
-        (await target.innerText({timeoutMs})).replace(/\s+/g, " ").includes(t.text.replace(/\s+/g, " ")));
+        (await target.innerText({timeout: timeoutMs})).replace(/\s+/g, " ").includes(t.text.replace(/\s+/g, " ")));
     }
     for (const [i, h] of (s.tableHeaders || []).entries()) {
       stage = `table_header_${i + 1}`;
@@ -630,8 +630,8 @@ export async function runUiAcceptance(tab, manifest, { timeoutMs = 10000, disabl
       stage = `value_${i + 1}`;
       const value = content(v.id).getByTestId("kpi-value");
       if (unchanged) requireThat(await value.isVisible());
-      else await value.waitFor({state: "visible", timeoutMs});
-      await verify(async () => (await value.innerText({timeoutMs})).trim() === v.text);
+      else await value.waitFor({state: "visible", timeout: timeoutMs});
+      await verify(async () => (await value.innerText({timeout: timeoutMs})).trim() === v.text);
     }
     for (const [i, c] of s.colors.entries()) {
       stage = `color_${i + 1}`;
@@ -690,7 +690,7 @@ export async function runUiAcceptance(tab, manifest, { timeoutMs = 10000, disabl
             for (const v of changedValues) {
               const value = content(v.id).getByTestId("kpi-value");
               if (!await value.isVisible()) { previous = null; return false; }
-              const text = (await value.innerText({timeoutMs})).trim();
+              const text = (await value.innerText({timeout: timeoutMs})).trim();
               if (!text || text === v.text) { previous = null; return false; }
               observed.push(text);
             }
@@ -706,28 +706,28 @@ export async function runUiAcceptance(tab, manifest, { timeoutMs = 10000, disabl
         stage = "click";
         await requireActionSheet(s.sheet);
         if (!s.click.enabled) disabledUntil = Date.now() + disabledObservationMs;
-        await button(s.click).click({force: !s.click.enabled, timeoutMs});
+        await button(s.click).click({force: !s.click.enabled, timeout: timeoutMs});
         await observe();
       } else if (s.clickKpiLink !== undefined) {
         stage = "kpi_link_readiness";
         requireThat(await atSheet(s.sheet));
         const target = content(s.clickKpiLink.id);
         await poll(() => target.isVisible());
-        await loader().waitFor({state: "hidden", timeoutMs});
+        await loader().waitFor({state: "hidden", timeout: timeoutMs});
         await startupHidden();
         stage = "kpi_link_first_click";
         await requireActionSheet(s.sheet);
-        await target.click({timeoutMs});
+        await target.click({timeout: timeoutMs});
         await observe();
         stage = "kpi_link_second_click";
         await requireActionSheet(s.sheet);
-        await target.click({timeoutMs});
+        await target.click({timeout: timeoutMs});
         await observe();
       } else if (s.selectTab !== null) {
         stage = "tab_action";
         requireThat(await atSheet(s.sheet));
         await poll(() => content(s.selectTab.id).isVisible());
-        await loader().waitFor({state: "hidden", timeoutMs});
+        await loader().waitFor({state: "hidden", timeout: timeoutMs});
         await poll(() => content(s.selectTab.id).getByRole("tablist").isVisible());
         await startupHidden();
         const target = nativeTab(s.selectTab);
@@ -735,20 +735,20 @@ export async function runUiAcceptance(tab, manifest, { timeoutMs = 10000, disabl
         requireThat(count <= 1);
         if (count === 1) {
           await requireActionSheet(s.sheet);
-          await target.click({timeoutMs});
+          await target.click({timeout: timeoutMs});
           await observe();
         } else {
           const menu = content(s.selectTab.id).getByRole("button", {name: "Open list of tabs button", exact: true});
           requireThat(await menu.count() === 1);
           await requireActionSheet(s.sheet);
-          await menu.click({timeoutMs});
+          await menu.click({timeout: timeoutMs});
           await observe();
           await checkSessionLimit();
           const option = tab.playwright.getByRole("list").getByText(s.selectTab.label, {exact: true});
-          await option.waitFor({state: "visible", timeoutMs});
+          await option.waitFor({state: "visible", timeout: timeoutMs});
           requireThat(await option.count() === 1);
           await requireActionSheet(s.sheet);
-          await option.click({timeoutMs});
+          await option.click({timeout: timeoutMs});
           await observe();
         }
       } else if (s.reload) {
@@ -768,7 +768,7 @@ export async function runUiAcceptance(tab, manifest, { timeoutMs = 10000, disabl
           requireThat(await atSheet(s.expectSheet) && !await loader().isVisible());
           for (const v of changedValues) {
             const value = content(v.id).getByTestId("kpi-value");
-            requireThat(await value.isVisible() && (await value.innerText({timeoutMs})).trim() === v.text);
+            requireThat(await value.isVisible() && (await value.innerText({timeout: timeoutMs})).trim() === v.text);
           }
         } while (Date.now() < deadline);
       }

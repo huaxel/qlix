@@ -547,15 +547,42 @@ class Lifecycle(unittest.TestCase):
             self._call(env, "connect", "other", "--url", "https://other.invalid/proxy", "--wait")
             stale = p / "runtime/qlix/stale.sock"
             stale.touch()
-            res = self._call(env, "disconnect", "--all")
-            self.assertEqual(
-                sorted(r["disconnecting"] for r in res["disconnected"]),
-                ["other", "work"],
-            )
-            self.assertTrue(all(r["stopped"] for r in res["disconnected"]))
-            self.assertEqual(res["cleaned"], ["stale"])
-            self.assertFalse(stale.exists())
-            self.assertEqual(self._call(env, "connections"), [])
+            try:
+                self.assertEqual(
+                    sorted(row["name"] for row in self._call(env, "connections")),
+                    ["other", "work"],
+                )
+                res = self._call(env, "disconnect", "--all")
+                self.assertEqual(
+                    sorted(r["disconnecting"] for r in res["disconnected"]),
+                    ["other", "work"],
+                )
+                self.assertTrue(all(r["stopped"] for r in res["disconnected"]))
+                self.assertEqual(res["cleaned"], ["stale"])
+                self.assertFalse(stale.exists())
+                self.assertEqual(self._call(env, "connections"), [])
+            finally:
+                for row in self._call(env, "connections"):
+                    self._call(env, "disconnect", row["name"])
+
+    def test_reconnect_validates_options_before_disconnecting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = make_env(tmp)
+            url = "https://example.invalid/proxy"
+            before = self._call(env, "connect", "work", "--url", url, "--wait")
+            try:
+                err_idle = self._call(env, "reconnect", "work", "--idle-timeout", "-1", ok=False)
+                self.assertIn("non-negative", err_idle["error"])
+                err_tb = self._call(
+                    env, "reconnect", "work", "--backend", "terminal-browser", ok=False
+                )
+                self.assertIn("--browser and --target are required", err_tb["error"])
+                (still_live,) = self._call(env, "connections")
+                self.assertEqual(still_live["pid"], before["pid"])
+                self.assertEqual(still_live["state"], "ready")
+            finally:
+                if self._call(env, "connections"):
+                    self._call(env, "disconnect", "work")
 
     def test_cli_error_messages(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -73,3 +73,89 @@ def test_ui_manifest_is_private_and_never_replaces_existing_file(tmp_path):
     assert output.stat().st_mode & 0o777 == 0o600
     assert main(args) == 1
     assert output.read_bytes() == original
+
+
+def test_audits_include_container_show_conditions_and_mini_chart_dimension_field():
+    from qlix.dsl.expression_audit import collect_expressions, collect_variables
+    from qlix.dsl.field_audit import collect_fields
+    from qlix.dsl.spec import parse_spec
+
+    spec = parse_spec(
+        {
+            "version": 1,
+            "app": "demo",
+            "dimensions": {"d": {"field": "F1", "label": "D"}},
+            "measures": {
+                "m": {
+                    "expression": "Sum(F1)",
+                    "label": "M",
+                    "format": "integer",
+                    "field_dependencies": ["F1"],
+                }
+            },
+            "sheets": {
+                "s1": {
+                    "title": "S1",
+                    "grid": [24, 12],
+                    "objects": {
+                        "k1": {"type": "kpi", "measure": "m"},
+                        "c1": {
+                            "type": "container",
+                            "position": [0, 0, 12, 6],
+                            "tabs": [
+                                {
+                                    "object": "k1",
+                                    "label": "T1",
+                                    "show_condition": {
+                                        "expression": "=$(vTabFlag) = 1",
+                                        "field_dependencies": ["F_TAB"],
+                                    },
+                                }
+                            ],
+                        },
+                        "k2": {"type": "kpi", "measure": "m"},
+                        "lc1": {
+                            "type": "layout_container",
+                            "position": [12, 0, 12, 6],
+                            "layout_items": [
+                                {
+                                    "object": "k2",
+                                    "label": "L1",
+                                    "bounds": [0, 0, 100, 100],
+                                    "show_condition": {
+                                        "expression": "=$(vItemFlag) = 1",
+                                        "field_dependencies": ["F_ITEM"],
+                                    },
+                                }
+                            ],
+                        },
+                        "t1": {
+                            "type": "table",
+                            "dimension": "d",
+                            "measure": "m",
+                            "position": [0, 6, 12, 6],
+                            "columns": {
+                                "m": {"mini_chart": {"type": "bars", "dimension_field": "F_MINI"}}
+                            },
+                        },
+                        "g1": {
+                            "type": "gauge",
+                            "measure": "m",
+                            "position": [12, 6, 12, 6],
+                            "gauge_min_expression": "=$(vMin)",
+                            "gauge_max_expression": "=$(vMax)",
+                        },
+                    },
+                }
+            },
+        }
+    )
+    expressions = {use.location: use.expression for use in collect_expressions(spec)}
+    assert expressions["sheets.s1.objects.c1.tabs[0].show_condition"] == "$(vTabFlag) = 1"
+    assert expressions["sheets.s1.objects.lc1.layout_items[0].show_condition"] == "$(vItemFlag) = 1"
+    assert expressions["sheets.s1.objects.g1.gauge_min_expression"] == "$(vMin)"
+    assert expressions["sheets.s1.objects.g1.gauge_max_expression"] == "$(vMax)"
+    variables = {use.name for use in collect_variables(spec)}
+    assert {"vTabFlag", "vItemFlag", "vMin", "vMax"} <= variables
+    fields = {use.location: use.name for use in collect_fields(spec)}
+    assert fields["sheets.s1.objects.t1.columns.m.mini_chart.dimension_field"] == "F_MINI"

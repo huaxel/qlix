@@ -69,6 +69,7 @@ class Page:
         )
         self.waited = False
         self.wait_expression = None
+        self.wait_arg = None
         self.wait_timeout = None
 
     async def goto(self, *args, **kwargs):
@@ -77,6 +78,7 @@ class Page:
     async def wait_for_function(self, expression, *args, **kwargs):
         self.waited = True
         self.wait_expression = expression
+        self.wait_arg = kwargs.get("arg")
         self.wait_timeout = kwargs.get("timeout")
 
 
@@ -135,6 +137,7 @@ def test_browser_mode_is_explicit_and_reuses_private_profile(tmp_path, monkeypat
     assert chromium.options["user_data_dir"] == str(tmp_path / "profile")
     assert (tmp_path / "profile").stat().st_mode & 0o777 == 0o700
     assert page.waited and not context.closed
+    assert "location.origin === origin" in page.wait_expression
     assert "location.pathname === path || location.pathname.startsWith(path + '/')" in (
         page.wait_expression
     )
@@ -250,3 +253,56 @@ def test_insecure_existing_profile_is_rejected_without_rewriting_permissions(tmp
     with pytest.raises(PermissionError, match="accessible to group or other users"):
         auth._profile_directory()
     assert profile.stat().st_mode & 0o777 == 0o755
+
+
+def test_origin_comparison_normalizes_case_and_default_port(tmp_path, monkeypatch):
+    import argparse
+
+    from qlix.engine.client import valid_base_url
+
+    assert valid_base_url("https://Example.Invalid:443/azure/") == "https://example.invalid/azure"
+    assert (
+        valid_base_url("https://Example.Invalid:8443/azure/")
+        == "https://example.invalid:8443/azure"
+    )
+    with pytest.raises(argparse.ArgumentTypeError, match="path parameters"):
+        valid_base_url("https://example.invalid/azure;foo=bar")
+
+    monkeypatch.setenv("QLIK_BROWSER_PROFILE", str(tmp_path / "profile"))
+    monkeypatch.setenv("QLIK_HEADLESS", "1")
+    page = Page(authenticated=True)
+    context = Context(page)
+    asyncio.run(
+        auth.open_authenticated_page(
+            SimpleNamespace(chromium=Chromium(context)), "https://Example.Invalid:443/azure"
+        )
+    )
+    assert page.wait_arg == {"origin": "https://example.invalid", "path": "/azure/hub"}
+
+
+@pytest.mark.parametrize("port", ["", ":443"])
+async def test_headless_rejects_http_redirect_on_same_host(tmp_path, monkeypatch, port):
+    monkeypatch.setenv("QLIK_BROWSER_PROFILE", str(tmp_path / "profile"))
+    monkeypatch.setenv("QLIK_HEADLESS", "1")
+    page = Page()
+    page.url = "http://example.invalid/azure/hub/"
+    context = Context(page)
+
+    with pytest.raises(RuntimeError, match="already authenticated SSO"):
+        await auth.open_authenticated_page(
+            SimpleNamespace(chromium=Chromium(context)), f"https://example.invalid{port}/azure"
+        )
+
+    assert context.closed and not page.waited
+
+
+async def test_new_hub_tab_waits_for_configured_origin():
+    page = Page()
+
+    async def new_page():
+        return page
+
+    context = SimpleNamespace(new_page=new_page)
+    assert await auth.open_hub_page(context, "https://Example.Invalid:8443/azure") is page
+    assert "location.origin === origin" in page.wait_expression
+    assert page.wait_arg == {"origin": "https://example.invalid:8443", "path": "/azure/hub"}

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import fcntl
 import hashlib
 import json
@@ -183,12 +184,17 @@ def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
             s.sendall(payload)
             with s.makefile("rb") as f:
                 raw = f.readline()
-    except (FileNotFoundError, ConnectionRefusedError):
-        raise ConnectionError(
-            f"no active connection named {name!r}; run qlix connections"
-        ) from None
     except TimeoutError:
         raise TimeoutError(f"timed out waiting for connection {name!r}") from None
+    except OSError as exc:
+        if isinstance(exc, (FileNotFoundError, ConnectionRefusedError)) or exc.errno in (
+            errno.ENOTSOCK,
+            errno.EPROTOTYPE,
+        ):
+            raise ConnectionError(
+                f"no active connection named {name!r}; run qlix connections"
+            ) from None
+        raise
     if not raw:
         raise ConnectionError(f"connection {name!r} closed without a reply")
     try:
@@ -430,6 +436,10 @@ def reconnect(
             browser = existing.get("browser")
         if target is None:
             target = existing.get("target")
+    idle_timeout = _parse_idle_timeout(idle_timeout)
+    backend, browser, target = _parse_backend(backend, browser, target)
+    if backend == "terminal-browser":
+        _terminal_browser_executable()
     if existing is not None:
         res = disconnect(name)
         if not res.get("stopped"):
