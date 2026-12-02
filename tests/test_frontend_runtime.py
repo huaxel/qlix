@@ -555,6 +555,7 @@ def test_cli_dry_run_is_offline_and_apply_requires_hash(inputs, tmp_path, monkey
         raise AssertionError("dry-run opened a live session")
 
     monkeypatch.setattr(tool, "engine_session", forbidden)
+    monkeypatch.setattr(tool.broker, "ask", forbidden)
     assert main(["dsl", "apply"] + arguments) == 0
     assert not (tmp_path / "artifacts").exists()
     assert main(["dsl", "apply"] + arguments + ["--apply"]) == 1
@@ -562,7 +563,8 @@ def test_cli_dry_run_is_offline_and_apply_requires_hash(inputs, tmp_path, monkey
     assert not (tmp_path / "artifacts").exists()
 
 
-def test_cli_durable_artifacts_and_verified_baseline(inputs, tmp_path, monkeypatch):
+@pytest.mark.parametrize("brokered", [False, True])
+def test_cli_durable_artifacts_and_verified_baseline(inputs, tmp_path, monkeypatch, brokered):
     from qlix import frontend_apply as tool
     from qlix.cli import main
 
@@ -583,7 +585,24 @@ def test_cli_durable_artifacts_and_verified_baseline(inputs, tmp_path, monkeypat
             library_snapshot=library,
         )
 
-    monkeypatch.setattr(tool, "execute", execute)
+    if brokered:
+
+        def ask(connection, *, timeout, **req):
+            assert connection == "work" and req["op"] == "apply_frontend"
+            endpoint = "https://example.invalid/proxy"
+            with pytest.raises(ValueError, match="endpoint"):
+                tool.prepare_brokered_apply(
+                    {**req, "endpoint": "https://wrong.invalid"}, endpoint, APP
+                )
+            with pytest.raises(ValueError, match="exact conflict-free"):
+                tool.prepare_brokered_apply({**req, "confirm": "wrong"}, endpoint, APP)
+            prepared = tool.prepare_brokered_apply(req, endpoint, APP)
+            doc.checkpoint = prepared.journal.checkpoint
+            return asyncio.run(tool.brokered_apply(doc, prepared))
+
+        monkeypatch.setattr(tool.broker, "ask", ask)
+    else:
+        monkeypatch.setattr(tool, "execute", execute)
 
     # Fake write assertion normally inspects memory journals; real callback persists instead.
     def before_write(key):
@@ -625,6 +644,7 @@ def test_cli_durable_artifacts_and_verified_baseline(inputs, tmp_path, monkeypat
             "https://example.invalid/proxy",
             "--confirm-plan",
             inputs[3]["planHash"],
+            *(["--connection", "work"] if brokered else []),
         ]
     )
     assert code == 0

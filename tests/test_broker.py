@@ -21,8 +21,9 @@ FAKE = """
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
+import json
 import os
-from .real_client import Document, QlikApiError, QlikEngineError, valid_base_url, write_private_json
+from .real_client import Document, QlikApiError, QlikEngineError, browser_page, end_proxy_session, engine_session, valid_base_url, write_private_json
 
 class QlikSessionLimitError(Exception):
     pass
@@ -38,7 +39,7 @@ class FakePage:
             cb()
 
 @asynccontextmanager
-async def browser_page(url):
+async def _browser_page(url):
     home = Path(os.environ['HOME'])
     if os.environ.get('FAKE_FAIL_LOGIN'):
         raise RuntimeError('browser window closed before Hub\\nsecret line 2')
@@ -74,6 +75,14 @@ async def qrs_json(page, url):
         return []
     raise AssertionError('unrecognized QRS endpoint')
 
+class FakeMeasure:
+    def __init__(self, properties):
+        self.properties = properties
+    async def get_properties(self):
+        return self.properties
+    async def get_layout(self):
+        return {'qInfo': self.properties['qInfo']}
+
 class BrowserEngineTransport:
     def __init__(self, *args, **kw):
         pass
@@ -83,6 +92,7 @@ class EngineSession:
         self.route = url.rsplit('/', 1)[-1]
         self.opened = False
         self.seeded = []
+        self.measures = {}
     async def connect(self):
         (Path(os.environ['HOME']) / 'active-socket').touch(exist_ok=False)
     async def close(self):
@@ -105,7 +115,19 @@ class EngineSession:
     async def list_objects(self):
         return []
     async def list_master_ids(self):
-        return {'dimension': [], 'measure': []}
+        return {'dimension': [], 'measure': list(self.measures)}
+    async def create_library_measure(self, properties):
+        key = properties['qInfo']['qId']
+        assert key not in self.measures
+        self.measures[key] = properties
+        return key
+    async def get_measure(self, key):
+        return FakeMeasure(self.measures[key])
+    async def do_save(self):
+        assert os.environ.get('FAKE_FRONTEND_SAVE')
+        path = Path(os.environ['HOME']) / 'saved-measures.json'
+        with path.open('x') as out:
+            json.dump(self.measures, out)
     async def create_session_object(self, properties):
         assert 'qFieldListDef' in properties
         return self
@@ -149,6 +171,22 @@ class EngineSession:
                 assert self.route == '00000000-0000-0000-0000-000000000002'
                 assert self.seeded == ['vParserDefault']
             return {'qResult': {'qErrors': ['do not print this'] if self.script.startswith('bad') else []}}
+        if self.opened and os.environ.get('FAKE_SCRIPT_SAVE'):
+            assert h == self.handle
+            path = Path(os.environ['HOME']) / 'saved-script'
+            if m == 'GetScript':
+                script = getattr(self, 'script', None)
+                return {'qScript': path.read_bytes().decode() if script is None else script}
+            if m == 'SetScript':
+                self.script = args[0][0]
+                return {}
+            if m == 'DoSave':
+                if os.environ.get('FAKE_BLOCK_SAVE'):
+                    (path.parent / 'save-started').touch()
+                    while not (path.parent / 'release-save').exists():
+                        await asyncio.sleep(0.01)
+                path.write_bytes(self.script.encode())
+                return {}
         if m == 'GetScript':
             return {'qReturn': {'qScript': 'LET test = 1;'}}
         if m == 'GetObjects':
@@ -649,11 +687,19 @@ class Lifecycle(unittest.TestCase):
         exe = bin_dir / "terminal-browser"
         exe.write_text(
             "#!" + sys.executable + "\n"
-            "import json, sys\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
             "payload = sys.stdin.read()\n"
-            "if 'fail-tb' in sys.argv or False:\n"
+            "if 'fail-tb' in sys.argv:\n"
             "    sys.exit(1)\n"
-            "print(json.dumps({'success': True, 'data': {'result': {'__qlikCtlOk': True, 'value': 'https://example.invalid'}}}))\n"
+            "value = 'https://example.invalid'\n"
+            "if 'method: \"DELETE\"' in payload:\n"
+            "    home = Path(os.environ['HOME'])\n"
+            "    assert not (home / 'active-socket').exists()\n"
+            "    with (home / 'proxy-logouts').open('a') as log:\n"
+            "        log.write('logout\\n')\n"
+            "    value = int(os.environ.get('FAKE_LOGOUT_STATUS', '204'))\n"
+            "print(json.dumps({'success': True, 'data': {'result': {'__qlikCtlOk': True, 'value': value}}}))\n"
         )
         exe.chmod(0o755)
         return str(bin_dir)
@@ -711,6 +757,294 @@ class Lifecycle(unittest.TestCase):
             finally:
                 if self._call(env, "connections"):
                     self._call(env, "disconnect", "work")
+
+            self.assertFalse((Path(tmp) / "proxy-logouts").exists())
+
+    def test_frontend_write_scope_is_explicit_and_app_bound(self):
+        app = "00000000-0000-0000-0000-000000000001"
+        other = "00000000-0000-0000-0000-000000000002"
+        url = "https://example.invalid/proxy"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = make_env(tmp)
+
+            def request(app_id):
+                script = (
+                    f"from qlix.broker import ask; ask('work', op='apply_frontend', app={app_id!r})"
+                )
+                return subprocess.run(
+                    [sys.executable, "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+
+            try:
+                self._call(env, "connect", "work", "--url", url, "--wait")
+                denied = request(app)
+                self.assertIn("not enabled for frontend writes", denied.stderr)
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 0)
+                self._call(env, "disconnect", "work")
+                status = self._call(
+                    env, "connect", "work", "--url", url, "--wait", "--frontend-write-app", app
+                )
+                self.assertEqual(status["frontend_write_app"], app)
+                denied = request(other)
+                self.assertIn("not enabled for frontend writes", denied.stderr)
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 0)
+            finally:
+                if self._call(env, "connections"):
+                    self._call(env, "disconnect", "work")
+
+    def test_frontend_apply_saves_a_reviewed_measure_via_broker(self):
+        app = "00000000-0000-0000-0000-000000000001"
+        url = "https://example.invalid/proxy"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = make_env(tmp, FAKE_FRONTEND_SAVE="1")
+            spec, snapshot, library, plan = (
+                root / f"{name}.json" for name in ("spec", "snapshot", "library", "plan")
+            )
+            spec.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "app": "sample",
+                        "dimensions": {},
+                        "measures": {
+                            "demo": {
+                                "expression": "Sum(demo)",
+                                "label": "Demo",
+                                "format": "integer",
+                            }
+                        },
+                        "sheets": {},
+                    }
+                )
+            )
+            snapshot.write_text(
+                json.dumps(
+                    {"appId": app, "sheets": [], "libraryObjects": [], "modelFields": ["demo"]}
+                )
+            )
+            library.write_text(
+                json.dumps({"appId": app, "masterLibraryComplete": True, "masters": {}})
+            )
+            common = [
+                str(spec),
+                "--app",
+                app,
+                "--snapshot",
+                str(snapshot),
+                "--library",
+                str(library),
+            ]
+            reviewed = self._call(env, "dsl", "plan", *common)
+            self.assertEqual(reviewed["status"], "reviewable")
+            plan.write_text(json.dumps(reviewed))
+            status = self._call(
+                env, "connect", "work", "--url", url, "--wait", "--frontend-write-app", app
+            )
+            try:
+                artifacts = root / "artifacts"
+                result = subprocess.run(
+                    [
+                        *CLI,
+                        "dsl",
+                        "apply",
+                        *common,
+                        "--review-plan",
+                        str(plan),
+                        "--confirm-plan",
+                        reviewed["planHash"],
+                        "--base-url",
+                        url,
+                        "--artifacts-dir",
+                        str(artifacts),
+                        "--connection",
+                        "work",
+                        "--apply",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("saved=True", result.stdout)
+                (recovery,) = artifacts.iterdir()
+                journal = json.loads((recovery / "journal.json").read_text())
+                self.assertEqual(journal["status"], "verified")
+                self.assertEqual(journal["planHash"], reviewed["planHash"])
+                self.assertEqual(journal["endpoint"], url)
+                self.assertEqual(json.loads((recovery / "backup.json").read_text())["masters"], {})
+                (measure,) = reviewed["entities"]
+                self.assertEqual(measure["action"], "create")
+                persisted = {measure["id"]: measure["properties"]}
+                self.assertEqual(json.loads((root / "saved-measures.json").read_text()), persisted)
+                baseline = json.loads((recovery / "baseline.json").read_text())
+                self.assertEqual(baseline["observedProperties"], persisted)
+                current = self._call(env, "connections")[0]
+                self.assertEqual(current["pid"], status["pid"])
+                self.assertEqual(current["engine_socket_opens"], 1)
+                self.assertFalse(current["engine_session_cached"])
+                self.assertEqual((root / "logins").read_text(), "login\n")
+            finally:
+                self._call(env, "disconnect", "work")
+
+    def test_broker_rejects_both_apply_operations_while_a_read_is_active(self):
+        app = "00000000-0000-0000-0000-000000000001"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = make_env(tmp, FAKE_BLOCK_RPC="1")
+            self._call(
+                env,
+                "connect",
+                "work",
+                "--url",
+                "https://example.invalid/proxy",
+                "--wait",
+                "--frontend-write-app",
+                app,
+                "--script-write-app",
+                app,
+            )
+            try:
+                with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                    read = pool.submit(self._call, env, "apps")
+                    try:
+                        self._wait_until((root / "rpc-started").exists)
+                        for op in ("apply_frontend", "apply_script"):
+                            with socket.socket(socket.AF_UNIX) as client:
+                                client.settimeout(3)
+                                client.connect(str(root / "runtime/qlix/work.sock"))
+                                client.sendall(json.dumps({"op": op, "app": app}).encode() + b"\n")
+                                with client.makefile("rb") as reply:
+                                    error = json.loads(reply.readline())
+                            self.assertEqual(error["error_code"], "busy")
+                            self.assertIn("no write started", error["error"])
+                    finally:
+                        (root / "release-rpc").touch()
+                    self.assertEqual(len(read.result()), 2)
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 1)
+            finally:
+                self._call(env, "disconnect", "work")
+
+    def test_script_save_reuses_one_login_and_reopens_the_saved_app(self):
+        app = "00000000-0000-0000-0000-000000000001"
+        url = "https://example.invalid/proxy"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = make_env(tmp, FAKE_SCRIPT_SAVE="1", FAKE_BLOCK_SAVE="1")
+            before, after = b"LET v = 1;\r\n", b"LET v = 2;\r\n"
+            live, candidate, plan = (
+                root / name for name in ("saved-script", "candidate.qvs", "plan.json")
+            )
+            live.write_bytes(before)
+            candidate.write_bytes(after)
+            try:
+                status = self._call(
+                    env, "connect", "work", "--url", url, "--wait", "--script-write-app", app
+                )
+                self.assertEqual(status["script_write_app"], app)
+                self._call(
+                    env, "script", "plan", str(candidate), "--app", app, "--output", str(plan)
+                )
+                reviewed = json.loads(plan.read_text())
+                args = [
+                    "script",
+                    "apply",
+                    str(candidate),
+                    "--review-plan",
+                    str(plan),
+                    "--apply",
+                    "--confirm-plan",
+                    reviewed["planHash"],
+                    "--base-url",
+                    url,
+                    "--artifacts-dir",
+                    tmp,
+                    "--connection",
+                    "work",
+                ]
+                live.write_bytes(b"LET v = 3;\r\n")
+                refused = self._call(env, *args, ok=False)
+                self.assertIn("changed after review", refused["error"])
+                self.assertEqual(live.read_bytes(), b"LET v = 3;\r\n")
+                self.assertFalse((Path(refused["artifacts"]) / "journal.json").exists())
+                live.write_bytes(before)
+                self._call(env, "connect", "z-other", "--url", "https://other.invalid", "--wait")
+                (root / "runtime/qlix/z-stale.sock").touch()
+                with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                    write = pool.submit(self._call, env, *args)
+                    try:
+                        self._wait_until((root / "save-started").exists)
+                        result = self._call(env, "disconnect", "--all")
+                        self.assertEqual(result["busy"], ["work"])
+                        self.assertEqual(result["cleaned"], ["z-stale"])
+                        self.assertEqual(len(result["disconnected"]), 1)
+                        self.assertEqual(result["disconnected"][0]["disconnecting"], "z-other")
+                        self.assertTrue(result["disconnected"][0]["stopped"])
+                        self.assertEqual(live.read_bytes(), before)
+                    finally:
+                        (root / "release-save").touch()
+                    applied = write.result()
+                self.assertTrue(applied["saved"])
+                self.assertFalse(applied["reloaded"])
+                self.assertEqual(live.read_bytes(), after)
+                recovery = Path(applied["artifacts"])
+                self.assertEqual((recovery / "before.qvs").read_bytes(), before)
+                self.assertEqual(
+                    json.loads((recovery / "journal.json").read_text())["stage"], "verified"
+                )
+                current = self._call(env, "connections")[0]
+                self.assertEqual(current["pid"], status["pid"])
+                self.assertEqual(current["engine_socket_opens"], 6)  # plan + refused (2) + save (3)
+                self.assertFalse(current["engine_session_cached"])
+                self.assertFalse((root / "active-socket").exists())
+                self.assertEqual((root / "logins").read_text(), "login\nlogin\n")
+            finally:
+                self._call(env, "disconnect", "--all")
+
+    def test_terminal_browser_explicit_logout(self):
+        for refused, http_status in [(False, "204"), (True, "401")]:
+            with self.subTest(refused=refused), tempfile.TemporaryDirectory() as tmp:
+                bin_dir = self._install_fake_terminal_browser(tmp)
+                env = make_env(
+                    tmp,
+                    PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""),
+                    FAKE_SESSION_LIMIT="1" if refused else "",
+                    FAKE_LOGOUT_STATUS=http_status,
+                )
+                url = "https://example.invalid/proxy"
+                try:
+                    self._call(
+                        env,
+                        "connect",
+                        "work",
+                        "--url",
+                        url,
+                        "--wait",
+                        "--backend",
+                        "terminal-browser",
+                        "--browser",
+                        "123-1",
+                        "--target",
+                        "A" * 32,
+                    )
+                    self._call(env, "disconnect", "--all", "--logout", ok=False)
+                    self._call(env, "apps", ok=not refused)
+                    self.assertFalse((Path(tmp) / "proxy-logouts").exists())
+                    result = self._call(env, "disconnect", "work", "--logout")
+                    self.assertTrue(result["stopped"])
+                    self.assertEqual(result["proxy_logout_acknowledged"], http_status == "204")
+                    self.assertEqual((Path(tmp) / "proxy-logouts").read_text(), "logout\n")
+                    if refused:
+                        error = self._call(env, "connect", "alias", "--url", url, ok=False)
+                        self.assertIn("cooldown", error["error"])
+                finally:
+                    if self._call(env, "connections"):
+                        self._call(env, "disconnect", "work")
 
     def test_terminal_browser_unavailable_disconnects_broker(self):
         with tempfile.TemporaryDirectory() as tmp:

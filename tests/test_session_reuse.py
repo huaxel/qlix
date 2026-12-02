@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from qlix import broker
 from qlix.auth import browser as auth
 from qlix.engine import client as qlik_engine
 
@@ -49,7 +52,8 @@ class FakeContext:
 
 
 @pytest.fixture
-def fake_browser(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+def fake_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     state: dict[str, Any] = {"log": [], "launches": 0}
 
     async def open_authenticated_page(_playwright: Any, _base: str) -> tuple[Any, Any]:
@@ -75,6 +79,48 @@ def test_outer_page_ends_its_proxy_session_before_closing(fake_browser: dict[str
 
     asyncio.run(run())
     assert fake_browser["log"] == ["main:logout", "context:close"]
+
+
+def test_python_client_respects_broker_lease(fake_browser: dict[str, Any]) -> None:
+    async def run() -> None:
+        async with qlik_engine.browser_page(BASE + "/"):
+            pass
+
+    fd = broker.lock_endpoint(BASE)
+    try:
+        with pytest.raises(ValueError, match="already leased"):
+            asyncio.run(run())
+        assert fake_browser["launches"] == 0
+    finally:
+        os.close(fd)
+    asyncio.run(run())
+    assert fake_browser["launches"] == 1
+
+
+def test_python_refusal_starts_shared_cooldown(fake_browser: dict[str, Any]) -> None:
+    async def run() -> None:
+        async with qlik_engine.browser_page(BASE):
+            raise qlik_engine.QlikSessionLimitError("refused")
+
+    with pytest.raises(qlik_engine.QlikSessionLimitError):
+        asyncio.run(run())
+    with pytest.raises(ValueError, match="cooldown"):
+        broker.lock_endpoint(BASE)
+    assert fake_browser["launches"] == 1
+
+
+def test_handled_nested_refusal_starts_shared_cooldown(fake_browser: dict[str, Any]) -> None:
+    async def run() -> None:
+        async with qlik_engine.browser_page(BASE):
+            with pytest.raises(qlik_engine.QlikSessionLimitError, match="refused"):
+                async with qlik_engine.browser_page(BASE):
+                    raise qlik_engine.QlikSessionLimitError("refused")
+        with pytest.raises(ValueError, match="cooldown"):
+            async with qlik_engine.browser_page(BASE):
+                pytest.fail("cooldown did not block sign-in")
+
+    asyncio.run(run())
+    assert fake_browser["launches"] == 1
 
 
 def test_nested_pages_reuse_one_sign_in(fake_browser: dict[str, Any]) -> None:

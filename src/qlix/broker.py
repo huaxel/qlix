@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage local Qlik SSO connections. Only read-only Engine operations are exposed."""
+"""Manage local Qlik SSO connections and explicitly scoped, guarded frontend applies."""
 
 from __future__ import annotations
 
@@ -20,16 +20,24 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import suppress
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from threading import Timer
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from qlix.engine.client import EngineSession
 
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 SESSION_LIMIT_BACKOFF_SECONDS = 300
 BACKENDS = ("playwright", "terminal-browser")
+
+
+class BrokerBusyError(ValueError):
+    """The broker cannot accept this operation while another is active."""
 
 
 def _terminal_browser_executable() -> Path:
@@ -67,6 +75,18 @@ def private_dir(path: Path) -> Path:
     if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
         raise ValueError(f"not a private directory: {path}")
     return path
+
+
+def recovery_directory(value: object) -> Path:
+    if not isinstance(value, str):
+        raise ValueError("Broker recovery directory is required.")
+    directory = Path(value)
+    if not directory.is_absolute() or not directory.exists():
+        raise ValueError("Broker recovery directory must be absolute and already exist.")
+    private_dir(directory)
+    if any(directory.iterdir()):
+        raise ValueError("Broker recovery directory must be empty.")
+    return directory
 
 
 def root() -> Path:
@@ -202,6 +222,8 @@ def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
     except json.JSONDecodeError:
         raise ValueError(f"invalid reply from connection {name!r}") from None
     if "error" in reply:
+        if reply.get("error_code") == "busy":
+            raise BrokerBusyError(reply["error"])
         raise ValueError(reply["error"])
     return reply["result"]
 
@@ -265,6 +287,8 @@ def start(
     backend: str | None = None,
     browser: str | None = None,
     target: str | None = None,
+    frontend_write_app: UUID | None = None,
+    script_write_app: UUID | None = None,
 ) -> dict[str, Any]:
     path = root()
     name = checked_name(name)
@@ -303,6 +327,12 @@ def start(
                 and (status.get("browser"), status.get("target")) != (browser_id, target_id)
             ):
                 raise ValueError("name already bound to another browser target") from None
+            scopes = {
+                "frontend_write_app": frontend_write_app,
+                "script_write_app": script_write_app,
+            }
+            if any(status.get(key) != (str(app) if app else None) for key, app in scopes.items()):
+                raise ValueError("connection already exists with a different write scope") from None
             return wait_for_ready(name, status, timeout) if wait else status
     try:
         try:
@@ -325,6 +355,10 @@ def start(
             if backend_name == "terminal-browser":
                 assert browser_id is not None and target_id is not None
                 cmd.extend([backend_name, browser_id, target_id])
+            if frontend_write_app is not None:
+                cmd.extend(["--frontend-write-app", str(frontend_write_app)])
+            if script_write_app is not None:
+                cmd.extend(["--script-write-app", str(script_write_app)])
             with os.fdopen(log_fd, "wb") as log:
                 child = subprocess.Popen(
                     cmd,
@@ -355,9 +389,9 @@ def start(
     raise ValueError("startup pending; check connections")
 
 
-def disconnect(name: str) -> dict[str, Any]:
+def disconnect(name: str, *, logout: bool = False) -> dict[str, Any]:
     name = checked_name(name)
-    res = ask(name, timeout=10, op="disconnect")
+    res = ask(name, timeout=25, op="logout") if logout else ask(name, timeout=10, op="disconnect")
     lock_path = root() / (name + ".lock")
     deadline = time.monotonic() + 20
     stopped = False
@@ -381,6 +415,7 @@ def disconnect(name: str) -> dict[str, Any]:
 def disconnect_all() -> dict[str, Any]:
     disconnected = []
     cleaned = []
+    busy = []
     for s in sorted(root().glob("*.sock")):
         try:
             name = checked_name(s.stem)
@@ -388,6 +423,8 @@ def disconnect_all() -> dict[str, Any]:
             continue
         try:
             disconnected.append(disconnect(name))
+        except BrokerBusyError:
+            busy.append(name)
         except ConnectionError:
             lock_path = root() / (name + ".lock")
             try:
@@ -399,7 +436,7 @@ def disconnect_all() -> dict[str, Any]:
                 cleaned.append(name)
             finally:
                 os.close(fd)
-    return {"disconnected": disconnected, "cleaned": cleaned}
+    return {"disconnected": disconnected, "cleaned": cleaned, "busy": busy}
 
 
 def reconnect(
@@ -496,6 +533,8 @@ async def serve(
     backend: str = "playwright",
     browser: str | None = None,
     target: str | None = None,
+    frontend_write_app: UUID | None = None,
+    script_write_app: UUID | None = None,
 ) -> None:
     backend, browser, target = _parse_backend(backend, browser, target)
     idle_timeout = _parse_idle_timeout(float(idle_timeout_text))
@@ -515,6 +554,10 @@ async def serve(
         "state": "signing-in",
         "backend": backend,
     }
+    if frontend_write_app is not None:
+        state["frontend_write_app"] = str(frontend_write_app)
+    if script_write_app is not None:
+        state["script_write_app"] = str(script_write_app)
     if backend == "terminal-browser":
         state["browser"] = browser
         state["target"] = target
@@ -522,6 +565,8 @@ async def serve(
     stop = asyncio.Event()
     release_browser = asyncio.Event()
     serial = asyncio.Lock()
+    serial_users = 0
+    write_in_progress = False
     page: Any = None
     engine: Any = None
     engine_route: str | None = None
@@ -571,6 +616,24 @@ async def serve(
             socket_opens += 1
         return engine
 
+    @asynccontextmanager
+    async def serialized() -> AsyncIterator[None]:
+        nonlocal serial_users
+        # Count holders and waiters, including the lock's unlocked handoff window.
+        serial_users += 1
+        try:
+            async with serial:
+                yield
+        finally:
+            serial_users -= 1
+
+    @asynccontextmanager
+    async def isolated_session(app: str) -> AsyncIterator[EngineSession]:
+        try:
+            yield await open_engine(app, transient=True)
+        finally:
+            await close_engine()
+
     async def perform(req: dict[str, Any]) -> Any:
         nonlocal document
         op = req["op"]
@@ -587,6 +650,8 @@ async def serve(
             "script_plan_basis",
             "check_script",
             "check_frontend",
+            "apply_frontend",
+            "apply_script",
             "qrs_apps",
             "qrs_masters",
         ):
@@ -604,6 +669,23 @@ async def serve(
         if needs_app and not isinstance(target, str):
             raise ValueError("no app selected in this context; use --app or qlix use")
         app = str(UUID(target)) if needs_app else ""
+        if op in {"apply_frontend", "apply_script"}:
+            kind = "frontend" if op == "apply_frontend" else "script"
+            scope = frontend_write_app if kind == "frontend" else script_write_app
+            if scope is None or req.get("app") != str(scope):
+                raise ValueError(f"Broker is not enabled for {kind} writes to this app.")
+            if op == "apply_frontend":
+                from qlix.frontend_apply import brokered_apply, prepare_brokered_apply
+
+                prepared = prepare_brokered_apply(req, url, app)
+                async with isolated_session(app) as session:
+                    return await brokered_apply(await session.open_doc(app), prepared)
+            from qlix.script_apply import apply_with_sessions, prepare_brokered_script
+
+            candidate, plan, directory = prepare_brokered_script(req, url, app)
+            return await apply_with_sessions(
+                candidate, plan, directory, lambda: isolated_session(app)
+            )
         route = app or "engineData"
         seeds: list[str] = []
         if op == "check_script":
@@ -685,7 +767,7 @@ async def serve(
                 await close_engine()
 
     async def dispatch(req: Any) -> Any:
-        nonlocal active_operation
+        nonlocal active_operation, write_in_progress
         if not isinstance(req, dict) or not isinstance(req.get("op"), str):
             raise ValueError("invalid request")
         op = req["op"]
@@ -700,15 +782,47 @@ async def serve(
                 "idle_seconds": round(max(0.0, time.monotonic() - last_used_mono), 1),
                 "idle_timeout": idle_timeout or None,
             }
+        if op == "logout":
+            if backend != "terminal-browser":
+                raise ValueError("Explicit logout requires a terminal-browser connection.")
+            if serial_users:
+                raise BrokerBusyError(
+                    "Connection is busy; wait for its current operation before logout."
+                )
+            async with serialized():
+                if state["state"] not in ("ready", "session-limit") or page is None:
+                    raise ValueError("No attached browser available for logout.")
+                from qlix.engine.client import end_proxy_session
+
+                state["state"] = "logging-out"
+                touch()
+                try:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(close_engine(), timeout=7)
+                    acknowledged = await end_proxy_session(page, url)
+                finally:
+                    request_stop()
+                return {
+                    "disconnecting": name,
+                    "pid": state["pid"],
+                    "proxy_logout_acknowledged": acknowledged,
+                }
         if op == "disconnect":
-            request_stop()
+            if write_in_progress:
+                raise BrokerBusyError("A guarded write is active; wait before disconnecting.")
+            if state["state"] != "logging-out":
+                request_stop()
             return {"disconnecting": name, "pid": state["pid"]}
         if stop.is_set():
             raise ValueError("connection is " + state["state"])
-        async with serial:
+        is_write = op in {"apply_frontend", "apply_script"}
+        if is_write and serial_users:
+            raise BrokerBusyError("Connection is busy; no write started. Retry when idle.")
+        async with serialized():
             if state["state"] != "ready":
                 raise ValueError("connection is " + state["state"])
             touch()
+            write_in_progress = is_write
             active_operation = asyncio.create_task(perform(req))
             try:
                 return await active_operation
@@ -720,13 +834,19 @@ async def serve(
                 if type(exc).__name__ == "QlikSessionLimitError" and not stop.is_set():
                     state["state"] = "session-limit"  # no automatic retry
                     note_session_limit(url)
-                    release_browser.set()
+                    if backend == "terminal-browser":
+                        # The tab belongs to the user. Retain the binding for explicit logout.
+                        with suppress(Exception):
+                            await asyncio.wait_for(close_engine(), timeout=7)
+                    else:
+                        release_browser.set()
                 elif type(exc).__name__ == "TerminalPageUnavailableError" and not stop.is_set():
                     state.update(state="disconnected", reason="terminal-browser target unavailable")
                     request_stop()
                 raise
             finally:
                 active_operation = None
+                write_in_progress = False
                 touch()
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -736,6 +856,8 @@ async def serve(
                 if not raw:
                     return
                 reply = {"result": await dispatch(json.loads(raw))}
+            except BrokerBusyError as exc:
+                reply = {"error": _first_line(exc), "error_code": "busy"}
             except Exception as exc:
                 reply = {"error": _public_error(exc)}
             writer.write(json.dumps(reply).encode() + b"\n")
@@ -785,7 +907,7 @@ async def serve(
                 await page.evaluate("() => location.origin")
                 await _hold_ready_session()
             else:
-                from qlix.engine.client import browser_page
+                from qlix.engine.client import _browser_page
 
                 try:
                     import playwright.async_api  # noqa: F401
@@ -794,7 +916,7 @@ async def serve(
                         raise
                     raise RuntimeError("install qlix[browser] for live commands") from None
                 await browser_environment()
-                async with browser_page(url) as page:
+                async with _browser_page(url) as page:
 
                     def on_close(*_args: Any) -> None:
                         if not stop.is_set() and not release_browser.is_set():
@@ -820,7 +942,7 @@ async def serve(
         if idle_timeout <= 0:
             return
         while not stop.is_set():
-            if state["state"] == "signing-in" or active_operation is not None:
+            if state["state"] in ("signing-in", "logging-out") or active_operation is not None:
                 step = min(1.0, idle_timeout)
             else:
                 remaining = idle_timeout - (time.monotonic() - last_used_mono)
@@ -894,6 +1016,12 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         help="seconds of inactivity before auto-logout (default: 1200, 0 disables)",
     )
     _add_backend_args(a)
+    a.add_argument(
+        "--frontend-write-app", type=UUID, help="allow reviewed frontend applies to this app only"
+    )
+    a.add_argument(
+        "--script-write-app", type=UUID, help="allow reviewed script saves to this app only"
+    )
     r = sub.add_parser("reconnect")
     r.add_argument("name")
     r.add_argument("--url", help="override endpoint URL (defaults to current connection URL)")
@@ -918,6 +1046,11 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
     sub.add_parser("connections")
     d = sub.add_parser("disconnect")
     d.add_argument("name", nargs="?")
+    d.add_argument(
+        "--logout",
+        action="store_true",
+        help="also request proxy logout from this connection's attached terminal-browser tab",
+    )
     d.add_argument(
         "--all",
         action="store_true",
@@ -966,6 +1099,8 @@ def run_command(args: argparse.Namespace) -> Any:
             backend=args.backend,
             browser=args.browser,
             target=args.target,
+            frontend_write_app=args.frontend_write_app,
+            script_write_app=args.script_write_app,
         )
     if op == "reconnect":
         if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -985,11 +1120,15 @@ def run_command(args: argparse.Namespace) -> Any:
     if op == "disconnect":
         if args.all and args.name:
             raise ValueError("pass either a connection name or --all, not both")
+        if args.all and args.logout:
+            raise ValueError(
+                "--logout requires naming one connection; it cannot be used with --all"
+            )
         if args.all:
             return disconnect_all()
         if not args.name:
             raise ValueError("connection name is required (or pass --all)")
-        return disconnect(args.name)
+        return disconnect(args.name, logout=args.logout)
     app = str(args.app) if getattr(args, "app", None) else None
     ctx = getattr(args, "context", None)
     if isinstance(ctx, str):
@@ -1012,6 +1151,10 @@ def run_command(args: argparse.Namespace) -> Any:
 
 if __name__ == "__main__":
     os.umask(0o077)
+    write_scopes: dict[str, UUID] = {}
+    while len(sys.argv) >= 6 and sys.argv[-2] in {"--frontend-write-app", "--script-write-app"}:
+        write_scopes[sys.argv[-2]] = UUID(sys.argv[-1])
+        del sys.argv[-2:]
     if len(sys.argv) in (4, 7):
         # Keep the deadline armed through asyncio.run's own task cancellation.
         # It must expire before the client's 20-second lease wait.
@@ -1033,6 +1176,8 @@ if __name__ == "__main__":
                     backend=backend_arg,
                     browser=browser_arg,
                     target=target_arg,
+                    frontend_write_app=write_scopes.get("--frontend-write-app"),
+                    script_write_app=write_scopes.get("--script-write-app"),
                 )
             )
         finally:
