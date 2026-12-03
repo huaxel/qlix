@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import io
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -39,7 +41,7 @@ def offline_plan(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(frontend_apply, "require_live_supported", lambda _: None)
 
 
-def _fail_with(monkeypatch: pytest.MonkeyPatch, exc: Exception) -> None:
+def _fail_with(monkeypatch: pytest.MonkeyPatch, exc: BaseException) -> None:
     def ask(*args: Any, **kwargs: Any) -> Any:
         raise exc
 
@@ -61,16 +63,34 @@ def test_settled_failure_removes_empty_recovery_directory(
 
 
 @pytest.mark.usefixtures("offline_plan")
-@pytest.mark.parametrize("exc", [TimeoutError("timed out"), ConnectionError("closed")])
+@pytest.mark.parametrize(
+    "exc", [TimeoutError("timed out"), ConnectionError("closed"), KeyboardInterrupt()]
+)
 def test_lost_broker_reply_keeps_recovery_directory(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    exc: Exception,
+    exc: BaseException,
 ) -> None:
     _fail_with(monkeypatch, exc)
     assert frontend_apply.run(_args(tmp_path)) == 1
     err = capsys.readouterr().err
     assert "Inspect recovery artifacts" in err
+    if isinstance(exc, KeyboardInterrupt):
+        assert "apply outcome is unknown" in err
     (kept,) = tmp_path.iterdir()
     assert kept.is_dir()
+
+
+@pytest.mark.parametrize("reply", [b"\xff", b"{", b"[]", b"{}", b'{"error":"x","result":null}'])
+def test_invalid_broker_reply_leaves_apply_outcome_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: bytes
+) -> None:
+    broker = frontend_apply.broker
+    sock = MagicMock()
+    sock.__enter__.return_value = sock
+    sock.makefile.return_value = io.BytesIO(reply)
+    monkeypatch.setattr(broker, "socket_path", lambda _: tmp_path / "work.sock")
+    monkeypatch.setattr(broker.socket, "socket", lambda *a: sock)
+    with pytest.raises(ConnectionError, match="invalid reply"):
+        broker.ask("work", op="apply_frontend")
