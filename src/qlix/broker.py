@@ -738,11 +738,9 @@ async def serve(
 
                 return await check_script(session, req["text"], seed_zero=tuple(seeds))
             if op == "apps":
-                rows = (await session.rpc(-1, "GetDocList")).get("qDocList") or []
-                apps = [
-                    {"id": r["qDocId"], "name": r.get("qTitle") or r.get("qDocName")} for r in rows
-                ]
-                return sorted(apps, key=lambda r: ((r["name"] or "").lower(), r["id"]))
+                from qlix.engine.inspection import list_apps as list_engine_apps
+
+                return await list_engine_apps(session)
             if document is None:
                 document = await session.open_doc(app)
             doc = document
@@ -771,26 +769,11 @@ async def serve(
                 if op == "script_plan_basis":
                     digest["endpoint"] = url
                 return digest
+            from qlix.engine.inspection import list_fields, list_sheets
+
             if op == "fields":
-                result = await session.rpc(doc.handle, "GetTablesAndKeys", [{}, {}, 0, True, False])
-                return sorted(
-                    {
-                        f["qName"]
-                        for t in (result.get("qtr") or [])
-                        for f in (t.get("qFields") or [])
-                    }
-                )
-            rows = (
-                await session.rpc(
-                    doc.handle,
-                    "GetObjects",
-                    [{"qTypes": ["sheet"], "qIncludeSessionObjects": False}],
-                )
-            ).get("qList") or []
-            return [
-                {"id": r["qInfo"]["qId"], "title": (r.get("qMeta") or {}).get("title")}
-                for r in rows
-            ]
+                return await list_fields(session, doc)
+            return await list_sheets(session, doc)
         except BaseException:
             # Never replay failed calls; discard their handles before the next request.
             with suppress(Exception, asyncio.CancelledError):

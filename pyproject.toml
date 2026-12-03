@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "qlix"
-version = "0.1.0"
+version = "0.2.0"
 description = "CLI-centric Qlik Sense Engine API client, script manager, and declarative frontend DSL"
 readme = "README.md"
 license = "MIT"
@@ -27,6 +27,7 @@ dependencies = [
 
 [project.optional-dependencies]
 browser = ["playwright>=1.45.0"]
+direct = ["websockets>=15,<17"]
 
 [project.scripts]
 qlix = "qlix.cli:main"
