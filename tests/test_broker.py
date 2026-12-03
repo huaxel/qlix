@@ -1,6 +1,7 @@
 """Exercise the real subprocess/socket lifecycle without a browser or credentials."""
 
 import concurrent.futures
+import errno
 import hashlib
 import json
 import os
@@ -13,6 +14,9 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from qlix import broker
 
 CLI = [sys.executable, "-m", "qlix.cli"]
 PACKAGE = Path(__file__).resolve().parents[1] / "src/qlix"
@@ -113,6 +117,9 @@ class EngineSession:
     async def bookmark_exists(self, name):
         return False
     async def list_objects(self):
+        if os.environ.get('FAKE_FRONTEND_INVENTORY') == 'inconsistent':
+            item = {'qInfo': {'qId': 'private-live-object', 'qType': 'sheet'}}
+            return [item, item]
         return []
     async def list_master_ids(self):
         return {'dimension': [], 'measure': list(self.measures)}
@@ -134,7 +141,10 @@ class EngineSession:
     async def destroy_session_object(self, obj):
         assert obj is self
     async def get_layout(self):
-        return {'qFieldList': {'qItems': [{'qName': 'demo'}]}}
+        if os.environ.get('FAKE_FRONTEND_INVENTORY') == 'incomplete':
+            return {}
+        field = 'private-live-field' if os.environ.get('FAKE_FRONTEND_INVENTORY') == 'drift' else 'demo'
+        return {'qFieldList': {'qItems': [{'qName': field}]}}
     async def rpc(self, h, m, *args):
         if m == 'GetDocList':
             if os.environ.get('FAKE_TERMINAL_UNAVAILABLE'):
@@ -209,12 +219,26 @@ def make_env(tmp, **extra):
         os.environ,
         HOME=tmp,
         PYTHONPATH=tmp,
-        XDG_RUNTIME_DIR=str(runtime),
+        QLIX_RUNTIME_DIR=str(runtime),
         XDG_STATE_HOME=tmp + "/state",
         QLIK_CONNECTION="work",
         LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH") or "/nonexistent",
         **extra,
     )
+
+
+class BrokerSocketErrors(unittest.TestCase):
+    def test_listener_closes_between_connect_and_send(self):
+        with (
+            patch.object(broker, "root", return_value=Path("unused")),
+            patch.object(broker.socket, "socket") as socket_factory,
+        ):
+            client = socket_factory.return_value.__enter__.return_value
+            client.sendall.side_effect = OSError(errno.ENOTCONN, "Socket is not connected")
+            with self.assertRaises(ConnectionError):
+                broker.ask("work", op="status")
+            client.connect.assert_called_once()
+            client.sendall.assert_called_once()
 
 
 class Lifecycle(unittest.TestCase):
@@ -496,7 +520,7 @@ class Lifecycle(unittest.TestCase):
                 self.assertIn("timed out waiting", error["error"])
                 with socket.socket(socket.AF_UNIX) as client:
                     client.settimeout(3)
-                    client.connect(str(p / "runtime/qlix/work.sock"))
+                    client.connect(str(p / "runtime/work.sock"))
                     client.shutdown(socket.SHUT_WR)
                     self.assertEqual(client.recv(1), b"")
                 self.assertTrue(self._call(env, "disconnect", "work")["stopped"])
@@ -554,7 +578,7 @@ class Lifecycle(unittest.TestCase):
                 error = self._call(env, "connect", "alias", "--url", url, "--wait", ok=False)
                 self.assertIn("session-limit cooldown", error["error"])
                 self.assertEqual((p / "logins").read_text(), "login\n")
-                (marker,) = (p / "runtime/qlix").glob("*.session-limit")
+                (marker,) = (p / "runtime").glob("*.session-limit")
                 past = time.time() - 301
                 os.utime(marker, (past, past))
                 env_ok = dict(env)
@@ -583,7 +607,7 @@ class Lifecycle(unittest.TestCase):
             # disconnect --all stops active brokers and removes stale sockets.
             self._call(env, "connect", "work", "--url", url, "--wait")
             self._call(env, "connect", "other", "--url", "https://other.invalid/proxy", "--wait")
-            stale = p / "runtime/qlix/stale.sock"
+            stale = p / "runtime/stale.sock"
             stale.touch()
             try:
                 self.assertEqual(
@@ -797,11 +821,27 @@ class Lifecycle(unittest.TestCase):
                     self._call(env, "disconnect", "work")
 
     def test_frontend_apply_saves_a_reviewed_measure_via_broker(self):
+        self._frontend_apply_via_broker()
+
+    def test_frontend_apply_reports_snapshot_mismatch_via_broker(self):
+        self._frontend_apply_via_broker(
+            "drift", "Live frontend does not match the reviewed plan or snapshot"
+        )
+
+    def test_frontend_apply_reports_incomplete_inventory_via_broker(self):
+        self._frontend_apply_via_broker("incomplete", "Live frontend inventory is incomplete")
+
+    def test_frontend_apply_hides_private_inventory_details_via_broker(self):
+        self._frontend_apply_via_broker(
+            "inconsistent", "Live frontend inventory is incomplete or inconsistent"
+        )
+
+    def _frontend_apply_via_broker(self, inventory="", expected_error=None):
         app = "00000000-0000-0000-0000-000000000001"
         url = "https://example.invalid/proxy"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            env = make_env(tmp, FAKE_FRONTEND_SAVE="1")
+            env = make_env(tmp, FAKE_FRONTEND_SAVE="1", FAKE_FRONTEND_INVENTORY=inventory)
             spec, snapshot, library, plan = (
                 root / f"{name}.json" for name in ("spec", "snapshot", "library", "plan")
             )
@@ -870,6 +910,16 @@ class Lifecycle(unittest.TestCase):
                     text=True,
                     timeout=15,
                 )
+                if expected_error is not None:
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(expected_error, result.stderr)
+                    self.assertIn("No persistent write attempted", result.stderr)
+                    self.assertNotIn("private-live-", result.stderr)
+                    self.assertIn("No recovery artifacts were written", result.stderr)
+                    self.assertNotIn("Inspect recovery artifacts", result.stderr)
+                    self.assertEqual(list(artifacts.iterdir()), [])
+                    self.assertFalse((root / "saved-measures.json").exists())
+                    return
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("saved=True", result.stdout)
                 (recovery,) = artifacts.iterdir()
@@ -917,7 +967,7 @@ class Lifecycle(unittest.TestCase):
                         for op in ("apply_frontend", "apply_script"):
                             with socket.socket(socket.AF_UNIX) as client:
                                 client.settimeout(3)
-                                client.connect(str(root / "runtime/qlix/work.sock"))
+                                client.connect(str(root / "runtime/work.sock"))
                                 client.sendall(json.dumps({"op": op, "app": app}).encode() + b"\n")
                                 with client.makefile("rb") as reply:
                                     error = json.loads(reply.readline())
@@ -974,7 +1024,7 @@ class Lifecycle(unittest.TestCase):
                 self.assertFalse((Path(refused["artifacts"]) / "journal.json").exists())
                 live.write_bytes(before)
                 self._call(env, "connect", "z-other", "--url", "https://other.invalid", "--wait")
-                (root / "runtime/qlix/z-stale.sock").touch()
+                (root / "runtime/z-stale.sock").touch()
                 with concurrent.futures.ThreadPoolExecutor(1) as pool:
                     write = pool.submit(self._call, env, *args)
                     try:
