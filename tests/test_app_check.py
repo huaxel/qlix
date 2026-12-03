@@ -1,0 +1,665 @@
+"""Fake-Engine tests for offline manifest checks and the read-only live preflight."""
+
+from __future__ import annotations
+
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+
+import qlix.engine.certificate as certificate
+from qlix import broker
+from qlix.appcheck import broker_preflight, live_preflight, script_digest
+from qlix.cli import main
+
+APP = "00000000-0000-0000-0000-000000000001"
+ENDPOINT = "https://qlik.example.com/proxy"
+
+QVS = """// tracked fixture
+SmokeData:
+LOAD * INLINE [
+SmokeStep, SmokeValue
+1, 1
+2, 1
+3, 1
+];
+"""
+
+SHEET = """version: 1
+app: preflight
+dimensions: {}
+measures:
+  total:
+    expression: "Sum(SmokeValue)"
+    label: Total
+    format: integer
+    field_dependencies: [SmokeValue]
+    variable_dependencies: [Period]
+sheets:
+  pilot:
+    title: Pilot
+    grid: [24, 12]
+    objects:
+      total:
+        type: kpi
+        measure: total
+        position: [0, 0, 12, 4]
+      reset:
+        type: button
+        button_label: Reset
+        position: [12, 0, 12, 4]
+        button_actions:
+          - action: apply_bookmark
+            bookmark_id: bm1
+"""
+
+DIGEST = script_digest(QVS)
+OTHER_DIGEST = script_digest(QVS + "// changed\n")
+
+
+class FakeDocument:
+    app_id = APP
+    handle = 7
+
+    def __init__(
+        self,
+        *,
+        fields=("SmokeValue",),
+        variables=("Period",),
+        bookmarks=("bm1",),
+        syntax_errors=(),
+        dangerous=(),
+        bad_fields=(),
+    ):
+        self.fields = set(fields)
+        self.variables = set(variables)
+        self.bookmarks = set(bookmarks)
+        self.syntax_errors = set(syntax_errors)
+        self.dangerous = set(dangerous)
+        self.bad_fields = set(bad_fields)
+        self.calls = []
+
+    async def field_exists(self, name):
+        self.calls.append(("field_exists", name))
+        return name in self.fields
+
+    async def variable_exists(self, name):
+        self.calls.append(("variable_exists", name))
+        return name in self.variables
+
+    async def bookmark_exists(self, bookmark_id):
+        self.calls.append(("bookmark_exists", bookmark_id))
+        return bookmark_id in self.bookmarks
+
+    async def check_expression(self, expression):
+        self.calls.append(("check_expression", expression))
+        return {
+            "qErrorMsg": "Error in expression" if expression in self.syntax_errors else "",
+            "qBadFieldNames": [{"qName": "missing"}] if expression in self.bad_fields else [],
+            "qDangerousFieldNames": [{"qName": "danger"}] if expression in self.dangerous else [],
+        }
+
+
+def entry_ids(entries):
+    return [entry["id"] for entry in entries]
+
+
+async def run_preflight(document, *, tracked=DIGEST, script=QVS):
+    return await live_preflight(script, document, SHEET, tracked)
+
+
+async def test_all_declared_dependencies_present_passes_without_failures():
+    document = FakeDocument()
+    report = await run_preflight(document)
+    assert report["scriptMatch"] is True
+    assert "script.digest" in entry_ids(report["passed"])
+    for check_id in ("fields", "variables", "bookmarks", "expressions"):
+        assert check_id in entry_ids(report["passed"])
+    assert report["failed"] == []
+    assert report["not_verified"] == []
+
+
+@pytest.mark.parametrize(
+    ("script", "expected_id"),
+    [
+        (QVS, "fields.not_verified"),
+        (QVS + "// changed\n", "fields.pending_reload"),
+    ],
+)
+async def test_missing_field_is_never_a_hard_failure(script, expected_id):
+    document = FakeDocument(fields=())
+    report = await run_preflight(document, script=script)
+    assert expected_id in entry_ids(report["not_verified"])
+    assert "fields.missing" not in entry_ids(report["failed"])
+    entry = next(e for e in report["not_verified"] if e["id"] == expected_id)
+    assert entry["locations"] == ["measures.total.field_dependencies[0]"]
+    if script == QVS:
+        assert "does not prove the last reload" in entry["detail"]
+
+
+@pytest.mark.parametrize(
+    ("script", "expected_id"),
+    [
+        (QVS, "variables.not_verified"),
+        (QVS + "// changed\n", "variables.pending_reload"),
+    ],
+)
+async def test_missing_variable_is_never_a_hard_failure(script, expected_id):
+    document = FakeDocument(variables=())
+    report = await run_preflight(document, script=script)
+    assert expected_id in entry_ids(report["not_verified"])
+    assert "variables.missing" not in entry_ids(report["failed"])
+
+
+async def test_missing_bookmark_is_a_failure_even_when_the_script_differs():
+    document = FakeDocument(bookmarks=())
+    report = await run_preflight(document, script=QVS + "// changed\n")
+    assert "bookmarks.missing" in entry_ids(report["failed"])
+    assert "expressions.pending_reload" not in entry_ids(report["not_verified"])
+
+
+@pytest.mark.parametrize("script", [QVS, QVS + "// changed\n"])
+async def test_expression_syntax_error_is_never_downgraded(script):
+    document = FakeDocument(syntax_errors={"Sum(SmokeValue)"})
+    report = await run_preflight(document, script=script)
+    assert "expressions.syntax" in entry_ids(report["failed"])
+    assert all("expressions" not in check_id for check_id in entry_ids(report["not_verified"]))
+
+
+@pytest.mark.parametrize("script", [QVS, QVS + "// changed\n"])
+async def test_dangerous_field_reference_is_never_downgraded(script):
+    document = FakeDocument(dangerous={"Sum(SmokeValue)"})
+    report = await run_preflight(document, script=script)
+    assert "expressions.dangerous" in entry_ids(report["failed"])
+    assert all("expressions" not in check_id for check_id in entry_ids(report["not_verified"]))
+
+
+@pytest.mark.parametrize(
+    ("script", "expected_id"),
+    [
+        (QVS, "expressions.not_verified"),
+        (QVS + "// changed\n", "expressions.pending_reload"),
+    ],
+)
+async def test_bad_field_reference_is_unverified(script, expected_id):
+    document = FakeDocument(bad_fields={"Sum(SmokeValue)"})
+    report = await run_preflight(document, script=script)
+    assert expected_id in entry_ids(report["not_verified"])
+    assert not any(check_id.startswith("expressions.") for check_id in entry_ids(report["failed"]))
+
+
+async def test_script_drift_itself_is_a_failure():
+    document = FakeDocument()
+    report = await run_preflight(document, script=QVS + "// changed\n")
+    assert "script.digest" in entry_ids(report["failed"])
+    assert report["scriptMatch"] is False
+    assert report["scriptSha256"] != DIGEST
+
+
+def test_script_digest_ignores_crlf_and_bom_but_not_content():
+    assert script_digest(QVS.replace("\n", "\r\n")) == DIGEST
+    assert script_digest("\ufeff" + QVS) == DIGEST
+    assert script_digest(QVS + "// changed\n") != DIGEST
+
+
+async def test_tracked_digest_must_be_canonical_lowercase_hex():
+    with pytest.raises(ValueError, match="64 lowercase hex"):
+        await run_preflight(FakeDocument(), tracked=DIGEST.upper())
+
+
+async def test_report_never_contains_script_or_expressions():
+    document = FakeDocument(bad_fields={"Sum(SmokeValue)"})
+    report = await run_preflight(document)
+    payload = json.dumps(report)
+    assert "Sum(SmokeValue)" not in payload
+    assert "SmokeData" not in payload
+
+
+class FakeScriptSession:
+    def __init__(self, script):
+        self.script = script
+        self.rpc_methods = []
+
+    async def rpc(self, handle, method, params=None, timeout_ms=None):
+        self.rpc_methods.append(method)
+        assert method == "GetScript"
+        return {"qReturn": {"qScript": self.script}}
+
+
+async def test_broker_preflight_reads_the_script_and_reuses_the_shared_audit():
+    session = FakeScriptSession(QVS)
+    document = FakeDocument()
+    report = await broker_preflight(session, document, SHEET, DIGEST)
+    assert session.rpc_methods == ["GetScript"]
+    assert report["appId"] == APP
+    assert report["scriptMatch"] is True
+    assert report["failed"] == []
+
+
+@pytest.mark.parametrize(
+    ("text", "tracked", "message"),
+    [
+        (None, DIGEST, "sheet YAML text"),
+        (SHEET, None, "sha256 digest"),
+        (SHEET, "nothex", "sha256 digest"),
+    ],
+)
+async def test_broker_preflight_validates_its_inputs(text, tracked, message):
+    with pytest.raises(ValueError, match=message):
+        await broker_preflight(FakeScriptSession(QVS), FakeDocument(), text, tracked)
+
+
+def test_broker_endpoint_binding_accepts_its_own_endpoint():
+    broker.check_preflight_endpoint(ENDPOINT, ENDPOINT)
+
+
+@pytest.mark.parametrize("expected", ["https://other.example.com", None, 3, ""])
+def test_broker_endpoint_binding_refuses_another_endpoint(expected):
+    with pytest.raises(ValueError, match="preflight requires|endpoint mismatch"):
+        broker.check_preflight_endpoint(expected, ENDPOINT)
+
+
+# --- CLI: offline checks -------------------------------------------------------
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "repo"
+    examples = root / "examples"
+    examples.mkdir(parents=True)
+    (examples / "load.qvs").write_text(QVS, encoding="utf-8")
+    (examples / "sheet.yaml").write_text(SHEET, encoding="utf-8")
+    manifest = root / "Qlikfile.toml"
+    manifest.write_text(
+        'version = 1\n\n[targets.smoke]\nconnection = "work"\n'
+        'script = "examples/load.qvs"\nsheets = "examples/sheet.yaml"\n',
+        encoding="utf-8",
+    )
+    return root, manifest
+
+
+@pytest.fixture(autouse=True)
+def no_credentials(monkeypatch, tmp_path):
+    monkeypatch.delenv("QLIX_POLICY_FILE", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-config"))
+
+
+def run_cli(capsys, argv):
+    code = main(argv)
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+def test_offline_check_passes_and_never_uses_credentials(project, capsys):
+    root, manifest = project
+    code, out, err = run_cli(capsys, ["app", "check", str(manifest)])
+    report = json.loads(out)
+    assert code == 0
+    assert err == ""
+    assert report["mode"] == "offline"
+    assert report["manifest"]["version"] == 1
+    assert report["status"] == "not_verified"
+    assert report["failed"] == []
+    ids = entry_ids(report["not_verified"])
+    assert "targets.smoke.script.syntax" in ids
+    assert "targets.smoke.render" in ids
+    assert "targets.smoke.live" in ids
+    assert "targets.smoke.script.digest" in entry_ids(report["passed"])
+    assert "targets.smoke.structure" in entry_ids(report["passed"])
+
+
+def test_offline_check_fails_on_invalid_yaml(project, capsys):
+    root, manifest = project
+    (root / "examples" / "sheet.yaml").write_text("version: 1\nsheets: [\n", encoding="utf-8")
+    code, out, err = run_cli(capsys, ["app", "check", str(manifest)])
+    report = json.loads(out)
+    assert code == 2
+    assert report["status"] == "failed"
+    assert "targets.smoke.structure" in entry_ids(report["failed"])
+
+
+def test_offline_check_fails_on_manifest_version(project, capsys):
+    root, manifest = project
+    manifest.write_text(
+        'version = 2\n\n[targets.smoke]\nconnection = "work"\n'
+        'script = "examples/load.qvs"\nsheets = "examples/sheet.yaml"\n',
+        encoding="utf-8",
+    )
+    code, out, _ = run_cli(capsys, ["app", "check", str(manifest)])
+    report = json.loads(out)
+    assert code == 2
+    assert report["failed"][0]["id"] == "manifest"
+
+
+def test_missing_manifest_is_a_runtime_error(capsys, tmp_path):
+    code, out, err = run_cli(capsys, ["app", "check", str(tmp_path / "absent.toml")])
+    assert code == 1
+    assert out == ""
+    assert "No Qlikfile" in json.loads(err)["error"]
+
+
+def test_unknown_target_is_a_usage_error(project, capsys):
+    root, manifest = project
+    code, _, err = run_cli(capsys, ["app", "check", str(manifest), "--target", "absent"])
+    assert code == 1
+    assert "has no target 'absent'" in json.loads(err)["error"]
+
+
+def test_app_usage_error_exits_one_but_legacy_usage_still_exits_two(capsys):
+    code, _, _ = run_cli(capsys, ["app", "check", "--bogus"])
+    assert code == 1
+    with pytest.raises(SystemExit) as exc:
+        main(["direct", "apps", "--bogus"])
+    assert exc.value.code == 2
+
+
+# --- CLI: live preflight through the broker -----------------------------------
+
+
+def sso_policy(tmp_path, *, body=None):
+    directory = tmp_path / "trusted"
+    directory.mkdir(exist_ok=True)
+    path = directory / "policy.toml"
+    path.write_text(
+        body
+        or f"""version = 1
+
+[targets.smoke]
+transport = "sso"
+connection = "work"
+endpoint = "{ENDPOINT}"
+apps = ["{APP}"]
+capabilities = ["read"]
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def preflight_reply(
+    *, app_id=APP, live=DIGEST, match=True, passed=None, failed=None, not_verified=None
+):
+    return {
+        "appId": app_id,
+        "scriptSha256": live,
+        "trackedScriptSha256": DIGEST,
+        "scriptMatch": match,
+        "passed": passed or [{"id": "script.digest", "detail": "ok"}],
+        "failed": failed or [],
+        "not_verified": not_verified or [],
+    }
+
+
+class FakeBroker:
+    """A receiving broker that enforces the endpoint binding like the real one."""
+
+    def __init__(self, *, status_url=ENDPOINT, served_url=ENDPOINT, reply=None, state="ready"):
+        self.status_url = status_url
+        self.served_url = served_url
+        self.reply = reply
+        self.state = state
+        self.calls = []
+
+    def __call__(self, name, *, timeout=75, **request):
+        self.calls.append(request)
+        if request["op"] == "status":
+            return {"url": self.status_url, "state": self.state}
+        if request["op"] == "preflight_app":
+            broker.check_preflight_endpoint(request.get("endpoint"), self.served_url)
+            return self.reply
+        raise AssertionError(f"unexpected broker op {request['op']!r}")
+
+
+def enable_policy(monkeypatch, path):
+    monkeypatch.setenv("QLIX_POLICY_FILE", str(path))
+
+
+def test_live_preflight_reports_target_and_script(project, capsys, monkeypatch, tmp_path):
+    root, manifest = project
+    enable_policy(monkeypatch, sso_policy(tmp_path))
+    fake = FakeBroker(reply=preflight_reply())
+    monkeypatch.setattr(broker, "ask", fake)
+    code, out, err = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
+    report = json.loads(out)
+    assert code == 0
+    assert err == ""
+    assert report["mode"] == "live"
+    assert report["target"] == {
+        "name": "smoke",
+        "transport": "sso",
+        "connection": "work",
+        "appId": APP,
+        "capabilities": ["read"],
+    }
+    assert report["script"] == {"liveSha256": DIGEST, "trackedSha256": DIGEST, "match": True}
+    assert [call["op"] for call in fake.calls] == ["status", "preflight_app"]
+    assert fake.calls[1]["app"] == APP
+    assert fake.calls[1]["endpoint"] == ENDPOINT
+    assert fake.calls[1]["tracked_sha256"] == DIGEST
+    assert fake.calls[1]["text"] == SHEET
+
+
+def test_live_preflight_exits_two_on_drift(project, capsys, monkeypatch, tmp_path):
+    root, manifest = project
+    enable_policy(monkeypatch, sso_policy(tmp_path))
+    fake = FakeBroker(
+        reply=preflight_reply(
+            live=OTHER_DIGEST,
+            match=False,
+            passed=[],
+            failed=[{"id": "script.digest", "detail": "differs"}],
+            not_verified=[{"id": "fields.pending_reload", "detail": "pending"}],
+        )
+    )
+    monkeypatch.setattr(broker, "ask", fake)
+    code, out, _ = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
+    report = json.loads(out)
+    assert code == 2
+    assert report["status"] == "failed"
+    assert "script.digest" in entry_ids(report["failed"])
+    assert "fields.pending_reload" in entry_ids(report["not_verified"])
+
+
+def test_live_preflight_refuses_a_reconnected_other_endpoint(
+    project, capsys, monkeypatch, tmp_path
+):
+    root, manifest = project
+    enable_policy(monkeypatch, sso_policy(tmp_path))
+    # The status reply still names the policy endpoint, then the connection is
+    # re-bound before the preflight request reaches the broker.
+    fake = FakeBroker(served_url="https://other.example.com", reply=preflight_reply())
+    monkeypatch.setattr(broker, "ask", fake)
+    code, out, err = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
+    assert code == 1
+    assert out == ""
+    assert "endpoint mismatch" in json.loads(err)["error"]
+
+
+def test_live_preflight_refuses_an_inconsistent_broker_reply(
+    project, capsys, monkeypatch, tmp_path
+):
+    root, manifest = project
+    enable_policy(monkeypatch, sso_policy(tmp_path))
+    fake = FakeBroker(reply=preflight_reply(app_id="00000000-0000-0000-0000-000000000009"))
+    monkeypatch.setattr(broker, "ask", fake)
+    code, _, err = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
+    assert code == 1
+    assert "another app identity" in json.loads(err)["error"]
+
+
+def test_live_preflight_refuses_a_write_capability_before_any_broker_call(
+    project, capsys, monkeypatch, tmp_path
+):
+    root, manifest = project
+    policy = sso_policy(
+        tmp_path,
+        body=f"""version = 1
+
+[targets.smoke]
+transport = "sso"
+connection = "work"
+endpoint = "{ENDPOINT}"
+apps = ["{APP}"]
+capabilities = ["read", "frontend_apply"]
+""",
+    )
+    enable_policy(monkeypatch, policy)
+    fake = FakeBroker(reply=preflight_reply())
+    monkeypatch.setattr(broker, "ask", fake)
+    code, out, err = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
+    assert code == 1
+    assert out == ""
+    assert "read-only release implements only" in json.loads(err)["error"]
+    assert fake.calls == []
+
+
+def test_live_preflight_refuses_an_unknown_policy_target(project, capsys, monkeypatch, tmp_path):
+    root, manifest = project
+    policy = sso_policy(
+        tmp_path,
+        body=f"""version = 1
+
+[targets.other]
+transport = "sso"
+connection = "work"
+endpoint = "{ENDPOINT}"
+apps = ["{APP}"]
+capabilities = ["read"]
+""",
+    )
+    enable_policy(monkeypatch, policy)
+    fake = FakeBroker(reply=preflight_reply())
+    monkeypatch.setattr(broker, "ask", fake)
+    code, _, err = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
+    assert code == 1
+    assert "has no target 'smoke'" in json.loads(err)["error"]
+    assert fake.calls == []
+
+
+# --- CLI: live preflight through direct certificates --------------------------
+
+
+class FakeDocumentSession:
+    def __init__(self, document, script):
+        self.document = document
+        self.script = script
+        self.opened = []
+        self.rpc_methods = []
+
+    async def open_doc(self, app_id):
+        self.opened.append(app_id)
+        return self.document
+
+    async def rpc(self, handle, method, params=None, timeout_ms=None):
+        self.rpc_methods.append(method)
+        assert method == "GetScript"
+        return {"qReturn": {"qScript": self.script}}
+
+
+def direct_policy(tmp_path, cert_dir):
+    directory = tmp_path / "trusted"
+    directory.mkdir(exist_ok=True)
+    path = directory / "policy.toml"
+    path.write_text(
+        f"""version = 1
+
+[targets.smoke]
+transport = "direct"
+connection = "work"
+engine_url = "wss://engine.invalid:4747"
+cert_dir = "{cert_dir}"
+user_directory = "corp"
+user_id = "job"
+apps = ["{APP}"]
+capabilities = ["read"]
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_live_direct_preflight_uses_only_read_rpcs(project, capsys, monkeypatch, tmp_path):
+    root, manifest = project
+    cert_dir = tmp_path / "certs"
+    cert_dir.mkdir()
+    enable_policy(monkeypatch, direct_policy(tmp_path, cert_dir))
+    session = FakeDocumentSession(FakeDocument(), QVS)
+
+    @asynccontextmanager
+    async def fake_certificate_session(*_args, **_kwargs):
+        yield session
+
+    monkeypatch.setattr(certificate, "certificate_session", fake_certificate_session)
+    code, out, err = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
+    report = json.loads(out)
+    assert code == 0
+    assert err == ""
+    assert report["target"]["transport"] == "direct"
+    assert report["target"]["appId"] == APP
+    # Syntax, reload, and render stay unverified, so a live preflight is never
+    # reported as a full pass even when no check fails.
+    assert report["status"] == "not_verified"
+    assert report["failed"] == []
+    assert session.opened == [APP]
+    assert session.rpc_methods == ["GetScript"]
+
+
+def test_live_direct_preflight_reports_missing_field_as_unverified(
+    project, capsys, monkeypatch, tmp_path
+):
+    root, manifest = project
+    cert_dir = tmp_path / "certs"
+    cert_dir.mkdir()
+    enable_policy(monkeypatch, direct_policy(tmp_path, cert_dir))
+    session = FakeDocumentSession(FakeDocument(fields=()), QVS)
+
+    @asynccontextmanager
+    async def fake_certificate_session(*_args, **_kwargs):
+        yield session
+
+    monkeypatch.setattr(certificate, "certificate_session", fake_certificate_session)
+    code, out, _ = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
+    report = json.loads(out)
+    assert code == 0
+    assert report["status"] == "not_verified"
+    assert "fields.not_verified" in entry_ids(report["not_verified"])
+
+
+def test_live_direct_preflight_reports_drift_as_failure(project, capsys, monkeypatch, tmp_path):
+    root, manifest = project
+    cert_dir = tmp_path / "certs"
+    cert_dir.mkdir()
+    enable_policy(monkeypatch, direct_policy(tmp_path, cert_dir))
+    session = FakeDocumentSession(FakeDocument(), QVS + "// changed\n")
+
+    @asynccontextmanager
+    async def fake_certificate_session(*_args, **_kwargs):
+        yield session
+
+    monkeypatch.setattr(certificate, "certificate_session", fake_certificate_session)
+    code, out, _ = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
+    report = json.loads(out)
+    assert code == 2
+    assert "script.digest" in entry_ids(report["failed"])
+
+
+def test_live_direct_requires_an_existing_certificate_directory(
+    project, capsys, monkeypatch, tmp_path
+):
+    root, manifest = project
+    enable_policy(monkeypatch, direct_policy(tmp_path, tmp_path / "absent"))
+    code, _, err = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
+    assert code == 1
+    assert "Certificate directory is missing" in json.loads(err)["error"]
+
+
+def test_checked_in_example_manifest_passes_offline(capsys):
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    code, out, err = run_cli(capsys, ["app", "check", str(examples / "Qlikfile.toml")])
+    assert code == 0
+    assert err == ""
+    report = json.loads(out)
+    assert report["mode"] == "offline"
+    assert report["failed"] == []
+    assert "targets.smoke.structure" in entry_ids(report["passed"])

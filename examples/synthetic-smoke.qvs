@@ -1,0 +1,8 @@
+// Synthetic BI-as-code fixture. No data connections, external files, or STORE.
+SmokeData:
+LOAD * INLINE [
+SmokeStep, SmokeValue
+1, 1
+2, 1
+3, 1
+];

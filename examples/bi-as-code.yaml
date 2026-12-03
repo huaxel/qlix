@@ -1,0 +1,23 @@
+# Paired with synthetic-smoke.qvs; requires its SmokeValue field after reload.
+version: 1
+app: bi_as_code_pilot
+
+dimensions: {}
+
+measures:
+  total:
+    expression: "Sum(SmokeValue)"
+    label: "Synthetic total"
+    format: integer
+    field_dependencies: [SmokeValue]
+
+sheets:
+  pilot:
+    title: "BI as code — synthetic pilot"
+    grid: [24, 12]
+    objects:
+      total:
+        type: kpi
+        title: "Total (expected: 3)"
+        measure: total
+        position: [0, 0, 12, 4]

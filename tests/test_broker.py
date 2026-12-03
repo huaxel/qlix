@@ -123,6 +123,21 @@ class EngineSession:
         return []
     async def list_master_ids(self):
         return {'dimension': [], 'measure': list(self.measures)}
+    async def get_app_layout(self):
+        return {'qTitle': 'demo app', 'qLastReloadTime': '2026-01-02T03:04:05Z', 'qHasData': True}
+    async def get_app_properties(self):
+        return {'qHasSectionAccess': False}
+    async def get_tables_and_keys(self):
+        return {
+            'qtr': [
+                {'qName': 'Customers', 'qFields': [{'qName': 'CustomerID', 'qKeyType': 'PRIMARY_KEY'}]},
+                {'qName': 'Orders', 'qFields': [
+                    {'qName': 'CustomerID', 'qKeyType': 'PRIMARY_KEY'},
+                    {'qName': 'demo'},
+                ]},
+            ],
+            'qk': [{'qKeyFields': ['CustomerID'], 'qTables': ['Customers', 'Orders']}],
+        }
     async def create_library_measure(self, properties):
         key = properties['qInfo']['qId']
         assert key not in self.measures
@@ -294,6 +309,14 @@ class Lifecycle(unittest.TestCase):
                         {"id": f"00000000-0000-0000-0000-{i:012}", "title": None},
                     )
                 self.assertEqual(self._call(env, "fields", "--context", "1"), ["demo"])
+                model = self._call(env, "model", "--app", app)
+                self.assertEqual(model["kind"], "qlix.model")
+                self.assertEqual(model["app"]["id"], app)
+                self.assertEqual(model["scope"]["transport"], "broker")
+                self.assertEqual(model["scope"]["connection"], "work")
+                self.assertEqual(model["scope"]["rowData"], "not_read")
+                self.assertEqual([row["name"] for row in model["tables"]], ["Customers", "Orders"])
+                self.assertEqual(model["associations"][0]["tables"], ["Customers", "Orders"])
                 self.assertEqual(
                     self._call(env, "script-hash", "--app", app),
                     {"appId": app, "sha256": hashlib.sha256(b"LET test = 1;").hexdigest()},
@@ -783,6 +806,33 @@ class Lifecycle(unittest.TestCase):
                     self._call(env, "disconnect", "work")
 
             self.assertFalse((Path(tmp) / "proxy-logouts").exists())
+
+    def test_preflight_dispatch_refuses_wrong_endpoint_before_opening_engine(self):
+        app = "00000000-0000-0000-0000-000000000001"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = make_env(tmp)
+            try:
+                self._call(
+                    env, "connect", "work", "--url", "https://example.invalid/proxy", "--wait"
+                )
+                request = (
+                    "from qlix.broker import ask; "
+                    f"ask('work', op='preflight_app', app={app!r}, text='', "
+                    "endpoint='https://other.invalid/proxy', tracked_sha256='0' * 64)"
+                )
+                result = subprocess.run(
+                    [sys.executable, "-c", request],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("endpoint mismatch", result.stderr)
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 0)
+            finally:
+                if self._call(env, "connections"):
+                    self._call(env, "disconnect", "work")
 
     def test_frontend_write_scope_is_explicit_and_app_bound(self):
         app = "00000000-0000-0000-0000-000000000001"

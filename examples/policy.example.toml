@@ -1,0 +1,41 @@
+# Example policy for `qlix app check --target NAME`. Documentation only.
+#
+# Install it as $XDG_CONFIG_HOME/qlix/policy.toml or point QLIX_POLICY_FILE at
+# an absolute path. A policy inside the Qlikfile's directory or Git worktree is
+# refused, so this checked-in example cannot grant access by itself. Keep
+# deployment identities and UUID scopes out of the authoring repository.
+version = 1
+
+# Read-only preflight through an already-connected SSO broker. The broker must
+# be bound to exactly this endpoint; the receiving broker rechecks it before
+# opening an Engine session, so a reconnect cannot silently redirect the check.
+[targets.smoke]
+transport = "sso"
+connection = "work"
+endpoint = "https://qlik.example.com/proxy"
+apps = ["00000000-0000-0000-0000-000000000001"]
+capabilities = ["read"]
+
+# Read-only preflight with an exported PEM client certificate. Use either a
+# named direct profile from $XDG_CONFIG_HOME/qlix/config.toml:
+#
+# [targets.smoke]
+# transport = "direct"
+# connection = "work"
+# profile = "work"
+# apps = ["00000000-0000-0000-0000-000000000001"]
+# capabilities = ["read"]
+#
+# ...or inline settings. `connection` must match the profile name when a
+# profile is used; engine_url must be wss://HOST:PORT with no path.
+#
+# [targets.smoke]
+# transport = "direct"
+# connection = "work"
+# engine_url = "wss://engine.example.com:4747"
+# cert_dir = "~/private/qlix"
+# user_directory = "CORP"
+# user_id = "svc-qlix"
+# connect_ip = "10.0.0.10"
+# apps = ["00000000-0000-0000-0000-000000000001"]
+# capabilities = ["read"]

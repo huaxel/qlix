@@ -6,12 +6,23 @@ import argparse
 import json
 import os
 import sys
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 from . import broker
+from .exit_codes import EXIT_ERROR
+from .inventory_cli import (
+    INVENTORY_HELP,
+    add_app_selector,
+    add_inventory_options,
+    exact_app_id,
+    filter_apps,
+    inventory_table,
+    selected_app,
+)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -20,9 +31,14 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="op", required=True)
     broker.add_commands(commands)
     direct = commands.add_parser(
-        "direct", help="read Engine metadata using a PEM client certificate"
+        "direct",
+        help="read Engine metadata using a PEM client certificate",
+        description="Read Engine metadata using a PEM certificate. Put connection flags before the command.",
+        epilog="Examples: qlix direct --profile work apps; qlix direct --profile work sheets APP_UUID",
     )
-    direct.add_argument("--profile", help="named direct connection in the local qlix config.toml")
+    direct.add_argument(
+        "--profile", help="named connection in config.toml, instead of individual connection flags"
+    )
     direct.add_argument("--engine-url", help="direct wss://HOST:PORT endpoint")
     direct.add_argument(
         "--connect-ip", help="TCP destination IP; keep the engine URL hostname for TLS"
@@ -31,9 +47,14 @@ def _parser() -> argparse.ArgumentParser:
     direct.add_argument("--user-directory")
     direct.add_argument("--user-id")
     direct_ops = direct.add_subparsers(dest="direct_op", required=True)
-    direct_ops.add_parser("apps")
-    for name in ("sheets", "fields"):
-        direct_ops.add_parser(name).add_argument("--app", type=UUID, required=True)
+    for name, summary in INVENTORY_HELP.items():
+        requires_app = name != "apps"
+        description = summary + (
+            ". Supply APP_UUID, --app APP_UUID, or --app-name NAME." if requires_app else "."
+        )
+        command = direct_ops.add_parser(name, help=summary, description=description)
+        add_app_selector(command, required=requires_app, allow_name=requires_app)
+        add_inventory_options(command, name)
     for name in ("inspect", "script-hash", "masters"):
         live = commands.add_parser(name)
         live.add_argument("--app", type=UUID, required=True)
@@ -42,6 +63,31 @@ def _parser() -> argparse.ArgumentParser:
             live.add_argument("--output-dir", type=Path, required=True)
         if name == "masters":
             live.add_argument("--output", type=Path, required=True)
+
+    model = commands.add_parser(
+        "model",
+        help="report the observed app model (metadata only)",
+        description=(
+            "Read table membership and the associations the Engine reports, without "
+            "reading rows. Use --connection for an SSO broker, or direct certificate "
+            "settings (--profile or the explicit flags)."
+        ),
+        epilog=(
+            "Output is stable JSON: tables, fields, and associations are sorted, "
+            "identifiers derive from Qlik names, and facts the Engine has not "
+            "established are reported as unknown."
+        ),
+    )
+    model.add_argument("--app", type=UUID, required=True)
+    model.add_argument("--connection", help="SSO broker connection name")
+    model.add_argument("--profile", help="named direct connection in the local qlix config.toml")
+    model.add_argument("--engine-url", help="direct wss://HOST:PORT endpoint")
+    model.add_argument(
+        "--connect-ip", help="TCP destination IP; keep the engine URL hostname for TLS"
+    )
+    model.add_argument("--cert-dir", type=Path, help="directory with the QMC PEM export")
+    model.add_argument("--user-directory")
+    model.add_argument("--user-id")
 
     script = commands.add_parser("script", help="load-script preparation and validation")
     script_ops = script.add_subparsers(dest="script_op", required=True)
@@ -129,6 +175,19 @@ def _parser() -> argparse.ArgumentParser:
     manifest.add_argument("--base-url", required=True)
     manifest.add_argument("--app", type=UUID, required=True)
     manifest.add_argument("--output", type=Path, required=True)
+
+    app = commands.add_parser(
+        "app", help="validate a tracked Qlikfile and preflight a target without writes"
+    )
+    app_ops = app.add_subparsers(dest="app_op", required=True)
+    app_check = app_ops.add_parser(
+        "check", help="offline manifest checks, or a read-only live preflight with --target"
+    )
+    app_check.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
+    app_check.add_argument(
+        "--target",
+        help="Qlikfile target to preflight live through trusted policy (needs no writes)",
+    )
     return parser
 
 
@@ -221,22 +280,101 @@ async def _direct(args: argparse.Namespace) -> Any:
             connect_ip=args.connect_ip,
         )
 
-    app = getattr(args, "app", None)
+    app = selected_app(args)
+    listing_apps = args.direct_op == "apps"
+    open_session = partial(
+        certificate_session,
+        target.engine_url,
+        target.cert_dir,
+        user_directory=target.user_directory,
+        user_id=target.user_id,
+        connect_ip=target.connect_ip,
+    )
+    try:
+        app_name = getattr(args, "app_name", None)
+        if app_name is not None:
+            async with open_session() as lookup:
+                app = exact_app_id(await list_apps(lookup), app_name)
+        async with open_session(app=None if listing_apps else app) as session:
+            if listing_apps:
+                return filter_apps(await list_apps(session), app, args.match)
+            assert app is not None  # The parser requires an app for direct sheets and fields.
+            doc = await session.open_doc(str(app))
+            if args.direct_op == "fields":
+                return await list_fields(session, doc)
+            return await list_sheets(session, doc)
+    except QlikEngineError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+async def _model(args: argparse.Namespace) -> Any:
+    from .direct_config import DirectProfile, load_direct_profile
+    from .engine.certificate import certificate_session
+    from .engine.client import QlikEngineError
+    from .model import read_model
+
+    direct_values = {
+        "--profile": args.profile,
+        "--engine-url": args.engine_url,
+        "--connect-ip": args.connect_ip,
+        "--cert-dir": args.cert_dir,
+        "--user-directory": args.user_directory,
+        "--user-id": args.user_id,
+    }
+    if args.connection is not None and any(value is not None for value in direct_values.values()):
+        raise ValueError("--connection cannot be combined with direct connection settings.")
+    if all(value is None for value in direct_values.values()):
+        return broker.ask(
+            args.connection or os.getenv("QLIK_CONNECTION") or "default",
+            op="model",
+            app=str(args.app),
+            timeout=600,
+        )
+    if args.profile is not None:
+        if any(
+            value is not None
+            for value in (
+                args.engine_url,
+                args.connect_ip,
+                args.cert_dir,
+                args.user_directory,
+                args.user_id,
+            )
+        ):
+            raise ValueError("--profile cannot be combined with direct connection settings.")
+        target = load_direct_profile(args.profile)
+        connection = args.profile
+    else:
+        required = {
+            "--engine-url": args.engine_url,
+            "--cert-dir": args.cert_dir,
+            "--user-directory": args.user_directory,
+            "--user-id": args.user_id,
+        }
+        missing = [flag for flag, value in required.items() if value is None]
+        if missing:
+            raise ValueError(
+                "Supply --connection, --profile, or the required options: " + ", ".join(missing)
+            )
+        target = DirectProfile(
+            engine_url=args.engine_url,
+            cert_dir=args.cert_dir,
+            user_directory=args.user_directory,
+            user_id=args.user_id,
+            connect_ip=args.connect_ip,
+        )
+        connection = None
     try:
         async with certificate_session(
             target.engine_url,
             target.cert_dir,
             user_directory=target.user_directory,
             user_id=target.user_id,
-            app=app,
+            app=args.app,
             connect_ip=target.connect_ip,
         ) as session:
-            if app is None:
-                return await list_apps(session)
-            doc = await session.open_doc(str(app))
-            if args.direct_op == "fields":
-                return await list_fields(session, doc)
-            return await list_sheets(session, doc)
+            doc = await session.open_doc(str(args.app))
+            return await read_model(doc, transport="direct-certificate", connection=connection)
     except QlikEngineError as exc:
         raise ValueError(str(exc)) from exc
 
@@ -246,6 +384,10 @@ def _run(args: argparse.Namespace) -> Any:
         import asyncio
 
         return asyncio.run(_direct(args))
+    if args.op == "model":
+        import asyncio
+
+        return asyncio.run(_model(args))
     if args.op == "dsl":
         return _dsl(args)
     if args.op == "script":
@@ -308,8 +450,20 @@ def _run(args: argparse.Namespace) -> Any:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
     try:
+        args = _parser().parse_args(raw)
+    except SystemExit as exc:
+        # A usage error in the target-aware `app` command must exit 1, never 2:
+        # 2 is reserved for a check failure or drift.
+        if exc.code == 2 and raw[:1] == ["app"]:
+            return EXIT_ERROR
+        raise
+    try:
+        if args.op == "app" and args.app_op == "check":
+            from .appcheck import run as run_app_check
+
+            return run_app_check(args)
         if args.op == "script" and args.script_op == "apply":
             from .script_apply import run as run_script_apply
 
@@ -320,7 +474,11 @@ def main(argv: list[str] | None = None) -> int:
             return run(args)
         result = _run(args)
         if result is not None:
-            print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
+            if getattr(args, "table", False):
+                command = args.direct_op if args.op == "direct" else args.op
+                print(inventory_table(command, result))
+            else:
+                print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
         if args.op == "dsl" and args.dsl_op == "ui-run" and result["passed"] is not True:
             return 1
         if (

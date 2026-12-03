@@ -1,0 +1,16 @@
+# Tracked intent only: one logical connection and the paired sources per target.
+#
+# This file grants nothing. Trusted local or CI policy (QLIX_POLICY_FILE, or
+# $XDG_CONFIG_HOME/qlix/policy.toml) resolves the transport, endpoint, app UUID
+# scope, and capabilities. The policy must live outside this repository.
+#
+#   qlix app check Qlikfile.toml                  # offline, no credentials
+#   qlix app check Qlikfile.toml --target smoke   # read-only live preflight
+version = 1
+
+[targets.smoke]
+connection = "work"
+script = "synthetic-smoke.qvs"
+sheets = "bi-as-code.yaml"
+# Optional app request, pinned by policy scope (canonical lowercase UUID):
+# app = "00000000-0000-0000-0000-000000000001"
