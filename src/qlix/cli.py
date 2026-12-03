@@ -22,15 +22,14 @@ def _parser() -> argparse.ArgumentParser:
     direct = commands.add_parser(
         "direct", help="read Engine metadata using a PEM client certificate"
     )
-    direct.add_argument("--engine-url", required=True, help="direct wss://HOST:PORT endpoint")
+    direct.add_argument("--profile", help="named direct connection in the local qlix config.toml")
+    direct.add_argument("--engine-url", help="direct wss://HOST:PORT endpoint")
     direct.add_argument(
         "--connect-ip", help="TCP destination IP; keep the engine URL hostname for TLS"
     )
-    direct.add_argument(
-        "--cert-dir", required=True, type=Path, help="directory with the QMC PEM export"
-    )
-    direct.add_argument("--user-directory", required=True)
-    direct.add_argument("--user-id", required=True)
+    direct.add_argument("--cert-dir", type=Path, help="directory with the QMC PEM export")
+    direct.add_argument("--user-directory")
+    direct.add_argument("--user-id")
     direct_ops = direct.add_subparsers(dest="direct_op", required=True)
     direct_ops.add_parser("apps")
     for name in ("sheets", "fields"):
@@ -195,19 +194,42 @@ def _dsl(args: argparse.Namespace) -> Any:
 
 
 async def _direct(args: argparse.Namespace) -> Any:
+    from .direct_config import DirectProfile, load_direct_profile
     from .engine.certificate import certificate_session
     from .engine.client import QlikEngineError
     from .engine.inspection import list_apps, list_fields, list_sheets
 
+    explicit = {
+        "--engine-url": args.engine_url,
+        "--cert-dir": args.cert_dir,
+        "--user-directory": args.user_directory,
+        "--user-id": args.user_id,
+    }
+    if args.profile is not None:
+        if args.connect_ip is not None or any(value is not None for value in explicit.values()):
+            raise ValueError("--profile cannot be combined with direct connection settings.")
+        target = load_direct_profile(args.profile)
+    else:
+        missing = [flag for flag, value in explicit.items() if value is None]
+        if missing:
+            raise ValueError("Supply --profile or the required options: " + ", ".join(missing))
+        target = DirectProfile(
+            engine_url=args.engine_url,
+            cert_dir=args.cert_dir,
+            user_directory=args.user_directory,
+            user_id=args.user_id,
+            connect_ip=args.connect_ip,
+        )
+
     app = getattr(args, "app", None)
     try:
         async with certificate_session(
-            args.engine_url,
-            args.cert_dir,
-            user_directory=args.user_directory,
-            user_id=args.user_id,
+            target.engine_url,
+            target.cert_dir,
+            user_directory=target.user_directory,
+            user_id=target.user_id,
             app=app,
-            connect_ip=args.connect_ip,
+            connect_ip=target.connect_ip,
         ) as session:
             if app is None:
                 return await list_apps(session)

@@ -106,8 +106,9 @@ def tls_export(tmp_path):
     return tmp_path, server
 
 
-@pytest.mark.parametrize("connect_ip", [None, "127.0.0.1"])
-async def test_cli_and_app_reads_over_mutual_tls(tls_export, capsys, monkeypatch, connect_ip):
+@pytest.mark.parametrize("mode", ["dns", "explicit-ip", "profile"])
+async def test_cli_and_app_reads_over_mutual_tls(tls_export, capsys, monkeypatch, mode):
+    connect_ip = None if mode == "dns" else "127.0.0.1"
     serve = pytest.importorskip("websockets.asyncio.server").serve
     directory, tls = tls_export
     requests = []
@@ -156,7 +157,18 @@ async def test_cli_and_app_reads_over_mutual_tls(tls_export, capsys, monkeypatch
             "--user-id",
             "job",
         ]
-        if connect_ip is not None:
+        if mode == "profile":
+            config = directory / "config" / "qlix"
+            config.mkdir(parents=True)
+            monkeypatch.setenv("XDG_CONFIG_HOME", str(config.parent))
+            (config / "config.toml").write_text(
+                f'[direct.work]\nengine_url = "{endpoint}"\nconnect_ip = "{connect_ip}"\n'
+                f"cert_dir = {json.dumps(str(directory))}\n"
+                'user_directory = "corp"\nuser_id = "job"\n',
+                encoding="utf-8",
+            )
+            args = ["direct", "--profile", "work"]
+        elif connect_ip is not None:
             args.extend(["--connect-ip", connect_ip])
         assert await asyncio.to_thread(main, [*args, "apps"]) == 0
         assert json.loads(capsys.readouterr().out) == [{"id": str(APP), "name": "Test app"}]
