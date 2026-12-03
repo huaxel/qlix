@@ -14,7 +14,7 @@ uv tool run --from 'qlix[browser]' --find-links ./dist playwright install chromi
 
 The `browser` extra is only needed for live commands. Chromium needs its platform libraries and a graphical display for interactive sign-in. The existing browser profile can be reused with `QLIK_HEADLESS=1` if sign-in does not require interaction.
 
-## Connect and inspect
+## Connect through the proxy with browser SSO
 
 ```sh
 qlix connect default --url https://qlik.example.com/proxy --wait
@@ -36,6 +36,24 @@ The Unix broker owns the browser and serializes Engine calls. It keeps SSO alive
 When upgrading from a build that used `XDG_RUNTIME_DIR` or the temporary directory, use the old CLI to list and gracefully disconnect any old brokers before starting a new one. The new runtime location does not see or stop those brokers. Do not remove browser locks or retry an upstream slot refusal.
 
 To end the attached Rex browser’s Qlik proxy session, explicitly run `qlix disconnect work --logout`. This is for `terminal-browser` connections only and cannot be combined with `--all`. It requests logout once, after attempting to close the Engine socket. `proxy_logout_acknowledged: true` means Qlik returned HTTP 200 or 204; it does not prove a slot is already reusable. The browser tab stays open, and an existing cooldown remains in force. Plain `disconnect`, reconnect, and idle teardown do not sign out an attached tab.
+
+### Connect directly with a client certificate
+
+For Qlik Sense Enterprise on Windows, install the `direct` extra (`qlix[direct]`) for headless QIX reads. Use the approved direct Engine hostname and port (normally 4747), not the browser proxy URL. Ask your administrator for the authorized Qlik user directory and user ID and a QMC platform-independent PEM export containing `root.pem`, `client.pem`, and `client_key.pem`.
+
+```sh
+qlix direct --engine-url wss://engine.example.com:4747 \
+  --cert-dir "$HOME/.config/qlix/private/engine" \
+  --user-directory CORP --user-id approved-job apps
+```
+
+Replace `apps` with `sheets --app UUID` or `fields --app UUID`. Direct mode verifies the Engine TLS certificate and hostname, and never uses an HTTP proxy, follows redirects, starts a browser, or falls back to SSO. It opens one socket per command and only exposes these read commands; it does not support QRS, writes, or named broker connections. The server still determines what the asserted Qlik identity can access. The certificate is not itself a read-only credential.
+
+If the Engine hostname is not locally resolvable, pass `--connect-ip 192.0.2.10` with the IP your administrator supplied. Keep the approved hostname in `--engine-url`: the override changes only the TCP destination, not the TLS or WebSocket hostname, and does not change DNS or the system hosts file.
+
+Keep the export out of Git and store the private key in a private directory on the Linux filesystem when using WSL. This mode does not load PFX bundles or encrypted PEM keys; request a PEM export provisioned under your organization's secret-handling policy. Direct mode is separate from the SSO broker; the existing `connect` and `--connection` workflow is unchanged. See [Qlik's direct connection documentation](https://help.qlik.com/en-US/sense-developer/May2025/Subsystems/EngineAPI/Content/Sense_EngineAPI/GettingStarted/connecting-to-engine-api.htm).
+
+### Inspection notes
 
 `inspect` captures app structure and master definitions, not data pages, in a new private directory. Treat definitions, field names, and embedded literals as sensitive. `script-hash` returns a SHA-256 digest, not live script contents. `qlix script check candidate.qvs` uses a transient Engine app; it does not reload, save, or open a persistent app. Use `--anchor-app UUID` if the proxy needs an app route and repeat `--seed-zero NAME` for parser defaults that a reload would otherwise assign. It reports a digest and error count, not raw Engine diagnostics. Broker requests are capped at 4 MiB including JSON encoding. The broker does not expose arbitrary RPC or export rows. Persistent writes are disabled unless a connection is explicitly scoped as described below. The low-level `qlix.engine.client` library exposes Engine session/RPC methods to Python callers; do not assume those methods are read-only.
 

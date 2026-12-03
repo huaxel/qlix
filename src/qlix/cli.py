@@ -19,6 +19,22 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=version("qlix"))
     commands = parser.add_subparsers(dest="op", required=True)
     broker.add_commands(commands)
+    direct = commands.add_parser(
+        "direct", help="read Engine metadata using a PEM client certificate"
+    )
+    direct.add_argument("--engine-url", required=True, help="direct wss://HOST:PORT endpoint")
+    direct.add_argument(
+        "--connect-ip", help="TCP destination IP; keep the engine URL hostname for TLS"
+    )
+    direct.add_argument(
+        "--cert-dir", required=True, type=Path, help="directory with the QMC PEM export"
+    )
+    direct.add_argument("--user-directory", required=True)
+    direct.add_argument("--user-id", required=True)
+    direct_ops = direct.add_subparsers(dest="direct_op", required=True)
+    direct_ops.add_parser("apps")
+    for name in ("sheets", "fields"):
+        direct_ops.add_parser(name).add_argument("--app", type=UUID, required=True)
     for name in ("inspect", "script-hash", "masters"):
         live = commands.add_parser(name)
         live.add_argument("--app", type=UUID, required=True)
@@ -178,7 +194,36 @@ def _dsl(args: argparse.Namespace) -> Any:
         raise ValueError(str(exc)) from exc
 
 
+async def _direct(args: argparse.Namespace) -> Any:
+    from .engine.certificate import certificate_session
+    from .engine.client import QlikEngineError
+    from .engine.inspection import list_apps, list_fields, list_sheets
+
+    app = getattr(args, "app", None)
+    try:
+        async with certificate_session(
+            args.engine_url,
+            args.cert_dir,
+            user_directory=args.user_directory,
+            user_id=args.user_id,
+            app=app,
+            connect_ip=args.connect_ip,
+        ) as session:
+            if app is None:
+                return await list_apps(session)
+            doc = await session.open_doc(str(app))
+            if args.direct_op == "fields":
+                return await list_fields(session, doc)
+            return await list_sheets(session, doc)
+    except QlikEngineError as exc:
+        raise ValueError(str(exc)) from exc
+
+
 def _run(args: argparse.Namespace) -> Any:
+    if args.op == "direct":
+        import asyncio
+
+        return asyncio.run(_direct(args))
     if args.op == "dsl":
         return _dsl(args)
     if args.op == "script":

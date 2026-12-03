@@ -1,0 +1,218 @@
+import asyncio
+import json
+import shutil
+import socket
+import ssl
+import subprocess
+from http import HTTPStatus
+from uuid import UUID
+
+import pytest
+
+from qlix.cli import main
+from qlix.engine.certificate import _engine_url, _user_header, certificate_session
+from qlix.engine.client import QlikEngineError
+from qlix.engine.inspection import list_fields
+
+APP = UUID("c39c0215-afe5-4a05-ac44-92f3880cfbe8")
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ws://engine:4747",
+        "wss://engine",
+        "wss://engine:4747/proxy",
+        "wss://engine:4747?",
+        "wss://user@engine:4747",
+        "wss://engine:4747\n",
+    ],
+)
+def test_only_explicit_direct_tls_authorities(url):
+    with pytest.raises(ValueError):
+        _engine_url(url, None)
+
+
+@pytest.mark.parametrize("user", ["", "j\r\nX-Test: injected", "j; UserId=other"])
+def test_reject_ambiguous_user_assertions(user):
+    with pytest.raises(ValueError):
+        _user_header("corp", user)
+
+
+@pytest.fixture
+def tls_export(tmp_path):
+    pytest.importorskip("websockets.asyncio.server")
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("openssl is required for the local mutual TLS test")
+
+    def run(*args):
+        subprocess.run([openssl, *args], cwd=tmp_path, check=True, capture_output=True)
+
+    run(
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-days",
+        "1",
+        "-subj",
+        "/CN=Test CA",
+        "-keyout",
+        "ca.key",
+        "-out",
+        "root.pem",
+    )
+    for name in ("server", "client"):
+        run(
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            f"/CN={name}",
+            "-keyout",
+            f"{name}_key.pem",
+            "-out",
+            f"{name}.csr",
+        )
+        extensions = "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n"
+        if name == "client":
+            extensions = "extendedKeyUsage=clientAuth\n"
+        (tmp_path / "extensions").write_text(extensions)
+        run(
+            "x509",
+            "-req",
+            "-in",
+            f"{name}.csr",
+            "-CA",
+            "root.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            "extensions",
+            "-out",
+            f"{name}.pem",
+        )
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(tmp_path / "server.pem", tmp_path / "server_key.pem")
+    server.load_verify_locations(tmp_path / "root.pem")
+    server.verify_mode = ssl.CERT_REQUIRED
+    return tmp_path, server
+
+
+@pytest.mark.parametrize("connect_ip", [None, "127.0.0.1"])
+async def test_cli_and_app_reads_over_mutual_tls(tls_export, capsys, monkeypatch, connect_ip):
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+    requests = []
+    server_names = []
+    tls.set_servername_callback(lambda _, name, _ctx: server_names.append(name))
+    replies = {
+        "GetDocList": {"qDocList": [{"qDocId": str(APP), "qTitle": "Test app"}]},
+        "OpenDoc": {"qReturn": {"qHandle": 7}},
+        "GetTablesAndKeys": {"qtr": [{"qFields": [{"qName": "Test field"}]}]},
+    }
+
+    async def engine(ws):
+        await ws.send(json.dumps({"jsonrpc": "2.0", "method": "OnConnected"}))
+        async for message in ws:
+            rpc = json.loads(message)
+            requests.append((ws.request.path, ws.request.headers["X-Qlik-User"], rpc))
+            assert ws.request.headers["Host"] == f"localhost:{port}"
+            await ws.send(json.dumps({"jsonrpc": "2.0", "method": "OnChange"}))
+            await ws.send(
+                json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "result": replies[rpc["method"]]})
+            )
+
+    # Direct mode must not use a proxy from the environment.
+    monkeypatch.setenv("wss_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        port = server.sockets[0].getsockname()[1]
+        endpoint = f"wss://localhost:{port}"
+        if connect_ip is not None:
+            real_getaddrinfo = socket.getaddrinfo
+
+            def no_engine_dns(host, *args, **kwargs):
+                if host in {"localhost", "wrong.invalid"}:
+                    raise socket.gaierror(socket.EAI_NONAME, "Engine DNS is unavailable")
+                return real_getaddrinfo(host, *args, **kwargs)
+
+            monkeypatch.setattr(socket, "getaddrinfo", no_engine_dns)
+        args = [
+            "direct",
+            "--engine-url",
+            endpoint,
+            "--cert-dir",
+            str(directory),
+            "--user-directory",
+            "corp",
+            "--user-id",
+            "job",
+        ]
+        if connect_ip is not None:
+            args.extend(["--connect-ip", connect_ip])
+        assert await asyncio.to_thread(main, [*args, "apps"]) == 0
+        assert json.loads(capsys.readouterr().out) == [{"id": str(APP), "name": "Test app"}]
+        async with certificate_session(
+            endpoint,
+            directory,
+            user_directory="corp",
+            user_id="job",
+            app=APP,
+            connect_ip=connect_ip,
+        ) as session:
+            assert await list_fields(session, await session.open_doc(str(APP))) == ["Test field"]
+        wrong_host = "wrong.invalid" if connect_ip is not None else "127.0.0.1"
+        with pytest.raises(QlikEngineError, match="verify the Engine certificate"):
+            async with certificate_session(
+                f"wss://{wrong_host}:{port}",
+                directory,
+                user_directory="corp",
+                user_id="job",
+                connect_ip=connect_ip,
+            ):
+                pytest.fail("a mismatched hostname must not connect")
+
+    assert server_names == [
+        "localhost",
+        "localhost",
+        wrong_host if connect_ip is not None else None,
+    ]
+    assert [path for path, _, _ in requests] == ["/app/", f"/app/{APP}", f"/app/{APP}"]
+    assert {header for _, header, _ in requests} == {"UserDirectory=corp; UserId=job"}
+    assert [(rpc["method"], rpc["handle"]) for _, _, rpc in requests] == [
+        ("GetDocList", -1),
+        ("OpenDoc", -1),
+        ("GetTablesAndKeys", 7),
+    ]
+
+
+async def test_direct_transport_does_not_follow_redirect(tls_export):
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+    attempts = []
+
+    def redirect(ws, request):
+        attempts.append(request.path)
+        response = ws.respond(HTTPStatus.FOUND, "redirect")
+        response.headers["Location"] = "/other"
+        return response
+
+    async def engine(ws):
+        pytest.fail("a redirected connection must not succeed")
+
+    async with serve(engine, "127.0.0.1", 0, ssl=tls, process_request=redirect) as server:
+        port = server.sockets[0].getsockname()[1]
+        with pytest.raises(QlikEngineError, match="handshake failed"):
+            async with certificate_session(
+                f"wss://localhost:{port}", directory, user_directory="corp", user_id="job"
+            ):
+                pytest.fail("a redirected connection must not succeed")
+    assert attempts == ["/app/"]
