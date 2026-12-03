@@ -1343,12 +1343,20 @@ async def _browser_page(base_url: str) -> AsyncIterator[Any]:
                 with suppress(ValueError):
                     _ACTIVE_BROWSER.reset(token)
                 try:
-                    acknowledged = await end_proxy_session(page, clean_base)
-                    if not acknowledged:
-                        _LOG.warning(
-                            "Qlik did not confirm the proxy-session logout; the slot frees after "
-                            "the virtual-proxy inactivity timeout."
-                        )
+                    # A stop signal can arrive during an otherwise normal exit.
+                    # Wait for the bounded logout before closing its browser page.
+                    logout = asyncio.create_task(end_proxy_session(page, clean_base))
+                    try:
+                        acknowledged = await asyncio.shield(logout)
+                    except asyncio.CancelledError:
+                        acknowledged = await logout
+                        raise
+                    finally:
+                        if not acknowledged:
+                            _LOG.warning(
+                                "Qlik did not confirm the proxy-session logout; the slot frees after "
+                                "the virtual-proxy inactivity timeout."
+                            )
                 finally:
                     await context.close()
     finally:
