@@ -640,6 +640,35 @@ class Document:
             raise QlikEngineError("GetObjects did not return an inventory.")
         return items
 
+    async def get_app_layout(self) -> dict[str, Any]:
+        """Read the app layout (title, reload time, flags); no model or row data."""
+        result = await self._session.rpc(self.handle, "GetAppLayout")
+        layout = result.get("qLayout") if isinstance(result, dict) else None
+        if not isinstance(layout, dict):
+            raise QlikEngineError("GetAppLayout did not return an app layout.")
+        return layout
+
+    async def get_app_properties(self) -> dict[str, Any]:
+        """Read app properties, including whether section access is configured."""
+        result = await self._session.rpc(self.handle, "GetAppProperties")
+        properties = result.get("qProp") if isinstance(result, dict) else None
+        if not isinstance(properties, dict):
+            raise QlikEngineError("GetAppProperties did not return app properties.")
+        return properties
+
+    async def get_tables_and_keys(self) -> dict[str, Any]:
+        """Read the table/field inventory and the Engine-reported associations.
+
+        ``qSyntheticMode`` is true so synthetic keys and the linking tables the
+        Engine builds are reported as part of the observed model, instead of being
+        flattened into multiple connectors. System variables and profiling are not
+        requested.
+        """
+        result = await self._session.rpc(self.handle, "GetTablesAndKeys", [{}, {}, 0, True, False])
+        if not isinstance(result, dict) or not isinstance(result.get("qtr"), list):
+            raise QlikEngineError("GetTablesAndKeys did not return a table inventory.")
+        return result
+
     async def destroy_session_object(self, handle: GenericObject) -> None:
         """Destroy a session object and require the Engine to confirm it.
 

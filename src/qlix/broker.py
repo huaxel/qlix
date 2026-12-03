@@ -28,6 +28,15 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from .inventory_cli import (
+    INVENTORY_HELP,
+    add_app_selector,
+    add_inventory_options,
+    exact_app_id,
+    filter_apps,
+    selected_app,
+)
+
 if TYPE_CHECKING:
     from qlix.engine.client import EngineSession
 
@@ -218,6 +227,22 @@ def _public_error(exc: Exception) -> str:
         msg = _first_line(exc)
         return f"{kind}: {msg}" if msg else kind
     return kind
+
+
+def check_preflight_endpoint(expected: object, actual: str) -> None:
+    """Bind a preflight to this broker's own endpoint before any Engine call.
+
+    The client checks ``status`` first, but a reconnect between that reply and
+    the preflight request can move the connection name to another endpoint.
+    Only the receiving broker can prove which endpoint serves this request.
+    """
+    if not isinstance(expected, str) or not expected:
+        raise ValueError("preflight requires the expected endpoint")
+    if expected != actual:
+        raise ValueError(
+            "preflight endpoint mismatch: this connection serves another endpoint; "
+            "no Engine call was made"
+        )
 
 
 def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
@@ -680,17 +705,21 @@ async def serve(
             "sheets",
             "fields",
             "inspect",
+            "model",
             "script_hash",
             "script_plan_basis",
             "check_script",
             "check_frontend",
+            "preflight_app",
             "apply_frontend",
             "apply_script",
             "qrs_apps",
             "qrs_masters",
         ):
             raise ValueError("unknown operation")
-        if op in {"check_script", "check_frontend"} and not isinstance(req.get("text"), str):
+        if op in {"check_script", "check_frontend", "preflight_app"} and not isinstance(
+            req.get("text"), str
+        ):
             raise ValueError("missing check input")
         if op == "qrs_apps":
             from qlix.engine.qrs import list_apps
@@ -720,6 +749,8 @@ async def serve(
             return await apply_with_sessions(
                 candidate, plan, directory, lambda: isolated_session(app)
             )
+        if op == "preflight_app":
+            check_preflight_endpoint(req.get("endpoint"), url)
         route = app or "engineData"
         seeds: list[str] = []
         if op == "check_script":
@@ -752,6 +783,10 @@ async def serve(
                 from qlix.checks import check_frontend
 
                 return await check_frontend(doc, req["text"])
+            if op == "preflight_app":
+                from qlix.appcheck import broker_preflight
+
+                return await broker_preflight(session, doc, req["text"], req.get("tracked_sha256"))
             if op == "use" and ctx is not None:
                 selected[ctx] = app
                 return {"context": ctx, "app": app}
@@ -761,6 +796,10 @@ async def serve(
                 state = await capture_live(doc)
                 snapshot, library = inspection_documents(state, app)
                 return {"snapshot": snapshot, "library": library}
+            if op == "model":
+                from qlix.model import read_model
+
+                return await read_model(doc, transport="broker", connection=name)
             if op in {"script_hash", "script_plan_basis"}:
                 from qlix.engine.load_script import get_script
 
@@ -1088,15 +1127,21 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         help="disconnect all active connections and clean up stale sockets",
     )
     for op in ("apps", "use", "sheets", "fields"):
-        a = sub.add_parser(op)
-        a.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
+        summary = INVENTORY_HELP.get(op, "Remember an app for this connection context")
+        a = sub.add_parser(op, help=summary, description=summary)
+        a.add_argument(
+            "--connection",
+            default=os.getenv("QLIK_CONNECTION") or "default",
+            help="SSO broker name (default: QLIK_CONNECTION or default)",
+        )
+        if op == "use":
+            a.add_argument("app", type=UUID, metavar="APP_UUID")
+        else:
+            add_app_selector(a, allow_name=op != "apps")
+            add_inventory_options(a, op)
         if op == "apps":
             a.add_argument("--source", choices=("engine", "qrs"), default="engine")
-        if op == "use":
-            a.add_argument("app", type=UUID)
-        if op in ("sheets", "fields"):
-            a.add_argument("--app", type=UUID)
-        if op != "apps":
+        else:
             a.add_argument("--context", default=os.getenv("QLIK_CONTEXT"))
 
 
@@ -1166,11 +1211,20 @@ def run_command(args: argparse.Namespace) -> Any:
         if not args.name:
             raise ValueError("connection name is required (or pass --all)")
         return disconnect(args.name, logout=args.logout)
-    app = str(args.app) if getattr(args, "app", None) else None
+    target_app = selected_app(args)
+    if op == "apps":
+        source = "qrs_apps" if args.source == "qrs" else "apps"
+        return filter_apps(
+            ask(args.connection, op=source, context=None, app=None), target_app, args.match
+        )
+    app_name = getattr(args, "app_name", None)
+    if app_name is not None:
+        target_app = exact_app_id(ask(args.connection, op="apps", context=None, app=None), app_name)
+    app = str(target_app) if target_app is not None else None
     ctx = getattr(args, "context", None)
     if isinstance(ctx, str):
         ctx = ctx.strip() or None
-    if not ctx and op != "apps" and (op == "use" or not app):
+    if not ctx and (op == "use" or not app):
         try:
             ctx = os.ttyname(sys.stdin.fileno())
         except OSError:
@@ -1181,8 +1235,6 @@ def run_command(args: argparse.Namespace) -> Any:
             raise ValueError(
                 "noninteractive: supply --app or a unique --context (or set QLIK_CONTEXT)"
             ) from None
-    if op == "apps" and args.source == "qrs":
-        op = "qrs_apps"
     return ask(args.connection, op=op, context=ctx, app=app)
 
 

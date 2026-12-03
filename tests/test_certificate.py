@@ -115,7 +115,12 @@ async def test_cli_and_app_reads_over_mutual_tls(tls_export, capsys, monkeypatch
     server_names = []
     tls.set_servername_callback(lambda _, name, _ctx: server_names.append(name))
     replies = {
-        "GetDocList": {"qDocList": [{"qDocId": str(APP), "qTitle": "Test app"}]},
+        "GetDocList": {
+            "qDocList": [
+                {"qDocId": str(APP), "qTitle": "Test app"},
+                {"qDocId": "00000000-0000-4000-8000-000000000001", "qTitle": "Other app"},
+            ]
+        },
         "OpenDoc": {"qReturn": {"qHandle": 7}},
         "GetTablesAndKeys": {"qtr": [{"qFields": [{"qName": "Test field"}]}]},
     }
@@ -170,8 +175,12 @@ async def test_cli_and_app_reads_over_mutual_tls(tls_export, capsys, monkeypatch
             args = ["direct", "--profile", "work"]
         elif connect_ip is not None:
             args.extend(["--connect-ip", connect_ip])
-        assert await asyncio.to_thread(main, [*args, "apps"]) == 0
-        assert json.loads(capsys.readouterr().out) == [{"id": str(APP), "name": "Test app"}]
+        if mode == "profile":
+            assert await asyncio.to_thread(main, [*args, "apps", "--match", "TEST", "--table"]) == 0
+            assert capsys.readouterr().out.splitlines()[-1] == f"{APP}  Test app"
+        else:
+            assert await asyncio.to_thread(main, [*args, "apps", str(APP)]) == 0
+            assert json.loads(capsys.readouterr().out) == [{"id": str(APP), "name": "Test app"}]
         async with certificate_session(
             endpoint,
             directory,
@@ -228,3 +237,85 @@ async def test_direct_transport_does_not_follow_redirect(tls_export):
             ):
                 pytest.fail("a redirected connection must not succeed")
     assert attempts == ["/app/"]
+
+
+async def test_cli_model_reads_metadata_over_mutual_tls(tls_export, capsys):
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+    requests = []
+    replies = {
+        "OpenDoc": {"qReturn": {"qHandle": 7}},
+        "GetAppLayout": {
+            "qLayout": {
+                "qTitle": "Test app",
+                "qLastReloadTime": "2026-01-02T03:04:05.000Z",
+                "qHasData": True,
+            }
+        },
+        "GetAppProperties": {"qProp": {"qHasSectionAccess": False}},
+        "GetTablesAndKeys": {
+            "qtr": [
+                {
+                    "qName": "Orders",
+                    "qFields": [{"qName": "CustomerID", "qKeyType": "PRIMARY_KEY"}],
+                },
+                {
+                    "qName": "Customers",
+                    "qFields": [{"qName": "CustomerID", "qKeyType": "PRIMARY_KEY"}],
+                },
+            ],
+            "qk": [{"qKeyFields": ["CustomerID"], "qTables": ["Orders", "Customers"]}],
+        },
+    }
+
+    async def engine(ws):
+        await ws.send(json.dumps({"jsonrpc": "2.0", "method": "OnConnected"}))
+        async for message in ws:
+            rpc = json.loads(message)
+            requests.append(rpc["method"])
+            await ws.send(
+                json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "result": replies[rpc["method"]]})
+            )
+
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        port = server.sockets[0].getsockname()[1]
+        args = [
+            "model",
+            "--engine-url",
+            f"wss://localhost:{port}",
+            "--cert-dir",
+            str(directory),
+            "--user-directory",
+            "corp",
+            "--user-id",
+            "job",
+            "--app",
+            str(APP),
+        ]
+        assert await asyncio.to_thread(main, args) == 0
+        model = json.loads(capsys.readouterr().out)
+
+    assert requests == ["OpenDoc", "GetAppLayout", "GetAppProperties", "GetTablesAndKeys"]
+    assert model["kind"] == "qlix.model"
+    assert model["app"]["id"] == str(APP)
+    assert model["app"]["title"] == "Test app"
+    assert model["scope"]["transport"] == "direct-certificate"
+    assert model["scope"]["connection"] is None
+    assert model["scope"]["rowData"] == "not_read"
+    assert [row["name"] for row in model["tables"]] == ["Customers", "Orders"]
+    assert model["associations"][0]["keyFields"] == ["CustomerID"]
+    assert model["associations"][0]["tables"] == ["Customers", "Orders"]
+
+
+def test_model_rejects_mixed_connection_settings(capsys):
+    code = main(["model", "--app", str(APP), "--connection", "work", "--profile", "work"])
+    assert code == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "--connection cannot be combined" in error
+
+
+def test_model_requires_complete_direct_settings(capsys):
+    code = main(["model", "--app", str(APP), "--connect-ip", "127.0.0.1"])
+    assert code == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "--engine-url" in error and "--cert-dir" in error

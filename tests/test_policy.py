@@ -1,0 +1,448 @@
+"""Policy resolution: trusted config grants access, the checkout never does."""
+
+from __future__ import annotations
+
+import asyncio
+from uuid import UUID
+
+import pytest
+
+import qlix.policy as policy_mod
+from qlix import broker
+from qlix.direct_config import DirectProfile
+from qlix.policy import (
+    POLICY_FILE_ENV,
+    PolicyError,
+    ResolvedTarget,
+    TargetRequest,
+    assert_trusted_policy_location,
+    load_policy,
+    open_read_only,
+    policy_path,
+    resolve_target,
+)
+
+APP = "00000000-0000-0000-0000-000000000001"
+OTHER_APP = "00000000-0000-0000-0000-000000000002"
+LETTER_APP = "00000000-0000-0000-0000-0000000000ab"
+ENDPOINT = "https://qlik.example.com/proxy"
+
+SSO_POLICY = f"""version = 1
+
+[targets.smoke]
+transport = "sso"
+connection = "work"
+endpoint = "{ENDPOINT}"
+apps = ["{APP}"]
+capabilities = ["read"]
+"""
+
+
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    path = root / "Qlikfile.toml"
+    path.write_text("version = 1\n", encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def trusted(tmp_path):
+    directory = tmp_path / "trusted"
+    directory.mkdir()
+    return directory / "policy.toml"
+
+
+def write_policy(path, text, mode=0o600):
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+    return path
+
+
+def resolve(policy, project, *, env=None, request=None):
+    return resolve_target(
+        request or TargetRequest(name="smoke", connection="work"),
+        manifest_path=project,
+        env={POLICY_FILE_ENV: str(policy), **(env or {})},
+    )
+
+
+def test_resolves_sso_target(trusted, project):
+    resolved = resolve(write_policy(trusted, SSO_POLICY), project)
+    assert resolved.transport == "sso"
+    assert resolved.connection == "work"
+    assert str(resolved.app_id) == APP
+    assert resolved.endpoint == ENDPOINT
+    assert resolved.capabilities == frozenset({"read"})
+    assert resolved.policy_path == trusted
+    resolved.require("read")
+
+
+def test_default_app_requires_one_scope(trusted, project):
+    body = SSO_POLICY.replace(f'apps = ["{APP}"]', f'apps = ["{APP}", "{OTHER_APP}"]')
+    with pytest.raises(PolicyError, match="scopes several apps"):
+        resolve(write_policy(trusted, body), project)
+
+    body += f'app = "{OTHER_APP}"\n'
+    assert str(resolve(write_policy(trusted, body), project).app_id) == OTHER_APP
+
+
+def test_manifest_app_must_be_in_scope(trusted, project):
+    policy = write_policy(trusted, SSO_POLICY)
+    resolved = resolve(
+        policy,
+        project,
+        request=TargetRequest(name="smoke", connection="work", app=APP),
+    )
+    assert str(resolved.app_id) == APP
+    with pytest.raises(PolicyError, match="not in the policy scope"):
+        resolve(
+            policy,
+            project,
+            request=TargetRequest(name="smoke", connection="work", app=OTHER_APP),
+        )
+    with pytest.raises(PolicyError, match="canonical lowercase UUID"):
+        resolve(
+            policy,
+            project,
+            request=TargetRequest(name="smoke", connection="work", app=LETTER_APP.upper()),
+        )
+
+
+def test_connection_mismatch_is_refused(trusted, project):
+    with pytest.raises(PolicyError, match="requests connection 'other'"):
+        resolve(
+            write_policy(trusted, SSO_POLICY),
+            project,
+            request=TargetRequest(name="smoke", connection="other"),
+        )
+
+
+def test_unknown_target_is_refused(trusted, project):
+    with pytest.raises(PolicyError, match="has no target 'missing'"):
+        resolve(
+            write_policy(trusted, SSO_POLICY),
+            project,
+            request=TargetRequest(name="missing", connection="work"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("version = 2\n", "Unsupported policy version"),
+        ("version = 1\nother = true\n", "unsupported top-level keys"),
+        ("version = 1\n\ntargets = {}\n", "non-empty \\[targets\\]"),
+        (
+            SSO_POLICY.replace('capabilities = ["read"]', "capabilities = []"),
+            "non-empty array of capability",
+        ),
+        (
+            SSO_POLICY.replace('capabilities = ["read"]', 'capabilities = ["teleport"]'),
+            "unknown capabilities",
+        ),
+        (
+            SSO_POLICY.replace('capabilities = ["read"]', 'capabilities = ["script_save"]'),
+            "read-only release implements only",
+        ),
+        (
+            SSO_POLICY.replace('capabilities = ["read"]', 'capabilities = ["read", "reload"]'),
+            "read-only release implements only",
+        ),
+        (SSO_POLICY.replace('transport = "sso"', 'transport = "ftp"'), "requires transport"),
+        (
+            SSO_POLICY.replace(f'endpoint = "{ENDPOINT}"', 'endpoint = "http://x"'),
+            "invalid endpoint",
+        ),
+        (
+            SSO_POLICY.replace(f'endpoint = "{ENDPOINT}"', 'endpoint = "https://x/app/abc"'),
+            "invalid endpoint",
+        ),
+        (
+            SSO_POLICY.replace('connection = "work"', 'connection = "bad name"'),
+            "connection name is invalid",
+        ),
+        (SSO_POLICY.replace(f'apps = ["{APP}"]', "apps = []"), "non-empty apps"),
+        (SSO_POLICY.replace(f'apps = ["{APP}"]', f'apps = ["{APP}", "{APP}"]'), "duplicate app"),
+        (SSO_POLICY.replace(f'apps = ["{APP}"]', 'apps = ["nope"]'), "not a valid UUID"),
+        (
+            SSO_POLICY + 'app = "' + OTHER_APP + '"\n',
+            "app is not in its apps scope",
+        ),
+        (SSO_POLICY + 'profile = "work"\n', "direct settings are not allowed"),
+        (
+            SSO_POLICY + 'engine_url = "wss://engine.invalid:4747"\n',
+            "direct settings are not allowed",
+        ),
+        (SSO_POLICY + "unexpected = 1\n", "unsupported keys"),
+    ],
+)
+def test_invalid_policy_is_refused(trusted, project, body, message):
+    with pytest.raises(PolicyError, match=message):
+        resolve(write_policy(trusted, body), project)
+
+
+def test_policy_inside_the_manifest_directory_is_refused(project):
+    policy = write_policy(project.parent / "policy.toml", SSO_POLICY)
+    with pytest.raises(PolicyError, match="outside the tracked target directory"):
+        resolve(policy, project)
+
+
+def test_policy_inside_the_same_git_worktree_is_refused(tmp_path):
+    root = tmp_path / "repo"
+    work = root / "work"
+    work.mkdir(parents=True)
+    (root / ".git").mkdir()
+    manifest = work / "Qlikfile.toml"
+    manifest.write_text("version = 1\n", encoding="utf-8")
+    config = root / "config"
+    config.mkdir()
+    policy = write_policy(config / "policy.toml", SSO_POLICY)
+    with pytest.raises(PolicyError, match="outside the checked-out repository"):
+        resolve(policy, manifest)
+
+
+def test_policy_group_writable_is_refused(trusted, project):
+    policy = write_policy(trusted, SSO_POLICY, mode=0o664)
+    with pytest.raises(PolicyError, match="writable by group or others"):
+        resolve(policy, project)
+
+
+def test_relative_policy_override_is_refused(project):
+    with pytest.raises(PolicyError, match="must be an absolute path"):
+        resolve_target(
+            TargetRequest(name="smoke", connection="work"),
+            manifest_path=project,
+            env={POLICY_FILE_ENV: "policy.toml"},
+        )
+
+
+def test_policy_discovery_uses_xdg_config(trusted, project, monkeypatch):
+    (trusted.parent / "qlix").mkdir()
+    discovered = write_policy(trusted.parent / "qlix" / "policy.toml", SSO_POLICY)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(trusted.parent))
+    monkeypatch.delenv(POLICY_FILE_ENV, raising=False)
+    assert policy_path() == discovered
+    resolved = resolve_target(TargetRequest(name="smoke", connection="work"), manifest_path=project)
+    assert str(resolved.app_id) == APP
+
+
+def test_relative_xdg_is_refused(monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relative/config")
+    monkeypatch.delenv(POLICY_FILE_ENV, raising=False)
+    with pytest.raises(PolicyError, match="XDG_CONFIG_HOME must be an absolute path"):
+        policy_path()
+
+
+def test_missing_policy_is_refused(project, tmp_path):
+    with pytest.raises(PolicyError, match="No qlix policy file"):
+        resolve(tmp_path / "trusted" / "policy.toml", project)
+
+
+DIRECT_PROFILE = f"""version = 1
+
+[targets.smoke]
+transport = "direct"
+connection = "work"
+profile = "work"
+apps = ["{APP}"]
+capabilities = ["read"]
+"""
+
+
+@pytest.fixture
+def direct_config(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    (config / "qlix").mkdir(parents=True)
+    (config / "qlix" / "config.toml").write_text(
+        """[direct.work]
+engine_url = "wss://engine.invalid:4747"
+cert_dir = "~/private/qlix"
+user_directory = "corp"
+user_id = "job"
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    return config
+
+
+def test_direct_profile_policy_resolves(trusted, project, direct_config, tmp_path):
+    resolved = resolve(write_policy(trusted, DIRECT_PROFILE), project)
+    assert resolved.transport == "direct"
+    assert isinstance(resolved.direct, DirectProfile)
+    assert resolved.direct.cert_dir == tmp_path / "home/private/qlix"
+    assert resolved.endpoint is None
+
+
+def test_direct_connection_must_match_profile(trusted, project, direct_config):
+    body = DIRECT_PROFILE.replace('connection = "work"', 'connection = "other"')
+    with pytest.raises(PolicyError, match="must match its direct profile"):
+        resolve(write_policy(trusted, body), project)
+
+
+def test_direct_profile_cannot_combine_inline_settings(trusted, project, direct_config):
+    body = DIRECT_PROFILE + 'user_id = "job"\n'
+    with pytest.raises(PolicyError, match="cannot combine profile"):
+        resolve(write_policy(trusted, body), project)
+
+
+def test_unknown_direct_profile_is_refused(trusted, project, direct_config):
+    body = DIRECT_PROFILE.replace('profile = "work"', 'profile = "missing"').replace(
+        'connection = "work"', 'connection = "missing"'
+    )
+    with pytest.raises(PolicyError, match="No direct profile"):
+        resolve(write_policy(trusted, body), project)
+
+
+INLINE_DIRECT = f"""version = 1
+
+[targets.smoke]
+transport = "direct"
+connection = "work"
+engine_url = "wss://engine.invalid:4747"
+cert_dir = "/srv/qlix/certs"
+user_directory = "corp"
+user_id = "job"
+apps = ["{APP}"]
+capabilities = ["read"]
+"""
+
+
+def test_inline_direct_policy_resolves(trusted, project, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(project.parent / "no-config"))
+    resolved = resolve(write_policy(trusted, INLINE_DIRECT), project)
+    assert resolved.direct is not None
+    assert resolved.direct.cert_dir.as_posix() == "/srv/qlix/certs"
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (
+            INLINE_DIRECT.replace(
+                'engine_url = "wss://engine.invalid:4747"', 'engine_url = "https://engine.invalid"'
+            ),
+            "engine_url must be wss",
+        ),
+        (
+            INLINE_DIRECT.replace(
+                'engine_url = "wss://engine.invalid:4747"', 'engine_url = "wss://engine.invalid"'
+            ),
+            "engine_url must be wss",
+        ),
+        (
+            INLINE_DIRECT.replace(
+                'engine_url = "wss://engine.invalid:4747"',
+                'engine_url = "wss://engine.invalid:4747/app/x"',
+            ),
+            "engine_url must be wss",
+        ),
+        (
+            INLINE_DIRECT.replace('cert_dir = "/srv/qlix/certs"', 'cert_dir = "relative"'),
+            "absolute cert_dir",
+        ),
+        (INLINE_DIRECT.replace('user_id = "job"\n', ""), "inline keys: user_id"),
+        (INLINE_DIRECT.replace('user_id = "job"', 'user_id = ""'), "non-empty string for user_id"),
+        (INLINE_DIRECT + 'connect_ip = "not-an-ip"\n', "not an IP address"),
+        (INLINE_DIRECT + 'endpoint = "https://qlik.example.com"\n', "endpoint is not allowed"),
+    ],
+)
+def test_invalid_inline_direct_is_refused(trusted, project, body, message):
+    with pytest.raises(PolicyError, match=message):
+        resolve(write_policy(trusted, body), project)
+
+
+def test_transport_capability_enforcement(trusted, project, monkeypatch):
+    resolved = resolve(write_policy(trusted, SSO_POLICY), project)
+    monkeypatch.setitem(policy_mod.TRANSPORT_CAPABILITIES, "sso", frozenset())
+    with pytest.raises(PolicyError, match="does not grant 'read'"):
+        resolved.require("read")
+
+
+class FakeAsk:
+    def __init__(self, status, preflight=None):
+        self.status = status
+        self.preflight = preflight
+        self.calls = []
+
+    def __call__(self, name, *, timeout=75, **request):
+        self.calls.append((name, request))
+        if request["op"] == "status":
+            if isinstance(self.status, Exception):
+                raise self.status
+            return self.status
+        if request["op"] == "preflight_app":
+            return self.preflight
+        raise AssertionError(f"unexpected broker op {request['op']!r}")
+
+
+@pytest.fixture
+def requested(tmp_path):
+    return ResolvedTarget(
+        name="smoke",
+        transport="sso",
+        connection="work",
+        app_id=UUID(APP),
+        capabilities=frozenset({"read"}),
+        policy_path=tmp_path / "policy.toml",
+        endpoint=ENDPOINT,
+    )
+
+
+async def test_open_sso_read_only_sends_only_status_and_preflight(requested, monkeypatch):
+    fake = FakeAsk({"url": ENDPOINT, "state": "ready"}, preflight={"appId": APP})
+    monkeypatch.setattr(broker, "ask", fake)
+    async with open_read_only(requested) as app:
+        assert await app.preflight("spec", "0" * 64) == {"appId": APP}
+    assert [request["op"] for _name, request in fake.calls] == ["status", "preflight_app"]
+    assert fake.calls[1][1]["app"] == APP
+    assert fake.calls[1][1]["endpoint"] == ENDPOINT
+    assert fake.calls[1][1]["text"] == "spec"
+    assert fake.calls[1][1]["tracked_sha256"] == "0" * 64
+
+
+async def test_open_sso_refuses_endpoint_mismatch_before_preflight(requested, monkeypatch):
+    fake = FakeAsk({"url": "https://other.example.com", "state": "ready"}, preflight={})
+    monkeypatch.setattr(broker, "ask", fake)
+    with pytest.raises(PolicyError, match="bound to another endpoint"):
+        async with open_read_only(requested):
+            raise AssertionError("no session should open")
+    assert [request["op"] for _name, request in fake.calls] == ["status"]
+
+
+async def test_open_sso_refuses_unready_connection(requested, monkeypatch):
+    fake = FakeAsk({"url": ENDPOINT, "state": "signing-in"})
+    monkeypatch.setattr(broker, "ask", fake)
+    with pytest.raises(ValueError, match="connect it first"):
+        async with open_read_only(requested):
+            raise AssertionError("no session should open")
+
+
+async def test_open_sso_propagates_missing_connection(requested, monkeypatch):
+    fake = FakeAsk(ConnectionError("no active connection named 'work'"))
+    monkeypatch.setattr(broker, "ask", fake)
+    with pytest.raises(ConnectionError):
+        async with open_read_only(requested):
+            raise AssertionError("no session should open")
+
+
+def test_load_policy_rejects_non_table_target(trusted):
+    write_policy(trusted, 'version = 1\n\n[targets]\nsmoke = "work"\n')
+    with pytest.raises(PolicyError, match="must be a TOML table"):
+        load_policy(trusted)
+
+
+def test_policy_file_must_be_a_regular_file(project, tmp_path):
+    directory = tmp_path / "trusted"
+    directory.mkdir()
+    with pytest.raises(PolicyError, match="not a regular file"):
+        assert_trusted_policy_location(directory, project)
+
+
+def test_resolution_is_synchronous(trusted, project):
+    # Guard the contract: resolution must not open a transport or an event loop.
+    resolved = resolve(write_policy(trusted, SSO_POLICY), project)
+    assert asyncio.iscoroutine(resolved) is False

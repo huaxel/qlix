@@ -5,11 +5,18 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+from pathlib import Path
 
 import pytest
 
 from qlix.dsl.planner import plan_frontend
-from qlix.dsl.runtime import ApplyError, PreflightError, apply_frontend, capture_live
+from qlix.dsl.runtime import (
+    ApplyError,
+    PreflightError,
+    apply_frontend,
+    capture_live,
+    inspection_documents,
+)
 from qlix.dsl.spec import parse_spec
 
 APP = "00000000-0000-0000-0000-000000000001"
@@ -827,6 +834,46 @@ def test_verified_post_state_can_drive_offline_noop_replay(inputs):
     )
     assert replay["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
     assert "NEVER_JOURNAL_THIS" not in json.dumps(result["post"])
+
+
+def test_checked_in_dashboard_pilot_round_trips_and_protects_unmanaged_sheet():
+    doc = FakeDocument()
+    unmanaged = {
+        "qInfo": {"qId": "other-sheet", "qType": "sheet"},
+        "qMetaDef": {"title": "Outside the pilot"},
+        "cells": [],
+    }
+    doc.props["other-sheet"] = copy.deepcopy(unmanaged)
+    doc.model_fields = ["SmokeStep", "SmokeValue"]
+    spec = parse_spec(Path(__file__).resolve().parents[1] / "examples/bi-as-code.yaml")
+
+    def plan_from_current(spec, baseline=None):
+        snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), APP)
+        plan = plan_frontend(
+            spec, snapshot, app_id=APP, library_snapshot=library, baseline=baseline
+        )
+        return spec, snapshot, library, plan
+
+    initial = plan_from_current(spec)
+    assert initial[3]["summary"] == {"create": 3, "update": 0, "noop": 0, "conflict": 0}
+    baseline = run_apply(doc, initial)["baseline"]
+
+    edited = spec.model_dump(mode="json")
+    edited["sheets"]["pilot"]["title"] = "Reviewed pilot title"
+    next_spec = parse_spec(edited)
+    update = plan_from_current(next_spec, baseline)
+    assert update[3]["summary"] == {"create": 0, "update": 1, "noop": 2, "conflict": 0}
+    baseline = run_apply(doc, update, baseline=baseline)["baseline"]
+
+    replay = plan_from_current(next_spec, baseline)
+    assert replay[3]["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+    assert not run_apply(doc, replay, baseline=baseline)["saved"]
+    assert doc.saves == 2
+    assert doc.props["other-sheet"] == unmanaged
+    assert "other-sheet" not in doc.calls
+
+    doc.props["bi_as_code_pilot__sheet__pilot"]["qMetaDef"]["title"] = "Manual edit"
+    assert plan_from_current(next_spec, baseline)[3]["status"] == "conflicts"
 
 
 def test_cancellation_during_save_is_journaled_as_failed(inputs):

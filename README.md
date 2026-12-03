@@ -6,7 +6,7 @@ A standalone CLI and Python library for the Qlik Sense Engine API (QIX), plus a 
 - **Compare and apply** load scripts and frontend specs against reviewed, hash-bound plans.
 - **Connect** through browser SSO behind a proxy, or headless with a client certificate.
 
-This is a private alpha. It has not been published to PyPI.
+Start with the [CLI quick reference](CLI.md) for command examples, JSON output, and exit codes. The [backlog](BACKLOG.md) tracks the Qlikfile and data-catalog work. This README describes the source checkout; check `qlix --version` when using an installed release.
 
 ## Install
 
@@ -18,7 +18,7 @@ uv tool install 'qlix[browser]' --find-links ./dist
 uv tool run --from 'qlix[browser]' --find-links ./dist playwright install chromium
 ```
 
-The `browser` extra is only needed for live commands. Chromium needs its platform libraries and a graphical display for interactive sign-in. The existing browser profile can be reused with `QLIK_HEADLESS=1` if sign-in does not require interaction.
+The `browser` extra is needed for browser SSO; certificate reads use the `direct` extra instead. Chromium needs its platform libraries and a graphical display for interactive sign-in. The existing browser profile can be reused with `QLIK_HEADLESS=1` if sign-in does not require interaction.
 
 ## Connect through the proxy with browser SSO
 
@@ -101,7 +101,45 @@ user_directory = "CORP"
 user_id = "approved-job"
 ```
 
-Run `qlix direct --profile work apps`. A profile replaces all the connection flags; app and operation arguments still belong on the command line. The profile stores only the path to the PEM export, never passwords or keys. Protect the config against edits by other users so it cannot redirect your connection.
+Put `--profile work` before the command. List apps first, then copy an `id` from
+the JSON output:
+
+```sh
+qlix direct --profile work apps
+qlix direct --profile work apps "$APP_ID"
+qlix direct --profile work sheets "$APP_ID"
+qlix direct --profile work fields "$APP_ID"
+```
+
+With a UUID, `apps` filters the visible app list; it doesn't open the app or
+fetch its sheets. It still returns a JSON array, empty if the app isn't visible.
+`sheets` and `fields` require an app in direct mode. All three commands also
+accept `--app UUID`, including on the SSO path.
+
+To browse instead of scripting, add `--table` to any of these commands. On
+`apps`, `--match TEXT` filters by a case-insensitive literal name substring.
+It works with either connection mode and never selects an app for you.
+
+```sh
+qlix direct --profile work apps --match vehicle --table
+qlix direct --profile work sheets "$APP_ID" --table
+```
+
+If you know the exact title, you can skip copying the UUID:
+
+```sh
+qlix direct --profile work fields --app-name "Vehicle overview" --table
+```
+
+Name lookup is case-insensitive but requires exactly one visible match. It
+works for `sheets` and `fields` in both connection modes. If the title is
+missing or ambiguous, use `apps --match` and pass the UUID. Direct name lookup
+uses a short app-list connection followed by the app connection; a UUID skips
+the first connection. Without `--table`, these commands still emit JSON.
+
+A profile replaces all the connection flags; don't mix the two forms.
+It stores only the path to the PEM export, never passwords or keys. Protect the
+config against edits by other users so it cannot redirect your connection.
 
 Keep the export out of Git and store the private key in a private directory on the Linux filesystem when using WSL. Direct mode is separate from the SSO broker; the existing `connect` and `--connection` workflow is unchanged. See [Qlik's direct connection documentation](https://help.qlik.com/en-US/sense-developer/May2025/Subsystems/EngineAPI/Content/Sense_EngineAPI/GettingStarted/connecting-to-engine-api.htm).
 
@@ -111,7 +149,7 @@ Keep the export out of Git and store the private key in a private directory on t
 - `script-hash` returns a SHA-256 digest, not live script contents.
 - `qlix script check candidate.qvs` uses a transient Engine app; it does not reload, save, or open a persistent app. Use `--anchor-app UUID` if the proxy needs an app route and repeat `--seed-zero NAME` for parser defaults that a reload would otherwise assign. It reports a digest and error count, not raw Engine diagnostics.
 - Broker requests are capped at 4 MiB including JSON encoding. The broker does not expose arbitrary RPC or export rows.
-- Persistent writes are disabled unless a connection is explicitly scoped as described below.
+- Inspection commands never save or reload an app. Writes use separate guarded apply commands. A brokered apply requires a connection explicitly scoped for that write; standalone SSO applies do not use a broker.
 - The low-level `qlix.engine.client` library exposes Engine session/RPC methods to Python callers; do not assume those methods are read-only.
 
 ## Load scripts
@@ -150,6 +188,8 @@ A busy broker rejects new apply requests without queuing them. If a reply is los
 
 ## Frontend DSL
 
+For a Git-tracked app with both a load script and native sheet definitions, see the [BI-as-code pilot](examples/BI-AS-CODE.md).
+
 To reuse one broker sign-in for guarded frontend writes, start it with `qlix connect NAME --url URL --frontend-write-app APP_UUID` (plus browser backend options if needed). Pass `--connection NAME` to `qlix dsl apply` along with all normal live-apply arguments, including `--base-url`, `--confirm-plan`, and `--artifacts-dir`. The broker independently verifies the endpoint, app, and reviewed plan before opening a fresh Engine socket in the existing browser. It then uses the normal live drift check and recovery journal. Reconnect clears the write scope. This option does not authorize script saves or reloads.
 
 ```sh
@@ -166,13 +206,45 @@ qlix dsl apply spec.yaml --app "$APP_ID" --snapshot inspection/app.json \
   --library inspection/library.json --review-plan review.json
 ```
 
-Compilation, field auditing, UI manifest generation, planning, and apply preview are offline. `validate-expressions` uses the named broker for metadata-only checks of expressions, fields, variables, and bookmarks. Use `qlix dsl ui-schema` to export the acceptance suite schema. To run a compiled manifest, use `qlix dsl ui-run manifest.json --driver /path/to/trusted-driver.mjs --output report.json` (requires Node.js).
+Compilation, field auditing, UI manifest generation, planning, and apply preview are offline. A successful `dsl plan` invocation can still return `"status": "conflicts"`; scripts must check that the JSON status is `reviewable` before passing the plan to apply. `validate-expressions` uses the named broker for metadata-only checks of expressions, fields, variables, and bookmarks. Use `qlix dsl ui-schema` to export the acceptance suite schema. To run a compiled manifest, use `qlix dsl ui-run manifest.json --driver /path/to/trusted-driver.mjs --output report.json` (requires Node.js).
 
 The driver is executable local code, not a downloaded manifest dependency. It exports `async withTab({baseUrl, appId}, run)`, supplies an authenticated tab on the intended disposable app's sheet, awaits `run(tab)` once, and owns cleanup. The tab must expose `playwright`, `goto`, `reload`, `getAXState`, and `dev.logs` as used by the packaged runner. Keep driver stdout clear. The CLI writes a new private report and exits nonzero on assertion failure. It does not open a browser, start SSO, or manage Qlik slots on the driver's behalf; use a driver that reuses the authorized browser session. This integration is tested offline, not live.
 
 `dsl apply` defaults to an offline rehearsal against the exact reviewed plan. Only `--apply --confirm-plan HASH --base-url URL --artifacts-dir DIR` enables persistent writes. The endpoint must be the one reviewed by the operator: the plan binds the app ID, not the server. Without `--connection`, live apply opens its own browser session and requires the endpoint lease to be free. With `--connection NAME`, it reuses a broker explicitly enabled for frontend writes to that app. Coordinate with other users before ending a shared connection; do not run duplicate sign-ins or concurrent writers. The runtime checks for live drift, journals before mutation, saves and verifies, and writes a new ownership baseline; it does not provide automatic rollback. Start on a disposable app.
 
 Direct certificate/API-key transports and administrative QRS lifecycle commands are not implemented outside the read-only `qlix direct` mode described above. The Python-only `qlix.engine.reload.reload_open_document` configures and monitors a full reload on a caller-owned, dedicated Engine session; it does not save, cancel, or retry. It requires positive Engine success, terminal progress, and no reported reload or indexing errors. Qlik documents that `GetProgress(0)` provides reduced information, so missing terminal evidence fails closed. A reload can already have written shared outputs even if no app save occurs. The caller must handle authorization, backups, domain checks, recovery, and saving. The existing transient-only monitor remains separate and can request cancellation of its owned temporary reload.
+
+## Targets, policy, and read-only preflight
+
+A tracked `Qlikfile.toml` pairs one load script with its sheet YAML per target. It carries intent only: a logical connection name and the tracked sources.
+
+```toml
+version = 1
+
+[targets.smoke]
+connection = "work"
+script = "synthetic-smoke.qvs"
+sheets = "bi-as-code.yaml"
+```
+
+`qlix app check Qlikfile.toml` validates every target offline and needs no credentials: files must exist inside the Qlikfile directory, the sheet YAML must compile, and each tracked digest is reported. It deliberately does not claim Qlik script syntax, reload, or render acceptance.
+
+`qlix app check Qlikfile.toml --target smoke` adds a live, read-only preflight. A trusted policy must first resolve the target: transport, endpoint, app UUID scope, and capabilities. The command refuses before connecting when the target is unknown, the requested connection or app is outside its scope, a capability is not implemented, or the policy could be granted by the checkout.
+
+- Policy lives in `$XDG_CONFIG_HOME/qlix/policy.toml`, or at the absolute path in `QLIX_POLICY_FILE` for CI. A policy inside the Qlikfile's directory or Git worktree is refused.
+- SSO targets name an existing broker connection and its exact endpoint. The receiving broker re-checks that endpoint before opening an Engine session, so a reconnect between requests cannot redirect the check.
+- Direct targets name a `[direct.NAME]` profile or carry inline `engine_url`/`cert_dir`/`user_directory`/`user_id`/`connect_ip` settings.
+- This release implements only the `read` capability. Write capabilities (`script_save`, `reload`, `frontend_apply`, `create`) are recognised and refused. The command never saves, reloads, or otherwise mutates the app; policy restricts `qlix`, not the credential.
+
+See [the example manifest](examples/Qlikfile.toml) and [example policy](examples/policy.example.toml).
+
+The JSON report separates three buckets. Read them instead of inferring from the exit code alone:
+
+- **passed** — a check that succeeded, such as a compiled sheet structure or a present bookmark.
+- **failed** — a definite problem: tracked versus stored script drift, a missing bookmark, an expression syntax error or dangerous field reference, or an offline file/structure failure.
+- **not_verified** — coverage that cannot be established read-only. Missing fields, variables, and bad-field expression findings land here under any script digest, because a matching stored script does not prove the last reload used it, and a differing script means a reload is pending. Script syntax, reload, and rendering also stay here.
+
+Exit codes are locked for target-aware commands: `0` no definite failure or no-op, `2` check failure or drift, `1` runtime, policy, or usage error. `0` with `status: not_verified` means nothing failed but a reload or review is still required; a report is only `passed` when every bucket is empty. Out-of-scope access is therefore a `1`, never a `2`, and a usage error in `qlix app` exits `1` instead of argparse's default `2`. Legacy `script check`, `dsl validate-fields`, and `dsl validate-expressions` keep their current exit behaviour until they migrate to this contract.
 
 ## Consumer cutover
 
