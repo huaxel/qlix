@@ -186,7 +186,7 @@ def run(args: argparse.Namespace) -> int:
                     confirm=args.confirm_plan,
                     recovery_dir=str(run_directory),
                 )
-            except OSError:
+            except (OSError, KeyboardInterrupt):
                 broker_outcome_unknown = True
                 raise
         else:
@@ -201,7 +201,13 @@ def run(args: argparse.Namespace) -> int:
     except (QlikSpecError, OSError, ValueError, StopRequested) as exc:
         print(f"Error: {exc}", file=sys.stderr)
     except KeyboardInterrupt:
-        print("Error: interrupted; cleanup ran.", file=sys.stderr)
+        if broker_outcome_unknown:
+            print(
+                "Error: interrupted while waiting for the broker; apply outcome is unknown.",
+                file=sys.stderr,
+            )
+        else:
+            print("Error: interrupted; cleanup ran.", file=sys.stderr)
     except Exception as exc:
         # Never echo arbitrary backend response bodies. A timeout is not a rollback.
         print(f"Engine/apply failure ({type(exc).__name__}).", file=sys.stderr)

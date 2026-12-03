@@ -251,8 +251,10 @@ def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
         raise ConnectionError(f"connection {name!r} closed without a reply")
     try:
         reply = json.loads(raw)
-    except json.JSONDecodeError:
-        raise ValueError(f"invalid reply from connection {name!r}") from None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ConnectionError(f"invalid reply from connection {name!r}") from None
+    if not isinstance(reply, dict) or ("result" in reply) == ("error" in reply):
+        raise ConnectionError(f"invalid reply from connection {name!r}")
     if "error" in reply:
         if reply.get("error_code") == "busy":
             raise BrokerBusyError(reply["error"])
