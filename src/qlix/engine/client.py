@@ -42,7 +42,7 @@ import os
 import secrets
 import shutil
 import string
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from datetime import datetime
@@ -473,9 +473,16 @@ class BrowserEngineTransport:
 class EngineSession:
     """One JSON-RPC session against a Qlik engine."""
 
-    def __init__(self, transport: Transport, websocket_url: str) -> None:
+    def __init__(
+        self,
+        transport: Transport,
+        websocket_url: str,
+        *,
+        on_rpc_session_limit: Callable[[], None] | None = None,
+    ) -> None:
         self._transport = transport
         self.websocket_url = websocket_url
+        self._on_rpc_session_limit = on_rpc_session_limit
         self._connected = False
 
     async def connect(self) -> EngineSession:
@@ -502,6 +509,8 @@ class EngineSession:
         try:
             return await self._transport.rpc(handle, method, params or [], timeout_ms)
         except QlikSessionLimitError as exc:
+            if self._on_rpc_session_limit is not None:
+                self._on_rpc_session_limit()
             wrapped: QlikEngineError = QlikSessionLimitError(f"{method} failed: {exc}")
             wrapped.detail = exc.detail
             raise wrapped from exc
@@ -1317,24 +1326,41 @@ async def _browser_page(base_url: str) -> AsyncIterator[Any]:
 
     from playwright.async_api import async_playwright
 
+    from qlix import signin_log
     from qlix.auth.browser import open_authenticated_page
 
-    async with async_playwright() as playwright:
-        context, page = await open_authenticated_page(playwright, clean_base)
-        token = _ACTIVE_BROWSER.set((clean_base, context))
-        try:
-            yield page
-        finally:
-            with suppress(ValueError):
-                _ACTIVE_BROWSER.reset(token)
+    # Recorded before launch: a sign-in that dies mid-way may still hold a Qlik slot.
+    entry = signin_log.opened(clean_base, "playwright")
+    signed_in = acknowledged = False
+    try:
+        async with async_playwright() as playwright:
+            context, page = await open_authenticated_page(playwright, clean_base)
+            signed_in = True
+            token = _ACTIVE_BROWSER.set((clean_base, context))
             try:
-                if not await end_proxy_session(page, clean_base):
-                    _LOG.warning(
-                        "Qlik did not confirm the proxy-session logout; the slot frees after "
-                        "the virtual-proxy inactivity timeout."
-                    )
+                yield page
             finally:
-                await context.close()
+                with suppress(ValueError):
+                    _ACTIVE_BROWSER.reset(token)
+                try:
+                    # A stop signal can arrive during an otherwise normal exit.
+                    # Wait for the bounded logout before closing its browser page.
+                    logout = asyncio.create_task(end_proxy_session(page, clean_base))
+                    try:
+                        acknowledged = await asyncio.shield(logout)
+                    except asyncio.CancelledError:
+                        acknowledged = await logout
+                        raise
+                    finally:
+                        if not acknowledged:
+                            _LOG.warning(
+                                "Qlik did not confirm the proxy-session logout; the slot frees after "
+                                "the virtual-proxy inactivity timeout."
+                            )
+                finally:
+                    await context.close()
+    finally:
+        signin_log.closed(entry, clean_base, signed_in=signed_in, logout_acknowledged=acknowledged)
 
 
 def _new_xrfkey() -> str:
@@ -1417,12 +1443,18 @@ async def engine_session(
     base_url: str, app_id: str | None = None, *, rpc_timeout_ms: int | None = None
 ) -> AsyncIterator[EngineSession]:
     """Open the authenticated browser and yield one connected Engine session."""
+    from qlix import broker
+
     async with browser_page(base_url) as page:
         clean_base = valid_base_url(base_url)
+        # Same canonical key as browser_page's lease and cooldown.
+        lease_key = broker.endpoint(base_url)
         app_path = f"/app/{quote(app_id, safe='')}" if app_id else "/app/"
         websocket_url = f"wss://{clean_base[8:]}{app_path}"
         session = EngineSession(
-            BrowserEngineTransport(page, rpc_timeout_ms=rpc_timeout_ms), websocket_url
+            BrowserEngineTransport(page, rpc_timeout_ms=rpc_timeout_ms),
+            websocket_url,
+            on_rpc_session_limit=lambda: broker.note_session_limit(lease_key),
         )
         await session.connect()
         try:

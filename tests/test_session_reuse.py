@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -53,7 +54,7 @@ class FakeContext:
 
 @pytest.fixture
 def fake_browser(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path))
     state: dict[str, Any] = {"log": [], "launches": 0}
 
     async def open_authenticated_page(_playwright: Any, _base: str) -> tuple[Any, Any]:
@@ -106,6 +107,30 @@ def test_python_refusal_starts_shared_cooldown(fake_browser: dict[str, Any]) -> 
         asyncio.run(run())
     with pytest.raises(ValueError, match="cooldown"):
         broker.lock_endpoint(BASE)
+    assert fake_browser["launches"] == 1
+
+
+def test_handled_rpc_refusal_starts_shared_cooldown(
+    fake_browser: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transport = qlik_engine.BrowserEngineTransport
+    monkeypatch.setattr(transport, "open", AsyncMock())
+    monkeypatch.setattr(transport, "close", AsyncMock())
+    monkeypatch.setattr(
+        transport, "rpc", AsyncMock(side_effect=qlik_engine.QlikSessionLimitError("refused"))
+    )
+
+    async def run() -> None:
+        async with qlik_engine.engine_session(BASE) as session:
+            with pytest.raises(qlik_engine.QlikSessionLimitError, match="OpenDoc failed: refused"):
+                await session.open_doc("app-id")
+            with pytest.raises(ValueError, match="cooldown"):
+                broker.check_session_cooldown(BASE)
+        with pytest.raises(ValueError, match="cooldown"):
+            async with qlik_engine.browser_page(BASE):
+                pytest.fail("cooldown did not block sign-in")
+
+    asyncio.run(run())
     assert fake_browser["launches"] == 1
 
 

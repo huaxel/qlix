@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import hashlib
 import json
 import os
@@ -21,6 +20,7 @@ from .dsl.planner import PlanningError, canonical_json, load_plan_json
 from .engine.client import EngineSession, QlikSessionLimitError, browser_page, engine_session
 from .engine.load_script import get_script, save_script, set_script
 from .script_plan import plan_script
+from .stoppable import StopRequested, run_stoppable
 
 
 def verify_review(candidate: bytes, reviewed: dict[str, Any]) -> dict[str, Any]:
@@ -158,12 +158,12 @@ def run(args: argparse.Namespace) -> int:
             )
         else:
             durable_json(directory / "reviewed-plan.json", plan)
-            result = asyncio.run(_apply(candidate, plan, directory))
+            result = run_stoppable(_apply(candidate, plan, directory))
         print(json.dumps({**result, "artifacts": str(directory)}, indent=2))
         return 0
     except QlikSessionLimitError:
         error = "Engine refused the session; endpoint cooldown started."
-    except (PlanningError, ValueError, OSError) as exc:
+    except (PlanningError, ValueError, OSError, StopRequested) as exc:
         error = str(exc)
     except (Exception, KeyboardInterrupt) as exc:
         error = f"Script apply stopped ({type(exc).__name__})."
