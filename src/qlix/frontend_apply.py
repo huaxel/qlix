@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import sys
 import uuid
@@ -18,9 +17,10 @@ from .dsl.planner import (
     load_plan_json,
     plan_frontend,
 )
-from .dsl.runtime import apply_frontend, require_live_supported
+from .dsl.runtime import PreflightError, apply_frontend, require_live_supported
 from .dsl.spec import FrontendSpec, QlikSpecError, parse_spec
 from .engine.client import QlikSessionLimitError, engine_session
+from .stoppable import StopRequested, run_stoppable
 
 
 class RecoveryJournal:
@@ -115,23 +115,28 @@ def prepare_brokered_apply(req: dict[str, Any], endpoint: str, app: str) -> Brok
 
 
 async def brokered_apply(doc: Any, prepared: BrokeredApply) -> dict[str, Any]:
-    result = await apply_frontend(
-        doc,
-        prepared.spec,
-        prepared.snapshot,
-        app_id=prepared.app,
-        reviewed_plan=prepared.reviewed,
-        confirm_plan=prepared.confirm,
-        checkpoint=prepared.journal.checkpoint,
-        baseline=prepared.baseline,
-        library_snapshot=prepared.library,
-    )
+    try:
+        result = await apply_frontend(
+            doc,
+            prepared.spec,
+            prepared.snapshot,
+            app_id=prepared.app,
+            reviewed_plan=prepared.reviewed,
+            confirm_plan=prepared.confirm,
+            checkpoint=prepared.journal.checkpoint,
+            baseline=prepared.baseline,
+            library_snapshot=prepared.library,
+        )
+    except PreflightError as exc:
+        raise ValueError(exc.public_reason) from None
     durable_json(prepared.journal.directory / "baseline.json", result["baseline"])
     return {"saved": result["saved"]}
 
 
 def run(args: argparse.Namespace) -> int:
     run_directory: Path | None = None
+    # A lost broker reply means the broker may still be writing into run_directory.
+    broker_outcome_unknown = False
     try:
         args.app_id = str(args.app)
         if args.apply:
@@ -166,22 +171,26 @@ def run(args: argparse.Namespace) -> int:
         run_directory.mkdir(parents=True, mode=0o700, exist_ok=False)
         journal = RecoveryJournal(run_directory, args.base_url)
         if args.connection:
-            result = broker.ask(
-                args.connection,
-                timeout=300,
-                op="apply_frontend",
-                app=args.app_id,
-                endpoint=args.base_url,
-                spec=spec.model_dump(mode="json"),
-                snapshot=snapshot,
-                reviewed=reviewed,
-                baseline=baseline,
-                library=library,
-                confirm=args.confirm_plan,
-                recovery_dir=str(run_directory),
-            )
+            try:
+                result = broker.ask(
+                    args.connection,
+                    timeout=300,
+                    op="apply_frontend",
+                    app=args.app_id,
+                    endpoint=args.base_url,
+                    spec=spec.model_dump(mode="json"),
+                    snapshot=snapshot,
+                    reviewed=reviewed,
+                    baseline=baseline,
+                    library=library,
+                    confirm=args.confirm_plan,
+                    recovery_dir=str(run_directory),
+                )
+            except OSError:
+                broker_outcome_unknown = True
+                raise
         else:
-            result = asyncio.run(
+            result = run_stoppable(
                 execute(args, spec, snapshot, reviewed, baseline, library, journal)
             )
             durable_json(run_directory / "baseline.json", result["baseline"])
@@ -189,14 +198,31 @@ def run(args: argparse.Namespace) -> int:
         return 0
     except QlikSessionLimitError:
         print("Error: Engine refused the session; endpoint cooldown started.", file=sys.stderr)
-    except (QlikSpecError, OSError, ValueError) as exc:
+    except (QlikSpecError, OSError, ValueError, StopRequested) as exc:
         print(f"Error: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        print("Error: interrupted; cleanup ran.", file=sys.stderr)
     except Exception as exc:
         # Never echo arbitrary backend response bodies. A timeout is not a rollback.
         print(f"Engine/apply failure ({type(exc).__name__}).", file=sys.stderr)
     if run_directory is not None:
-        print(
-            f"Inspect recovery artifacts and live state: {run_directory}; no automatic rollback.",
-            file=sys.stderr,
-        )
+        if not broker_outcome_unknown and _remove_if_empty(run_directory):
+            # The backup is journaled before the first write, so empty means none was attempted.
+            print(
+                "No recovery artifacts were written; no persistent write attempted.",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"Inspect recovery artifacts and live state: {run_directory}; no automatic rollback.",
+                file=sys.stderr,
+            )
     return 1
+
+
+def _remove_if_empty(directory: Path) -> bool:
+    try:
+        directory.rmdir()  # atomic: fails if anything was written
+    except OSError:
+        return False
+    return True

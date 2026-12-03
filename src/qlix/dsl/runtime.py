@@ -28,6 +28,17 @@ class ApplyError(PlanningError):
     """A reviewed precondition or live verification failed."""
 
 
+class PreflightError(ApplyError):
+    """A pre-write failure with a fixed, broker-safe reason and local detail.
+
+    ``str()`` carries both for local callers; brokers must expose only ``public_reason``.
+    """
+
+    def __init__(self, public_reason: str, detail: ApplyError) -> None:
+        super().__init__(f"{public_reason} Detail: {detail}")
+        self.public_reason = public_reason
+
+
 def _changed_paths(before: Any, after: Any, *, limit: int = 20) -> tuple[list[str], bool]:
     """Return bounded structural paths for a mismatch without exposing values."""
     paths: list[str] = []
@@ -855,8 +866,22 @@ async def apply_frontend(
     if computed["status"] != "reviewable" or doc.app_id != app_id:
         raise ApplyError("Apply requires a conflict-free plan and the bound app.")
     require_live_supported(spec)
-    state = await capture_live(doc)
-    _preflight(state, computed, snapshot, library_snapshot, baseline, app_id)
+    try:
+        state = await capture_live(doc)
+    except ApplyError as exc:
+        raise PreflightError(
+            "Live frontend inventory is incomplete or inconsistent; inspect the app before retrying. "
+            "No persistent write attempted.",
+            exc,
+        ) from exc
+    try:
+        _preflight(state, computed, snapshot, library_snapshot, baseline, app_id)
+    except ApplyError as exc:
+        raise PreflightError(
+            "Live frontend does not match the reviewed plan or snapshot; inspect the app and review a new plan. "
+            "No persistent write attempted.",
+            exc,
+        ) from exc
     record: dict[str, Any] = {
         "schemaVersion": 1,
         "appId": app_id,
@@ -926,7 +951,7 @@ async def apply_frontend(
         )
         checkpoint(copy.deepcopy(record))
         return record
-    except Exception as exc:
+    except BaseException as exc:  # includes cancellation by SIGTERM/SIGINT mid-write
         record.update(
             status="failed",
             errorType=type(exc).__name__,

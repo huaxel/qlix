@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -18,7 +19,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -89,11 +89,37 @@ def recovery_directory(value: object) -> Path:
     return directory
 
 
+# Leases, sockets, cooldowns, and the sign-in log must be shared by every process of
+# one OS user. TMPDIR, XDG_RUNTIME_DIR, and HOME differ between agent sandboxes and
+# login shells, so none of them may choose this directory implicitly.
+RUNTIME_DIR_ENV = "QLIX_RUNTIME_DIR"
+# macOS allows 103-byte Unix socket paths, Linux 107.
+_MAX_SOCKET_PATH_BYTES = 103
+
+
+def runtime_root() -> Path:
+    """The per-user state directory; only QLIX_RUNTIME_DIR overrides it, explicitly."""
+    configured = os.environ.get(RUNTIME_DIR_ENV)
+    if configured:
+        path = Path(configured).expanduser()
+        if not path.is_absolute():
+            raise ValueError(f"{RUNTIME_DIR_ENV} must be an absolute path")
+        return path
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/qlix/run"
+
+
 def root() -> Path:
-    base = os.environ.get("XDG_RUNTIME_DIR")
-    return private_dir(
-        Path(base) / "qlix" if base else Path(tempfile.gettempdir()) / f"qlix-{os.getuid()}"
-    )
+    return private_dir(runtime_root())
+
+
+def socket_path(name: str) -> Path:
+    path = root() / (checked_name(name) + ".sock")
+    if len(os.fsencode(path)) > _MAX_SOCKET_PATH_BYTES:
+        raise ValueError(
+            f"qlix socket path {path} is too long for Unix sockets; "
+            f"set {RUNTIME_DIR_ENV} to a shorter absolute path for every qlix process"
+        )
+    return path
 
 
 def _endpoint_key(url: str) -> str:
@@ -101,6 +127,9 @@ def _endpoint_key(url: str) -> str:
 
 
 def note_session_limit(url: str) -> None:
+    from qlix import signin_log
+
+    signin_log.record("session-limit", endpoint=url)
     with suppress(OSError):
         (root() / f"{_endpoint_key(url)}.session-limit").touch(mode=0o600)
 
@@ -108,7 +137,7 @@ def note_session_limit(url: str) -> None:
 def check_session_cooldown(url: str) -> None:
     marker = root() / f"{_endpoint_key(url)}.session-limit"
     try:
-        elapsed = time.time() - marker.stat().st_mtime
+        elapsed = max(0.0, time.time() - marker.stat().st_mtime)
     except FileNotFoundError:
         return
     remaining = math.ceil(SESSION_LIMIT_BACKOFF_SECONDS - elapsed)
@@ -193,7 +222,7 @@ def _public_error(exc: Exception) -> str:
 
 def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
     name = checked_name(name)
-    sock = root() / (name + ".sock")
+    sock = socket_path(name)
     payload = json.dumps(request, ensure_ascii=False).encode() + b"\n"
     if len(payload) > MAX_REQUEST_BYTES:
         raise ValueError("request exceeds the 4 MiB broker message limit")
@@ -207,6 +236,9 @@ def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
     except TimeoutError:
         raise TimeoutError(f"timed out waiting for connection {name!r}") from None
     except OSError as exc:
+        # macOS can report this on send when the listener closes after connect.
+        if exc.errno == errno.ENOTCONN:
+            raise ConnectionError(f"connection {name!r} closed without a reply") from None
         if isinstance(exc, (FileNotFoundError, ConnectionRefusedError)) or exc.errno in (
             errno.ENOTSOCK,
             errno.EPROTOTYPE,
@@ -538,7 +570,7 @@ async def serve(
 ) -> None:
     backend, browser, target = _parse_backend(backend, browser, target)
     idle_timeout = _parse_idle_timeout(float(idle_timeout_text))
-    sock_path = root() / (name + ".sock")
+    sock_path = socket_path(name)
     log_path = root() / (name + ".log")
     sock_path.unlink(missing_ok=True)  # parent owns exclusive lease
     key = _endpoint_key(url)
@@ -800,6 +832,11 @@ async def serve(
                     with suppress(TimeoutError):
                         await asyncio.wait_for(close_engine(), timeout=7)
                     acknowledged = await end_proxy_session(page, url)
+                    from qlix import signin_log
+
+                    signin_log.record(
+                        "terminal-logout", endpoint=url, logout_acknowledged=acknowledged
+                    )
                 finally:
                     request_stop()
                 return {
@@ -1044,6 +1081,15 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
     )
     _add_backend_args(r)
     sub.add_parser("connections")
+    signins = sub.add_parser(
+        "sign-ins", help="recent qlix sign-ins on this host and whether each logged out"
+    )
+    signins.add_argument(
+        "--minutes",
+        type=float,
+        default=60,
+        help="look-back window (default: 60, about one Qlik inactivity timeout)",
+    )
     d = sub.add_parser("disconnect")
     d.add_argument("name", nargs="?")
     d.add_argument(
@@ -1087,6 +1133,12 @@ def connections() -> list[dict[str, Any]]:
 
 def run_command(args: argparse.Namespace) -> Any:
     op = args.op
+    if op == "sign-ins":
+        if not math.isfinite(args.minutes) or args.minutes <= 0:
+            raise ValueError("--minutes must be finite and positive")
+        from qlix import signin_log
+
+        return signin_log.summary(args.minutes * 60)
     if op == "connect":
         if not math.isfinite(args.timeout) or args.timeout <= 0:
             raise ValueError("--timeout must be finite and positive")
