@@ -162,6 +162,39 @@ def test_cancelled_run_still_logs_out(fake_browser: dict[str, Any]) -> None:  # 
     assert _events()[-1]["logout_acknowledged"] is True
 
 
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT])
+def test_first_stop_signal_during_logout_does_not_interrupt_it(
+    fake_browser: dict[str, Any],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    sig: signal.Signals,
+) -> None:
+    from qlix.stoppable import StopRequested, run_stoppable
+
+    main: asyncio.Task[Any] | None = None
+
+    async def logout(page: Any, base_url: str) -> bool:
+        assert main is not None
+        os.kill(os.getpid(), sig)
+        async with asyncio.timeout(5):
+            while not main.cancelling():
+                await asyncio.sleep(0)
+        return await end_proxy_session(page, base_url)
+
+    async def run() -> None:
+        nonlocal main
+        main = asyncio.current_task()
+        async with qlik_engine.browser_page(BASE):
+            pass
+
+    end_proxy_session = qlik_engine.end_proxy_session
+    monkeypatch.setattr(qlik_engine, "end_proxy_session", logout)
+    expected = KeyboardInterrupt if sig == signal.SIGINT else StopRequested
+    with pytest.raises(expected):
+        run_stoppable(run())
+    assert fake_browser["log"] == ["main:logout", "context:close"]
+    assert _events()[-1]["logout_acknowledged"] is True
+
+
 def test_session_limit_is_logged(fake_browser: dict[str, Any]) -> None:  # noqa: F811
     broker.note_session_limit(BASE)
     (event,) = signin_log.summary(3600)["session_limit_events"]
