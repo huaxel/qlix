@@ -9,7 +9,7 @@ import json
 import pytest
 
 from qlix.dsl.planner import plan_frontend
-from qlix.dsl.runtime import ApplyError, apply_frontend, capture_live
+from qlix.dsl.runtime import ApplyError, PreflightError, apply_frontend, capture_live
 from qlix.dsl.spec import parse_spec
 
 APP = "00000000-0000-0000-0000-000000000001"
@@ -363,6 +363,19 @@ def test_live_drift_in_unmanaged_property_of_managed_entity_blocks_apply(inputs)
     with pytest.raises(ApplyError, match="drifted"):
         run_apply(doc, reviewed, baseline=baseline)
     assert len(doc.calls) == before
+
+
+def test_preflight_error_keeps_public_reason_and_local_detail(inputs):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    reviewed = saved_inputs(doc, inputs[0], baseline)
+    doc.model_fields = ["DifferentField"]
+    with pytest.raises(PreflightError) as caught:
+        run_apply(doc, reviewed, baseline=baseline)
+    assert "No persistent write attempted." in caught.value.public_reason
+    assert "field inventory differs" not in caught.value.public_reason
+    assert str(caught.value).startswith(caught.value.public_reason)
+    assert "field inventory differs" in str(caught.value)
 
 
 def test_live_field_inventory_drift_blocks_apply_before_mutation(inputs):
@@ -814,3 +827,17 @@ def test_verified_post_state_can_drive_offline_noop_replay(inputs):
     )
     assert replay["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
     assert "NEVER_JOURNAL_THIS" not in json.dumps(result["post"])
+
+
+def test_cancellation_during_save_is_journaled_as_failed(inputs):
+    doc = FakeDocument()
+
+    async def cancelled_save():
+        raise asyncio.CancelledError
+
+    doc.do_save = cancelled_save
+    with pytest.raises(asyncio.CancelledError):
+        run_apply(doc, inputs)
+    record = doc.records[-1]
+    assert record["status"] == "failed" and record["errorType"] == "CancelledError"
+    assert "rollback" in record["recovery"]

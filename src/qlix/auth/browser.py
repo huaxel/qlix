@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import pwd
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -12,7 +13,7 @@ from urllib.parse import ParseResult, urlparse
 from playwright.async_api import BrowserContext, Page, Playwright
 from playwright.async_api import Error as PlaywrightError
 
-DEFAULT_PROFILE = Path.home() / ".local/state/qlix/browser"
+DEFAULT_PROFILE = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/qlix/browser"
 _HUB_READY_JS = (
     "({origin, path}) => location.origin === origin && "
     "(location.pathname === path || location.pathname.startsWith(path + '/'))"
