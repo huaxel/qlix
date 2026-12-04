@@ -65,8 +65,9 @@ capabilities = ["script_save", "reload", "frontend_apply"]
         recorded("script", plan["planHash"])
         return {"status": "verified", "saved": True}
 
-    async def reload(target, plan, fields, directory, *, expected_before):
-        assert target.app_id == APP and expected_before == "before" and fields == ("SmokeValue",)
+    async def reload(target, plan, fields, directory, *, expected_before, first_reload_claim):
+        assert target.app_id == APP and fields == ("SmokeValue",)
+        assert expected_before == (None if first_reload_claim else "before")
         recorded("reload", plan["planHash"])
         return {"status": "verified", "saved": True, "lastReloadTime": "after"}
 
@@ -167,3 +168,43 @@ def test_individual_grants_and_bound_inputs_rechecked(workflow):
     policy.write_text(text)
     assert invoke("reload", mutate=lambda r: r["sourceSha256"].update(sheets="wrong")) == 2
     assert calls == ["script"]
+
+
+@pytest.mark.parametrize("problem", [None, "wrong_app", "changed_receipt", "no_script_phase"])
+def test_first_reload_requires_matching_receipt_and_verified_script(workflow, problem):
+    from qlix.artifacts import durable_json
+
+    invoke, calls, _, run, policy, _ = workflow
+    directory = policy.with_name(policy.name + ".creation")
+    directory.mkdir(mode=0o700)
+    receipt_path = directory / "blank.json"
+    receipt = {
+        "kind": "qlix/app-creation",
+        "schemaVersion": 1,
+        "target": "blank",
+        "endpoint": ENDPOINT,
+        "appId": str(APP if problem != "wrong_app" else UUID(int=2)),
+        "status": "acknowledged",
+    }
+    durable_json(receipt_path, receipt)
+    digest = sha256(receipt_path.read_bytes()).hexdigest()
+    if problem == "changed_receipt":
+        durable_json(receipt_path, {**receipt, "appName": "changed"}, replace=True)
+    if problem != "no_script_phase":
+        assert invoke("script", changed=True, stamp=None) == 0
+        assert invoke("reload", stamp=None) == 2
+
+    def first_reload(review):
+        review["firstReload"] = {"creationTarget": "blank", "receiptSha256": digest}
+        review["phases"] = {"reload": "first_reload"}
+
+    code = invoke("reload", stamp=None, mutate=first_reload)
+    if problem is None:
+        assert code == 0
+        assert json.loads((run / "run.json").read_bytes())["lastReloadTime"] == "after"
+        assert invoke("reload", stamp=None, mutate=first_reload) == 2
+        assert invoke("frontend", stamp="after") == 0
+        assert calls == ["script", "reload", "frontend"]
+    else:
+        # Receipt or ordering refusals are check failures, never an Engine call.
+        assert code == 2 and "reload" not in calls

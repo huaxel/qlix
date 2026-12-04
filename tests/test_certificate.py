@@ -413,3 +413,407 @@ async def test_direct_reload_disconnect_is_uncertain_without_retry(tls_export):
             with pytest.raises(ReloadUncertainError, match="outcome is uncertain"):
                 await reload_open_document(session, 7, timeout_seconds=2)
     assert methods == ["ConfigureReload", "DoReloadEx"]
+
+
+async def test_create_app_tls_uses_global_scope_only(tls_export):
+    from websockets.asyncio.server import serve
+
+    from qlix.app_create import create_blank_app
+    from qlix.direct_config import DirectProfile
+    from qlix.policy import PolicyTarget
+
+    directory, tls = tls_export
+    app_id = "00000000-0000-4000-8000-000000000001"
+    requests = []
+
+    async def engine(ws):
+        await ws.send(json.dumps({"jsonrpc": "2.0", "method": "OnConnected"}))
+        async for message in ws:
+            request = json.loads(message)
+            requests.append(
+                (ws.request.path, request["handle"], request["method"], request["params"])
+            )
+            await ws.send(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": request["id"],
+                        "result": {"qSuccess": True, "qAppId": app_id},
+                    }
+                )
+            )
+
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        port = server.sockets[0].getsockname()[1]
+        target = PolicyTarget(
+            "new",
+            "direct",
+            "new",
+            frozenset({"create"}),
+            (),
+            direct=DirectProfile(f"wss://localhost:{port}", directory, "TEST", "user"),
+            create_name="Synthetic app",
+        )
+        assert (await create_blank_app(target, directory / "policy.toml"))["appId"] == app_id
+    assert requests == [("/app/", -1, "CreateApp", ["Synthetic app"])]
+
+
+async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tls(tls_export):
+    import copy
+    import os
+    import sys
+    from pathlib import Path
+
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+    app = str(APP)
+    project = directory / "project"
+    project.mkdir()
+    run = directory / "run"
+    run.mkdir(mode=0o700)
+    manifest = project / "Qlikfile.toml"
+    manifest.write_text(
+        'version = 1\n[targets.blank]\nconnection = "test"\nscript = "load.qvs"\nsheets = "sheet.yaml"\n'
+        '[targets.bound]\nconnection = "test"\nscript = "load.qvs"\nsheets = "sheet.yaml"\n'
+        f'app = "{app}"\n'
+        '[targets.inspect]\nconnection = "test"\nscript = "load.qvs"\nsheets = "sheet.yaml"\n'
+        f'app = "{app}"\n'
+    )
+    fixtures = Path(__file__).resolve().parents[1] / "examples"
+    script = (fixtures / "synthetic-smoke.qvs").read_text()
+    (project / "load.qvs").write_text(script)
+    (project / "sheet.yaml").write_bytes((fixtures / "bi-as-code.yaml").read_bytes())
+    policy = directory / "policy.toml"
+    requests = []
+    created = False
+    persisted_script = ""
+    persisted_reload = False
+    persisted_objects = {}
+    persisted_parents = {}
+    stamp = "2026-01-02T03:04:05.000Z"
+
+    async def engine(ws):
+        nonlocal created, persisted_script, persisted_reload, persisted_objects, persisted_parents
+        opened = False
+        pending_script = persisted_script
+        pending_reload = persisted_reload
+        listings = {}
+        objects = copy.deepcopy(persisted_objects)
+        parents = persisted_parents.copy()
+        handles = {}
+
+        def object_handle(key):
+            value = next((h for h, obj_id in handles.items() if obj_id == key), None)
+            if value is None:
+                value = 20 + len(handles)
+                handles[value] = key
+            return value
+
+        await ws.send(json.dumps({"jsonrpc": "2.0", "method": "OnConnected"}))
+        async for message in ws:
+            request = json.loads(message)
+            method, handle, params = (request[key] for key in ("method", "handle", "params"))
+            requests.append((method, handle))
+            result = {}
+            if method == "CreateApp":
+                assert not created and handle == -1 and ws.request.path == "/app/"
+                assert params == ["Synthetic bootstrap"]
+                created = True
+                result = {"qSuccess": True, "qAppId": app}
+            elif method == "OpenDoc":
+                assert created and params == [app] and ws.request.path == f"/app/{app}"
+                opened = True
+                result = {"qReturn": {"qHandle": 7}}
+            elif method == "CreateSessionApp":
+                assert not opened
+                result = {"qReturn": {"qHandle": 9, "qGenericId": "SessionApp_syntax"}}
+            elif method == "CheckScriptSyntax":
+                assert handle == 9 and not opened
+                result = {"qErrors": []}
+            elif method == "GetScript":
+                assert opened and handle == 7
+                result = {"qScript": pending_script}
+            elif method == "SetScript":
+                assert params == [script]
+                if handle == 7:
+                    assert opened and not pending_reload
+                    pending_script = params[0]
+                else:
+                    assert handle == 9 and not opened
+            elif method == "DoSave":
+                assert opened and handle == 7
+                persisted_script, persisted_reload = pending_script, pending_reload
+                persisted_objects, persisted_parents = copy.deepcopy(objects), parents.copy()
+            elif method == "GetAppLayout":
+                # Mirrors live Qlik Sense: a never-reloaded app omits the data flags.
+                result = {
+                    "qLayout": (
+                        {"qHasData": True, "qIsOpenedWithoutData": False, "qLastReloadTime": stamp}
+                        if pending_reload
+                        else {}
+                    )
+                }
+            elif method == "GetTablesAndKeys" and not pending_reload:
+                assert opened and handle == 7
+                result = {"qtr": [], "qk": []}
+            elif method == "ConfigureReload":
+                assert opened and handle == -1 and pending_script == script
+            elif method == "DoReloadEx":
+                assert handle == 7 and not pending_reload and persisted_script == script
+                claim = directory / "policy.toml.creation/blank.first-reload.json"
+                assert json.loads(claim.read_bytes())["status"] == "attempted"
+                pending_reload = True
+                result = {"qResult": {"qSuccess": True}}
+            elif method == "GetProgress":
+                assert pending_reload
+                result = {"qFinished": True, "qErrorData": []}
+            elif method == "GetField":
+                assert pending_reload and params == ["SmokeValue"]
+                result = {"qReturn": {"qHandle": 12}}
+            elif method == "GetVariables":
+                assert opened and handle == 7
+                assert params == [
+                    {"qShowReserved": False, "qShowConfig": False, "qShowSession": False}
+                ]
+                result = {"qList": [{"qName": "vQlxExportFixture", "qDefinition": "314159"}]}
+            elif method == "GetBookmarks":
+                assert opened and handle == 7
+                assert params == [{"qTypes": ["bookmark"], "qIncludePatches": False}]
+                result = {
+                    "qList": [
+                        {
+                            "qInfo": {"qId": "fixture", "qType": "bookmark"},
+                            "qMeta": {"title": "Synthetic bookmark"},
+                        }
+                    ]
+                }
+            elif method == "GetAllInfos":
+                assert persisted_reload
+                result = {
+                    "qInfos": [
+                        p["qInfo"] for p in objects.values() if p["qInfo"]["qType"] != "measure"
+                    ]
+                }
+            elif method == "GetObjects":
+                result = {
+                    "qList": [
+                        {"qInfo": p["qInfo"]}
+                        for p in objects.values()
+                        if p["qInfo"]["qType"] in params[0]["qTypes"]
+                    ]
+                }
+            elif method in {"GetObject", "GetMeasure"}:
+                assert params[0] in objects
+                result = {"qReturn": {"qHandle": object_handle(params[0])}}
+            elif method == "GetProperties":
+                result = {"qProp": objects[handles[handle]]}
+            elif method == "GetChildInfos":
+                result = {
+                    "qInfos": [
+                        objects[key]["qInfo"]
+                        for key, parent in parents.items()
+                        if parent == handles[handle]
+                    ]
+                }
+            elif method in {"CreateMeasure", "CreateObject", "CreateChild"}:
+                assert opened and pending_reload
+                props = params[0]
+                key = props["qInfo"]["qId"]
+                assert key not in objects
+                objects[key] = props
+                if method == "CreateChild":
+                    parent = handles[handle]
+                    parents[key] = parent
+                    objects[parent] = params[1]
+                result = {"qReturn": {"qHandle": object_handle(key), "qGenericId": key}}
+            elif method == "SetProperties":
+                key = handles[handle]
+                assert key == params[0]["qInfo"]["qId"]
+                objects[key] = params[0]
+            elif method == "CreateSessionObject":
+                kind = params[0]["qInfo"]["qType"]
+                session_handle = 10 if kind == "FrontendMasterInventory" else 11
+                listings[session_handle] = kind
+                result = {
+                    "qReturn": {
+                        "qHandle": session_handle,
+                        "qGenericId": f"session-{session_handle}",
+                    }
+                }
+            elif method == "GetLayout":
+                if handle in handles:
+                    result = {"qLayout": {"qInfo": objects[handles[handle]]["qInfo"]}}
+                elif listings[handle] == "FrontendMasterInventory":
+                    result = {
+                        "qLayout": {
+                            key: {"qItems": []}
+                            for key in ("qDimensionList", "qMeasureList", "qAppObjectList")
+                        }
+                    }
+                else:
+                    assert listings[handle] == "QlikCtlFieldInventory"
+                    result = {"qLayout": {"qFieldList": {"qItems": [{"qName": "SmokeValue"}]}}}
+                if handle in listings:
+                    result["qLayout"]["qInfo"] = {"qId": f"session-{handle}"}
+                if listings.get(handle) == "FrontendMasterInventory":
+                    result["qLayout"]["qMeasureList"]["qItems"] = [
+                        {"qInfo": p["qInfo"]}
+                        for p in objects.values()
+                        if p["qInfo"]["qType"] == "measure"
+                    ]
+            elif method == "DestroySessionObject":
+                assert handle == 7 and params[0].startswith("session-")
+                del listings[int(params[0].removeprefix("session-"))]
+                result = {"qSuccess": True}
+            else:
+                pytest.fail(f"Unexpected RPC: {method}")
+            await ws.send(json.dumps({"id": request["id"], "result": result}))
+
+    env = dict(
+        os.environ, QLIX_POLICY_FILE=str(policy), QLIX_RUNTIME_DIR=str(directory / "runtime")
+    )
+
+    async def cli(*args, expected=0):
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "qlix.cli",
+            "app",
+            args[0],
+            str(manifest),
+            *args[1:],
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, err = await asyncio.wait_for(process.communicate(), timeout=20)
+        except TimeoutError:
+            process.kill()
+            await process.communicate()
+            raise
+        assert process.returncode == expected, (out, err)
+        return json.loads(out if expected == 0 else err)
+
+    async def apply(phase, plan_name, plan_hash):
+        return await cli(
+            "apply",
+            "--target",
+            "bound",
+            "--phase",
+            phase,
+            "--review-plan",
+            str(directory / plan_name),
+            "--confirm-plan",
+            plan_hash,
+            "--run-dir",
+            str(run),
+        )
+
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        endpoint = f"wss://localhost:{server.sockets[0].getsockname()[1]}"
+        settings = (
+            f'transport = "direct"\nconnection = "test"\nengine_url = "{endpoint}"\n'
+            f'cert_dir = "{directory}"\nuser_directory = "TEST"\nuser_id = "user"\n'
+        )
+        policy.write_text(
+            "version = 1\n[targets.blank]\n"
+            + settings
+            + 'apps = []\ncapabilities = ["create"]\ncreate_name = "Synthetic bootstrap"\n'
+        )
+        assert (await cli("create", "--target", "blank", "--confirm-name", "Synthetic bootstrap"))[
+            "appId"
+        ] == app
+        with policy.open("a") as sink:
+            sink.write(
+                "\n[targets.bound]\n" + settings + f'apps = ["{app}"]\n'
+                'capabilities = ["read", "script_save", "reload", "frontend_apply"]\n'
+            )
+        before = await cli("plan", "--target", "bound", "--output", str(directory / "script.json"))
+        assert before["phases"]["script"] == "changed"
+        assert (await apply("script", "script.json", before["planHash"]))["status"] == "verified"
+        boot = await cli(
+            "plan",
+            "--target",
+            "bound",
+            "--first-reload-from",
+            "blank",
+            "--output",
+            str(directory / "reload.json"),
+        )
+        assert boot["phases"]["reload"] == "first_reload"
+        assert (await apply("reload", "reload.json", boot["planHash"]))["status"] == "verified"
+        after = await cli("plan", "--target", "bound", "--output", str(directory / "frontend.json"))
+        assert after["phases"]["frontend"] == "reviewable"
+        assert (await apply("frontend", "frontend.json", after["planHash"]))["status"] == "verified"
+        replay = await cli(
+            "plan",
+            "--target",
+            "bound",
+            "--baseline",
+            str(run / "frontend/baseline.json"),
+            "--output",
+            str(directory / "noop.json"),
+        )
+        assert replay["status"] == "no_changes_observed" and replay["phases"]["frontend"] == "noop"
+        with policy.open("a") as sink:
+            sink.write(
+                "\n[targets.inspect]\n" + settings + f'apps = ["{app}"]\ncapabilities = ["read"]\n'
+            )
+        exported = directory / "export.json"
+        start = len(requests)
+        assert (
+            await cli(
+                "export",
+                "--target",
+                "inspect",
+                "--output",
+                str(exported),
+                "--include-variables",
+                "--include-bookmarks",
+            )
+        )["appId"] == app
+        assert {method for method, _ in requests[start:]} == {
+            "OpenDoc",
+            "GetAllInfos",
+            "GetObjects",
+            "GetObject",
+            "GetProperties",
+            "GetChildInfos",
+            "CreateSessionObject",
+            "GetLayout",
+            "DestroySessionObject",
+            "GetMeasure",
+            "GetVariables",
+            "GetBookmarks",
+        }
+        assert exported.stat().st_mode & 0o777 == 0o600
+        bundle = json.loads(exported.read_bytes())
+        assert bundle["target"]["appId"] == app
+        assert len(bundle["snapshot"]["sheets"]) == len(bundle["library"]["masters"]) == 1
+        assert bundle["variables"] == [{"name": "vQlxExportFixture", "definition": "314159"}]
+        assert bundle["bookmarks"] == [{"id": "fixture", "title": "Synthetic bookmark"}]
+        assert bundle["scope"]["publishedAndCommunityCoverage"] == "not_verified"
+
+        assert (
+            "already attempted"
+            in (
+                await cli(
+                    "plan",
+                    "--target",
+                    "bound",
+                    "--first-reload-from",
+                    "blank",
+                    "--output",
+                    str(directory / "replay.json"),
+                    expected=1,
+                )
+            )["error"]
+        )
+    assert [item for item in requests if item[0] in {"CreateApp", "DoReloadEx", "DoSave"}] == [
+        ("CreateApp", -1),
+        ("DoSave", 7),
+        ("DoReloadEx", 7),
+        ("DoSave", 7),
+        ("DoSave", 7),
+    ]

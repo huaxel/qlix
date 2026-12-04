@@ -53,6 +53,27 @@ async def _check_fields(document: Document, fields: tuple[str, ...]) -> None:
         raise ReloadCheckError(f"The model is missing {missing} required field(s).")
 
 
+def require_blank_model(layout: dict[str, Any], tables: dict[str, Any]) -> None:
+    """Require positive evidence of a blank app; absent flags are not evidence.
+
+    Qlik Sense omits ``qHasData`` and ``qIsOpenedWithoutData`` from the layout of
+    a never-reloaded app instead of reporting ``false``. An empty
+    ``GetTablesAndKeys`` inventory is then the evidence that no data is loaded.
+    """
+    table_list = tables.get("qtr")
+    if (
+        layout.get("qHasData") not in (None, False)
+        or layout.get("qIsOpenedWithoutData") not in (None, False)
+        or layout.get("qLastReloadTime") not in (None, "")
+        or not isinstance(table_list, list)
+        or table_list
+        or tables.get("qk")
+    ):
+        raise ReloadCheckError(
+            "First reload requires a fully opened app with no data or reload timestamp."
+        )
+
+
 async def _reload_time(document: Document) -> str:
     value = (await document.get_app_layout()).get("qLastReloadTime")
     if not isinstance(value, str) or not value:
@@ -67,6 +88,7 @@ async def _execute(
     directory: Path,
     *,
     expected_before: str | None = None,
+    first_reload_claim: Path | None = None,
 ) -> dict[str, Any]:
     target.require_operation(RELOAD)
     endpoint = direct_endpoint(target)
@@ -85,11 +107,21 @@ async def _execute(
     try:
         async with open_direct_session(target, RELOAD) as session:
             document = await session.open_doc(app)
-            before = await _reload_time(document)
+            if first_reload_claim is not None:
+                if expected_before is not None:
+                    raise ReloadCheckError("First reload cannot carry a previous reload timestamp.")
+                require_blank_model(
+                    await document.get_app_layout(), await document.get_tables_and_keys()
+                )
+                before = None
+            else:
+                before = await _reload_time(document)
             if expected_before is not None and before != expected_before:
                 raise ReloadCheckError("The app was reloaded after review; no reload attempted.")
             await _check_script(session, document, expected)
             checkpoint("reload_attempted")
+            if first_reload_claim is not None:
+                durable_json(first_reload_claim, {**record, "status": "attempted"})
             await reload_open_document(session, document.handle)
             checkpoint("reload_acknowledged")
             await _check_fields(document, fields)

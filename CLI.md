@@ -33,12 +33,58 @@ qlix direct --profile work fields "$APP_ID"
 | `fields` | JSON array of field names |
 | `model --app UUID --profile NAME` or `model --app UUID --connection NAME` | JSON observed model: table membership, Engine-reported associations, and explicit unknowns. No row reads. |
 | `app check [QLIKFILE] [--target NAME]` | JSON report with `passed`, `failed`, and `not_verified` checks. Offline by default; `--target` uses [trusted policy](README.md#targets-policy-and-read-only-preflight). |
+| `app export [QLIKFILE] --target NAME --output FILE` | Summary pointing to a private JSON export of visible sheets, objects, and master items (direct PEM; trusted `read` grant). Variable definitions and the bookmark inventory are opt-in. Load script and data rows are not exported. |
 | `app plan [QLIKFILE] --target NAME --output FILE` | Read-only summary and private combined app review. Exit **2** when blocked; otherwise inspect the phase statuses. |
 | `app apply [QLIKFILE] --target NAME --phase PHASE` | Execute one [separately approved phase](README.md#apply-a-combined-plan-one-phase-at-a-time), with an exact review hash and private run directory. |
 | `inspect` (SSO only) | JSON summary pointing to a new directory containing `app.json` and `library.json` |
 | `dsl compile` | Compiled JSON; silent on successful `--check` |
 | `dsl plan` / `dsl apply` without `--apply` | JSON plan |
 | Successful live `dsl apply` | A text summary with the recovery directory, not JSON |
+
+## Export a frontend for review
+
+```sh
+umask 077
+work=$(mktemp -d)
+qlix app export Qlikfile.toml --target dev --output "$work/frontend.json"
+```
+
+This captures the visible persistent frontend, including nested objects and master definitions, through the target's policy-bound PEM connection. The artifact records its visibility limits and does not establish ownership. Definitions can include sensitive literals; keep the file outside Git and review before sharing. This is not a full app backup or an importable YAML project. Add `--include-variables` only if you need variable definitions; it requests no evaluated values and excludes system, reserved, and session variables. Definitions may include credentials or other sensitive literals. `--include-bookmarks` includes the IDs and titles of visible `bookmark` objects only. It does not retrieve saved selections or layout patches, and cannot restore a bookmark. Bookmark and snapshot objects themselves are always left out of the frontend snapshot because they store selection state or captured chart data; the artifact lists them under `omitted`. Titles may also contain sensitive information.
+
+## Create a blank app (direct PEM only)
+
+Use a dedicated Qlikfile target with no app UUID, bound to a trusted local policy
+entry with `transport = "direct"`, `capabilities = ["create"]`, `apps = []`, and
+`create_name = "Smoke app"`. Qlik must also grant app creation to that identity.
+
+```sh
+qlix app create Qlikfile.toml --target sandbox --confirm-name 'Smoke app'
+```
+
+This sends one global `CreateApp` request. It does not open, initialize, reload,
+update, or publish the app. Before sending the request, it records an attempt in
+`POLICY_PATH.creation/TARGET.json`. It records the returned UUID there before
+reporting success. The same policy path and target cannot be reused after an
+attempt, even if a response was lost. Keep the receipt; inspect Qlik before any
+new creation attempt. A later update needs a separately approved policy bound to
+the returned UUID. Never repurpose a creation grant as existing-app access.
+
+### Initialize the returned UUID
+
+Bind the returned UUID under a separate update target in the **same trusted
+policy file**. Review and apply the script phase normally. For a new app with no
+reload timestamp, make a **fresh** combined plan with
+`qlix app plan --target NEW_TARGET --first-reload-from sandbox --output FIRST_PLAN.json`.
+Here `sandbox` is the creation target that issued the receipt. Review the plan
+and separately approve `app apply --phase reload` with its exact hash and the
+same private run directory. The receipt must still match, a verified script
+phase must precede reload, and Qlik must report no loaded tables, no
+associations, and no prior reload timestamp. A never-reloaded app may omit its
+data flags; an empty table inventory is the required evidence. Reload still requires a
+new timestamp, expected fields, and a successful reopen before it is verified.
+A first-reload attempt consumes a claim beside the creation receipt before the
+Engine call, so a different run directory cannot replay it. Afterward make a
+normal fresh frontend plan; do not reuse the first-reload plan.
 
 ## Exit status and automation
 

@@ -199,12 +199,41 @@ def _parser() -> argparse.ArgumentParser:
         "--target",
         help="Qlikfile target to preflight live through trusted policy (needs no writes)",
     )
+    app_create = app_ops.add_parser(
+        "create", help="create one blank app under a dedicated policy grant"
+    )
+    app_create.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
+    app_create.add_argument("--target", required=True)
+    app_create.add_argument(
+        "--confirm-name", required=True, help="exact name from trusted creation policy"
+    )
+    app_export = app_ops.add_parser(
+        "export", help="export visible frontend metadata to private JSON"
+    )
+    app_export.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
+    app_export.add_argument("--target", required=True)
+    app_export.add_argument("--output", type=Path, required=True, help="new private export file")
+    app_export.add_argument(
+        "--include-variables",
+        action="store_true",
+        help="include variable definitions (may contain sensitive literals)",
+    )
+    app_export.add_argument(
+        "--include-bookmarks",
+        action="store_true",
+        help="include bookmark IDs and titles, not saved selections",
+    )
     app_plan = app_ops.add_parser("plan", help="make one read-only plan for QVS and sheets")
     app_plan.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
     app_plan.add_argument("--target", required=True)
     app_plan.add_argument("--output", type=Path, required=True, help="new private review artifact")
     app_plan.add_argument(
         "--baseline", type=Path, help="previous verified frontend ownership baseline"
+    )
+    app_plan.add_argument(
+        "--first-reload-from",
+        metavar="CREATION_TARGET",
+        help="review the first reload of an acknowledged new app",
     )
     app_apply = app_ops.add_parser("apply", help="execute one reviewed Qlikfile deployment phase")
     app_apply.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
@@ -432,6 +461,14 @@ async def _model(args: argparse.Namespace) -> Any:
 
 
 def _run(args: argparse.Namespace) -> Any:
+    if args.op == "app" and args.app_op == "export":
+        from .app_export import run as run_app_export
+
+        return run_app_export(args)
+    if args.op == "app" and args.app_op == "create":
+        from .app_create import run as run_app_create
+
+        return run_app_create(args)
     if args.op == "direct":
         import asyncio
 

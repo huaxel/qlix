@@ -32,6 +32,7 @@ from .engine.client import EngineSession
 POLICY_FILE_ENV = "QLIX_POLICY_FILE"
 SUPPORTED_POLICY_VERSION = 1
 
+CREATE = "create"
 READ = "read"
 SCRIPT_SAVE = "script_save"
 RELOAD = "reload"
@@ -57,6 +58,7 @@ _TARGET_KEYS = frozenset(
         "apps",
         "app",
         "capabilities",
+        "create_name",
         "profile",
         "engine_url",
         "cert_dir",
@@ -90,6 +92,7 @@ class PolicyTarget:
     default_app: UUID | None = None
     endpoint: str | None = None
     direct: DirectProfile | None = None
+    create_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -252,7 +255,32 @@ def _parse_target(name: str, raw: object, *, manifest_path: Path | None) -> Poli
         raise PolicyError(f"Policy target {name!r} requires transport 'sso' or 'direct'.")
     capabilities = _capabilities(name, raw.get("capabilities"))
     connection = _connection(name, raw.get("connection"))
-    app_ids, default_app = _apps(name, raw.get("apps"), raw.get("app"))
+    create_name = None
+    app_ids: tuple[UUID, ...]
+    default_app: UUID | None
+    if "create_name" in raw:
+        value = raw["create_name"]
+        if (
+            not isinstance(value, str)
+            or not value
+            or value != value.strip()
+            or len(value) > 160
+            or not value.isprintable()
+        ):
+            raise PolicyError(f"Policy target {name!r} has an invalid create_name.")
+        if (
+            transport != "direct"
+            or capabilities != {CREATE}
+            or raw.get("apps") != []
+            or "app" in raw
+        ):
+            raise PolicyError(
+                "A creation target requires direct transport, only create, and apps = []."
+            )
+        create_name = value
+        app_ids, default_app = (), None
+    else:
+        app_ids, default_app = _apps(name, raw.get("apps"), raw.get("app"))
 
     if transport == "sso":
         if raw.keys() & _INLINE_DIRECT_KEYS or "profile" in raw:
@@ -303,6 +331,7 @@ def _parse_target(name: str, raw: object, *, manifest_path: Path | None) -> Poli
         app_ids=app_ids,
         default_app=default_app,
         direct=direct,
+        create_name=create_name,
     )
 
 
@@ -429,6 +458,25 @@ def _engine_url(name: str, value: object) -> str:
     return text
 
 
+def resolve_creation_target(
+    request: TargetRequest, *, manifest_path: Path
+) -> tuple[Path, PolicyTarget]:
+    """Resolve a blank-app target without granting access to any existing UUID."""
+    path = assert_trusted_policy_location(policy_path(), manifest_path)
+    target = load_policy(path, manifest_path=manifest_path).targets.get(request.name)
+    if target is None or CREATE not in target.capabilities:
+        raise PolicyError("The target does not grant app creation.")
+    if request.app is not None or request.connection != target.connection:
+        raise PolicyError("Creation requires the policy-bound connection and no manifest app UUID.")
+    if target.create_name is None or target.direct is None:
+        raise UnsupportedOperationError("Creation requires a dedicated direct create-only target.")
+    for name in ("root.pem", "client.pem", "client_key.pem"):
+        assert_trusted_policy_location(
+            target.direct.cert_dir / name, manifest_path, label="PEM credential"
+        )
+    return path, target
+
+
 def resolve_target(
     request: TargetRequest,
     *,
@@ -447,6 +495,8 @@ def resolve_target(
             f"Target {request.name!r} requests connection {request.connection!r}, "
             f"but policy binds it to {target.connection!r}."
         )
+    if target.create_name is not None:
+        raise PolicyError("A create-only target cannot open or update an app.")
     if request.app is None:
         if target.default_app is not None:
             app_id = target.default_app

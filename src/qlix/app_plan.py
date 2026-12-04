@@ -7,7 +7,9 @@ import json
 from hashlib import sha256
 from typing import Any
 
+from .app_create import creation_evidence
 from .app_frontend import ReviewError, build_frontend_review
+from .app_reload import require_blank_model
 from .artifacts import durable_json
 from .dsl.compiler import compile_spec_to_dict
 from .dsl.field_audit import collect_fields
@@ -37,7 +39,12 @@ async def _observe(session: EngineSession, doc: Document) -> tuple[str, str | No
 
 
 async def plan_app(
-    target: ResolvedTarget, script: bytes, sheet_source: bytes, baseline: dict[str, Any] | None
+    target: ResolvedTarget,
+    script: bytes,
+    sheet_source: bytes,
+    baseline: dict[str, Any] | None,
+    *,
+    first_reload_from: str | None = None,
 ) -> dict[str, Any]:
     spec = parse_spec(sheet_source.decode("utf-8"))
     compile_spec_to_dict(spec)
@@ -45,13 +52,27 @@ async def plan_app(
     endpoint = direct_endpoint(target)
     app = str(target.app_id)
     binding = {"appId": app, "endpoint": endpoint}
+    first_reload = (
+        creation_evidence(target, first_reload_from) if first_reload_from is not None else None
+    )
+    if first_reload is not None and baseline is not None:
+        raise ReviewError("First reload does not accept a frontend ownership baseline.")
     frontend = None
     missing: list[str] = []
     async with open_direct_session(target, READ) as session:
         doc = await session.open_doc(app)
         observed, timestamp = await _observe(session, doc)
         script_plan = plan_script(script, target.app_id, {**binding, "sha256": observed})
-        if script_plan["status"] == "changed":
+        if first_reload is not None:
+            if script_plan["status"] != "noop" or timestamp is not None:
+                raise ReviewError(
+                    "First reload requires a saved matching script and no prior reload timestamp."
+                )
+            require_blank_model(await doc.get_app_layout(), await doc.get_tables_and_keys())
+            if await _observe(session, doc) != (observed, timestamp):
+                raise ReviewError("The app changed during first-reload review.")
+            status, reload_step, frontend_step = "needs_review", "first_reload", "deferred"
+        elif script_plan["status"] == "changed":
             status, reload_step, frontend_step = "needs_review", "after_script_save", "deferred"
         elif timestamp is None:
             status, reload_step, frontend_step = "blocked", "unverified", "no_reload_marker"
@@ -89,6 +110,7 @@ async def plan_app(
             "sheets": sha256(sheet_source).hexdigest(),
         },
         "observed": {"scriptSha256": observed, "lastReloadTime": timestamp},
+        **({"firstReload": first_reload} if first_reload is not None else {}),
         "phases": {
             "script": script_plan["status"],
             "reload": reload_step,
@@ -115,7 +137,13 @@ def run(args: argparse.Namespace) -> int:
     )
     try:
         report = run_stoppable(
-            plan_app(target, requested.script.read_bytes(), requested.sheets.read_bytes(), baseline)
+            plan_app(
+                target,
+                requested.script.read_bytes(),
+                requested.sheets.read_bytes(),
+                baseline,
+                first_reload_from=args.first_reload_from,
+            )
         )
     except (QlikEngineError, ReviewError, StopRequested) as exc:
         raise ValueError(str(exc)) from exc
