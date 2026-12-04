@@ -10,7 +10,10 @@ QLX-04 contract:
   table with its own identifier.
 * Associations are the Engine's own report (``GetTablesAndKeys.qk``): key
   field names grouped with the tables they link. They are never expanded into
-  pairwise joins.
+  pairwise joins. An association that names a key field a referenced table does
+  not list (possible with synthetic-key metadata) is kept as reported, and the
+  gap is recorded under ``unknowns``. Member ``fieldIds`` reference only
+  inventory entries; unlisted names appear separately in ``unlistedKeyFields``.
 * Nothing is inferred. Key classification is reported verbatim
   (``qKeyType``); field data types, verified business keys, association
   cardinality, and join direction are reported as ``"unknown"`` and explained
@@ -24,7 +27,7 @@ Stable JSON shape (``schemaVersion`` 1)::
       "schemaVersion": 1,
       "kind": "qlix.model",
       "app": {"id", "title", "lastReloadTime", "hasData", "readOnly",
-              "isSessionApp", "usage"},
+              "isSessionApp", "openedWithoutData", "usage"},
       "scope": {"transport", "connection", "writes", "rowData",
                 "engineMethods",
                 "visibility": {"published", "publishTime", "source"},
@@ -38,7 +41,8 @@ Stable JSON shape (``schemaVersion`` 1)::
                                                  "tags"}]}]}],
       "associations": [{"id", "keyFields", "tables", "source", "cardinality",
                         "direction",
-                        "members": [{"table", "tableId", "fieldIds"}]}],
+                        "members": [{"table", "tableId", "fieldIds",
+                                     "unlistedKeyFields"}]}],
       "unknowns": [{"topic", "reason"}]
     }
 
@@ -89,6 +93,10 @@ _SECTION_ACCESS_REASON = (
 _MODEL_REDUCTION_REASON = (
     "Section access is configured; whether this identity observes a reduced model is "
     "not established by this metadata call."
+)
+_ASSOCIATION_MEMBERSHIP_REASON = (
+    "At least one reported association names a key field that a referenced table does "
+    "not list; the association is reported unchanged rather than corrected or dropped."
 )
 
 
@@ -256,9 +264,17 @@ def _build_table(raw: object, index: int) -> dict[str, Any]:
 
 def _build_associations(
     raw_associations: list[object], table_fields: dict[str, set[str]]
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool]:
+    """Normalize the Engine's key-field report; flag uncorroborated membership.
+
+    A reported association is kept exactly as the Engine grouped it, even when a
+    referenced table does not list one of the key fields (synthetic-key metadata
+    can shape the report that way). Such a gap is returned to the caller so the
+    output can record it as an explicit unknown instead of refusing the model.
+    """
     associations: list[dict[str, Any]] = []
     seen: set[str] = set()
+    membership_gaps = False
     for index, raw in enumerate(raw_associations):
         context = f"GetTablesAndKeys.qk[{index}]"
         body = _object(raw, context)
@@ -268,25 +284,32 @@ def _build_associations(
             raise QlikEngineError(f"{context}.qKeyFields repeats a field name.")
         if len(set(tables)) != len(tables):
             raise QlikEngineError(f"{context}.qTables repeats a table name.")
-        for table in tables:
+        ordered_tables = sorted(tables, key=_sort_key)
+        members = []
+        for table in ordered_tables:
             reported_fields = table_fields.get(table)
             if reported_fields is None:
                 raise QlikEngineError(
                     f"{context} references table {table!r}, which the table inventory "
                     "does not report."
                 )
-            missing = [name for name in key_fields if name not in reported_fields]
-            if missing:
-                raise QlikEngineError(
-                    f"{context} reports key field(s) {missing} for table {table!r}, "
-                    "but that table does not list them."
-                )
+            unlisted = [name for name in key_fields if name not in reported_fields]
+            membership_gaps |= bool(unlisted)
+            members.append(
+                {
+                    "table": table,
+                    "tableId": _table_id(table),
+                    "fieldIds": [
+                        _field_id(table, name) for name in key_fields if name in reported_fields
+                    ],
+                    "unlistedKeyFields": unlisted,
+                }
+            )
         canonical = sorted(key_fields, key=_sort_key)
         association_id = "association:" + "/".join(_escape(name) for name in canonical)
         if association_id in seen:
             raise QlikEngineError(f"{context} repeats the association for key fields {key_fields}.")
         seen.add(association_id)
-        ordered_tables = sorted(tables, key=_sort_key)
         associations.append(
             {
                 "id": association_id,
@@ -295,18 +318,11 @@ def _build_associations(
                 "source": "GetTablesAndKeys.qk",
                 "cardinality": "unknown",
                 "direction": "unknown",
-                "members": [
-                    {
-                        "table": table,
-                        "tableId": _table_id(table),
-                        "fieldIds": [_field_id(table, name) for name in key_fields],
-                    }
-                    for table in ordered_tables
-                ],
+                "members": members,
             }
         )
     associations.sort(key=lambda item: item["id"])
-    return associations
+    return associations, membership_gaps
 
 
 def _app_identity(
@@ -323,6 +339,7 @@ def _app_identity(
         "hasData": _optional_bool(layout, "qHasData", layout_context),
         "readOnly": _optional_bool(layout, "qReadOnly", layout_context),
         "isSessionApp": _optional_bool(layout, "qIsSessionApp", layout_context),
+        "openedWithoutData": _optional_bool(layout, "qIsOpenedWithoutData", layout_context),
         "usage": usage,
     }
 
@@ -372,7 +389,12 @@ def _scope(
     }
 
 
-def _unknowns(scope: dict[str, Any], *, associations_reported: bool) -> list[dict[str, str]]:
+def _unknowns(
+    scope: dict[str, Any],
+    *,
+    associations_reported: bool,
+    association_membership_gaps: bool,
+) -> list[dict[str, str]]:
     topics = {
         "association.cardinality": _CARDINALITY_REASON,
         "association.direction": _DIRECTION_REASON,
@@ -381,6 +403,8 @@ def _unknowns(scope: dict[str, Any], *, associations_reported: bool) -> list[dic
     }
     if not associations_reported:
         topics["associations.reported"] = _ASSOCIATIONS_REASON
+    if association_membership_gaps:
+        topics["association.membership"] = _ASSOCIATION_MEMBERSHIP_REASON
     visibility = scope["visibility"]
     if visibility["published"] is None:
         topics["app.visibility"] = _VISIBILITY_REASON
@@ -426,7 +450,7 @@ def build_model(
         raw_associations = []
     if not isinstance(raw_associations, list):
         raise QlikEngineError("GetTablesAndKeys.qk is not an association list.")
-    associations = _build_associations(raw_associations, table_fields)
+    associations, membership_gaps = _build_associations(raw_associations, table_fields)
 
     scope = _scope(transport, connection, layout_body, properties_body)
     return {
@@ -436,7 +460,11 @@ def build_model(
         "scope": scope,
         "tables": tables,
         "associations": associations,
-        "unknowns": _unknowns(scope, associations_reported=associations_reported),
+        "unknowns": _unknowns(
+            scope,
+            associations_reported=associations_reported,
+            association_membership_gaps=membership_gaps,
+        ),
     }
 
 

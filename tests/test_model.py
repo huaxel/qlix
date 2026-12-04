@@ -21,6 +21,7 @@ def layout(**overrides: Any) -> dict[str, Any]:
         "qHasData": True,
         "qReadOnly": False,
         "qIsSessionApp": False,
+        "qIsOpenedWithoutData": False,
         "qUsage": "ANALYTICS",
         **overrides,
     }
@@ -106,6 +107,7 @@ def test_preserves_table_membership_and_reported_associations() -> None:
         "hasData": True,
         "readOnly": False,
         "isSessionApp": False,
+        "openedWithoutData": False,
         "usage": "ANALYTICS",
     }
     assert model["scope"]["transport"] == "broker"
@@ -152,11 +154,13 @@ def test_preserves_table_membership_and_reported_associations() -> None:
                     "table": "Customers",
                     "tableId": "table:Customers",
                     "fieldIds": ["field:Customers/CustomerID"],
+                    "unlistedKeyFields": [],
                 },
                 {
                     "table": "Orders",
                     "tableId": "table:Orders",
                     "fieldIds": ["field:Orders/CustomerID"],
+                    "unlistedKeyFields": [],
                 },
             ],
         }
@@ -183,8 +187,18 @@ def test_composite_association_stays_one_group() -> None:
     assert association["tables"] == ["A", "B"]
     assert association["id"] == "association:K1/K2"
     assert association["members"] == [
-        {"table": "A", "tableId": "table:A", "fieldIds": ["field:A/K2", "field:A/K1"]},
-        {"table": "B", "tableId": "table:B", "fieldIds": ["field:B/K2", "field:B/K1"]},
+        {
+            "table": "A",
+            "tableId": "table:A",
+            "fieldIds": ["field:A/K2", "field:A/K1"],
+            "unlistedKeyFields": [],
+        },
+        {
+            "table": "B",
+            "tableId": "table:B",
+            "fieldIds": ["field:B/K2", "field:B/K1"],
+            "unlistedKeyFields": [],
+        },
     ]
 
 
@@ -371,13 +385,6 @@ def test_unknowns_are_sorted_and_explain_their_topic() -> None:
             "does not report",
         ),
         (
-            inventory(
-                [table("T", [field("F")])],
-                [{"qKeyFields": ["G"], "qTables": ["T"]}],
-            ),
-            "does not list them",
-        ),
-        (
             inventory([table("T", [field("F")])], [{"qKeyFields": [], "qTables": ["T"]}]),
             "qKeyFields is not a non-empty list",
         ),
@@ -504,3 +511,133 @@ def test_null_property_does_not_erase_reported_visibility() -> None:
         "publishTime": None,
         "source": "GetAppLayout",
     }
+
+
+def test_reported_unpublished_state_is_not_an_unknown() -> None:
+    model = build(app_layout=layout(published=False))
+    assert model["scope"]["visibility"] == {
+        "published": False,
+        "publishTime": None,
+        "source": "GetAppLayout",
+    }
+    assert "app.visibility" not in topics(model)
+
+
+def test_empty_reported_association_list_is_established() -> None:
+    model = build(inventory([table("T", [field("F")])], []))
+    assert model["associations"] == []
+    assert "associations.reported" not in topics(model)
+
+
+def test_uncorroborated_association_membership_is_reported_not_refused() -> None:
+    # Synthetic-key metadata can name a key field that a referenced table does not
+    # list; the association is kept as reported and the gap is explicit.
+    tables_and_keys = inventory(
+        [table("Syn", [field("$Syn")]), table("Src", [field("Other")])],
+        [{"qKeyFields": ["$Syn"], "qTables": ["Syn", "Src"]}],
+    )
+    model = build(tables_and_keys)
+    assert model["associations"][0]["keyFields"] == ["$Syn"]
+    assert model["associations"][0]["tables"] == ["Src", "Syn"]
+    assert model["associations"][0]["members"] == [
+        {"table": "Src", "tableId": "table:Src", "fieldIds": [], "unlistedKeyFields": ["$Syn"]},
+        {
+            "table": "Syn",
+            "tableId": "table:Syn",
+            "fieldIds": ["field:Syn/$Syn"],
+            "unlistedKeyFields": [],
+        },
+    ]
+    assert "association.membership" in topics(model)
+
+
+def test_json_contract_key_sets_are_stable() -> None:
+    model = build()
+    assert set(model) == {
+        "schemaVersion",
+        "kind",
+        "app",
+        "scope",
+        "tables",
+        "associations",
+        "unknowns",
+    }
+    assert set(model["app"]) == {
+        "id",
+        "title",
+        "lastReloadTime",
+        "hasData",
+        "readOnly",
+        "isSessionApp",
+        "openedWithoutData",
+        "usage",
+    }
+    assert set(model["scope"]) == {
+        "transport",
+        "connection",
+        "writes",
+        "rowData",
+        "engineMethods",
+        "visibility",
+        "sectionAccess",
+    }
+    assert set(model["scope"]["visibility"]) == {"published", "publishTime", "source"}
+    assert set(model["scope"]["sectionAccess"]) == {"configured", "reducedBySectionAccess"}
+    assert set(model["tables"][0]) == {
+        "id",
+        "name",
+        "isSynthetic",
+        "isLoose",
+        "isDirectDiscovery",
+        "rowCount",
+        "comment",
+        "tags",
+        "fields",
+    }
+    assert set(model["tables"][0]["fields"][0]) == {
+        "id",
+        "name",
+        "originalFields",
+        "present",
+        "isSynthetic",
+        "isFieldOnTheFly",
+        "keyType",
+        "comment",
+        "tags",
+        "readableName",
+        "dataType",
+        "derivedFields",
+    }
+    assert set(model["associations"][0]) == {
+        "id",
+        "keyFields",
+        "tables",
+        "source",
+        "cardinality",
+        "direction",
+        "members",
+    }
+    assert set(model["associations"][0]["members"][0]) == {
+        "table",
+        "tableId",
+        "fieldIds",
+        "unlistedKeyFields",
+    }
+    assert set(model["unknowns"][0]) == {"topic", "reason"}
+
+
+def test_empty_app_model_is_valid_and_serializable() -> None:
+    model = build(
+        inventory([], []),
+        app_layout=layout(qHasData=False),
+    )
+    assert model["tables"] == []
+    assert model["associations"] == []
+    assert model["app"]["hasData"] is False
+    assert "associations.reported" not in topics(model)
+    assert json.loads(json.dumps(model)) == model
+
+
+def test_model_json_round_trips_without_loss() -> None:
+    model = build()
+    assert json.loads(json.dumps(model, ensure_ascii=False)) == model
