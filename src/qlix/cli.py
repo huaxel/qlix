@@ -14,7 +14,7 @@ from typing import Any
 from uuid import UUID
 
 from . import broker
-from .exit_codes import EXIT_ERROR
+from .exit_codes import EXIT_CHECK_FAILED, EXIT_ERROR
 from .inventory_cli import (
     INVENTORY_HELP,
     add_app_selector,
@@ -569,6 +569,8 @@ def _run(args: argparse.Namespace) -> Any:
         directory.mkdir(mode=0o700)
         write_private_json(directory / "app.json", result["snapshot"])
         write_private_json(directory / "library.json", result["library"])
+        # Full Engine inventory, for repair tools that compare against live state.
+        write_private_json(directory / "state.json", result["state"])
         return {"appId": str(args.app), "outputDir": str(directory)}
     return broker.run_command(args)
 
@@ -630,6 +632,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
         if args.op == "dsl" and args.dsl_op == "ui-run" and result["passed"] is not True:
             return 1
+        if args.op == "dsl" and args.dsl_op == "plan" and result["status"] == "conflicts":
+            return EXIT_CHECK_FAILED
         if (
             (args.op == "script" and args.script_op == "check")
             or (args.op == "dsl" and args.dsl_op in {"validate-fields", "validate-expressions"})
