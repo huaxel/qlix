@@ -7,7 +7,7 @@ verify after it, and require operator recovery if any step fails.
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Protocol
 
 from .compiler import compile_spec
@@ -849,6 +849,7 @@ async def apply_frontend(
     checkpoint: Callable[[dict[str, Any]], None],
     baseline: dict[str, Any] | None = None,
     library_snapshot: dict[str, Any] | None = None,
+    before_save: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Apply ONLY a regenerated conflict-free plan explicitly confirmed by its hash.
 
@@ -934,6 +935,8 @@ async def apply_frontend(
         if canonical_json(pre_save) != canonical_json(state):
             _raise_state_drift("Live state changed immediately before save.", state, pre_save)
         if record["attempts"]:
+            if before_save is not None:
+                await before_save()
             await doc.do_save()
             record["saved"] = True
         post = await capture_live(doc)

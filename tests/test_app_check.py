@@ -488,9 +488,7 @@ def test_live_preflight_refuses_an_inconsistent_broker_reply(
     assert "another app identity" in json.loads(err)["error"]
 
 
-def test_live_preflight_refuses_a_write_capability_before_any_broker_call(
-    project, capsys, monkeypatch, tmp_path
-):
+def test_live_preflight_stays_read_only_with_a_write_grant(project, capsys, monkeypatch, tmp_path):
     root, manifest = project
     policy = sso_policy(
         tmp_path,
@@ -508,10 +506,10 @@ capabilities = ["read", "frontend_apply"]
     fake = FakeBroker(reply=preflight_reply())
     monkeypatch.setattr(broker, "ask", fake)
     code, out, err = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
-    assert code == 1
-    assert out == ""
-    assert "read-only release implements only" in json.loads(err)["error"]
-    assert fake.calls == []
+    assert code == 0
+    assert err == ""
+    assert json.loads(out)["target"]["capabilities"] == ["frontend_apply", "read"]
+    assert [request["op"] for request in fake.calls] == ["status", "preflight_app"]
 
 
 def test_live_preflight_refuses_an_unknown_policy_target(project, capsys, monkeypatch, tmp_path):

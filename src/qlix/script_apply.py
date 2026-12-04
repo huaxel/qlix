@@ -17,9 +17,16 @@ from . import broker
 from .artifacts import durable_bytes, durable_json
 from .checks import check_script
 from .dsl.planner import PlanningError, canonical_json, load_plan_json
-from .engine.client import EngineSession, QlikSessionLimitError, browser_page, engine_session
+from .engine.client import (
+    EngineSession,
+    QlikEngineError,
+    QlikSessionLimitError,
+    browser_page,
+    engine_session,
+)
 from .engine.load_script import get_script, save_script, set_script
-from .script_plan import plan_script
+from .policy import SCRIPT_SAVE, ResolvedTarget, direct_endpoint, open_direct_session
+from .script_plan import plan_script, resolve_script_target
 from .stoppable import StopRequested, run_stoppable
 
 
@@ -52,6 +59,25 @@ async def _apply(candidate: bytes, plan: dict[str, Any], directory: Path) -> dic
         return await apply_with_sessions(
             candidate, plan, directory, lambda: engine_session(target, app)
         )
+
+
+async def _apply_direct(
+    candidate: bytes, plan: dict[str, Any], directory: Path, target: ResolvedTarget
+) -> dict[str, Any]:
+    target.require_operation(SCRIPT_SAVE)
+    endpoint = direct_endpoint(target)
+    if plan["target"] != {"endpoint": endpoint, "appId": str(target.app_id)}:
+        raise ValueError("Reviewed script plan does not match the direct endpoint and app.")
+    lease = broker.lock_endpoint(endpoint)
+    try:
+        return await apply_with_sessions(
+            candidate, plan, directory, lambda: open_direct_session(target, SCRIPT_SAVE)
+        )
+    except QlikSessionLimitError:
+        broker.note_session_limit(endpoint)
+        raise
+    finally:
+        os.close(lease)
 
 
 def prepare_brokered_script(
@@ -87,7 +113,7 @@ async def apply_with_sessions(
         durable_json(journal, {**record, "stage": stage}, replace=journal.exists())
 
     if plan["status"] == "changed":
-        # Anchor the proxy route, but don't open the persistent app in this session.
+        # Use the reviewed route, but don't open the persistent app in this session.
         async with session_context() as session:
             syntax = await check_script(session, script)
             if syntax.get("valid") is not True or syntax.get("scriptSha256") != desired:
@@ -132,8 +158,20 @@ def run(args: argparse.Namespace) -> int:
             return 0
         if args.confirm_plan != plan["planHash"]:
             raise ValueError("Live apply requires the exact reviewed plan hash.")
-        if not args.base_url or broker.endpoint(args.base_url) != plan["target"]["endpoint"]:
-            raise ValueError("Live apply requires --base-url matching the reviewed endpoint.")
+        target = None
+        if args.target is not None:
+            if args.base_url is not None or args.connection is not None:
+                raise ValueError("--target cannot be combined with --base-url or --connection.")
+            target = resolve_script_target(
+                args.target, args.qlikfile or Path("Qlikfile.toml"), args.file, SCRIPT_SAVE
+            )
+            if plan["target"] != {"endpoint": direct_endpoint(target), "appId": str(target.app_id)}:
+                raise ValueError("Reviewed script plan does not match the direct endpoint and app.")
+        else:
+            if args.qlikfile is not None:
+                raise ValueError("--qlikfile requires --target.")
+            if not args.base_url or broker.endpoint(args.base_url) != plan["target"]["endpoint"]:
+                raise ValueError("Live apply requires --base-url matching the reviewed endpoint.")
         if args.artifacts_dir is None:
             raise ValueError("Live apply requires --artifacts-dir for private recovery files.")
         parent = args.artifacts_dir.resolve(strict=True)
@@ -158,12 +196,16 @@ def run(args: argparse.Namespace) -> int:
             )
         else:
             durable_json(directory / "reviewed-plan.json", plan)
-            result = run_stoppable(_apply(candidate, plan, directory))
+            result = run_stoppable(
+                _apply_direct(candidate, plan, directory, target)
+                if target is not None
+                else _apply(candidate, plan, directory)
+            )
         print(json.dumps({**result, "artifacts": str(directory)}, indent=2))
         return 0
     except QlikSessionLimitError:
         error = "Engine refused the session; endpoint cooldown started."
-    except (PlanningError, ValueError, OSError, StopRequested) as exc:
+    except (PlanningError, ValueError, OSError, QlikEngineError, StopRequested) as exc:
         error = str(exc)
     except (Exception, KeyboardInterrupt) as exc:
         error = f"Script apply stopped ({type(exc).__name__})."

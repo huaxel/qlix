@@ -1,0 +1,185 @@
+"""Reload one explicitly authorized app, independently of script or sheet edits."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import uuid
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+from . import broker
+from .artifacts import durable_json
+from .dsl.compiler import compile_spec_to_dict
+from .dsl.field_audit import collect_fields
+from .dsl.planner import load_plan_json
+from .dsl.spec import parse_spec
+from .engine.client import Document, EngineSession, QlikSessionLimitError
+from .engine.load_script import get_script, save_script
+from .engine.reload import ReloadRejectedError, ReloadUncertainError, reload_open_document
+from .exit_codes import EXIT_CHECK_FAILED, EXIT_ERROR, EXIT_OK
+from .manifest import load_manifest
+from .policy import (
+    RELOAD,
+    ResolvedTarget,
+    TargetRequest,
+    direct_endpoint,
+    open_direct_session,
+    resolve_target,
+)
+from .script_apply import verify_review
+from .stoppable import run_stoppable
+
+
+class ReloadCheckError(ValueError):
+    """The target or model did not match the reviewed constraints."""
+
+
+async def _check_script(session: EngineSession, document: Document, expected: str) -> None:
+    actual = sha256((await get_script(session, document.handle)).encode("utf-8")).hexdigest()
+    if actual != expected:
+        raise ReloadCheckError("The app script no longer matches the reviewed digest.")
+
+
+async def _check_fields(document: Document, fields: tuple[str, ...]) -> None:
+    missing = 0
+    for field in fields:
+        if not await document.field_exists(field):
+            missing += 1
+    if missing:
+        raise ReloadCheckError(f"The model is missing {missing} required field(s).")
+
+
+async def _reload_time(document: Document) -> str:
+    value = (await document.get_app_layout()).get("qLastReloadTime")
+    if not isinstance(value, str) or not value:
+        raise ReloadCheckError("Engine did not report the last reload time.")
+    return value
+
+
+async def _execute(
+    target: ResolvedTarget,
+    plan: dict[str, Any],
+    fields: tuple[str, ...],
+    directory: Path,
+    *,
+    expected_before: str | None = None,
+) -> dict[str, Any]:
+    target.require_operation(RELOAD)
+    endpoint = direct_endpoint(target)
+    app = str(target.app_id)
+    binding = {"endpoint": endpoint, "appId": app}
+    if plan["target"] != binding:
+        raise ReloadCheckError("The reviewed plan does not match the reload endpoint and app.")
+    expected = plan["candidateScriptSha256"]
+    record = {"target": binding, "planHash": plan["planHash"], "scriptSha256": expected}
+    journal = directory / "journal.json"
+
+    def checkpoint(stage: str) -> None:
+        durable_json(journal, {**record, "stage": stage}, replace=journal.exists())
+
+    lease = broker.lock_endpoint(endpoint)
+    try:
+        async with open_direct_session(target, RELOAD) as session:
+            document = await session.open_doc(app)
+            before = await _reload_time(document)
+            if expected_before is not None and before != expected_before:
+                raise ReloadCheckError("The app was reloaded after review; no reload attempted.")
+            await _check_script(session, document, expected)
+            checkpoint("reload_attempted")
+            await reload_open_document(session, document.handle)
+            checkpoint("reload_acknowledged")
+            await _check_fields(document, fields)
+            after = await _reload_time(document)
+            if after == before:
+                raise ReloadCheckError("Reload time did not advance; no save attempted.")
+            checkpoint("save_attempted")
+            await _check_script(session, document, expected)
+            await save_script(session, document.handle)
+            checkpoint("save_acknowledged")
+        async with open_direct_session(target, RELOAD) as session:
+            document = await session.open_doc(app)
+            await _check_script(session, document, expected)
+            if await _reload_time(document) != after:
+                raise ReloadCheckError("Reopened app did not report the saved reload time.")
+            await _check_fields(document, fields)
+        record["lastReloadTime"] = after
+        checkpoint("verified")
+    except QlikSessionLimitError:
+        broker.note_session_limit(endpoint)
+        raise
+    finally:
+        os.close(lease)
+    return {
+        **record,
+        "status": "verified",
+        "checkedFields": len(fields),
+        "reloaded": True,
+        "saved": True,
+    }
+
+
+def run(args: argparse.Namespace) -> int:
+    directory: Path | None = None
+    try:
+        manifest = load_manifest(args.manifest)
+        requested = manifest.targets.get(args.target)
+        if requested is None:
+            raise ValueError(f"Qlikfile has no target {args.target!r}.")
+        plan = verify_review(requested.script.read_bytes(), load_plan_json(args.review_plan))
+        if plan["status"] != "noop" or args.confirm_plan != plan["planHash"]:
+            raise ReloadCheckError(
+                "Reload requires the exact hash of a reviewed no-op script plan."
+            )
+        target = resolve_target(
+            TargetRequest(requested.name, requested.connection, requested.app),
+            manifest_path=args.manifest,
+            operation=RELOAD,
+        )
+        if plan["target"] != {"endpoint": direct_endpoint(target), "appId": str(target.app_id)}:
+            raise ReloadCheckError("The reviewed plan does not match the reload endpoint and app.")
+        spec = parse_spec(requested.sheets.read_text(encoding="utf-8"))
+        compile_spec_to_dict(spec)
+        fields = tuple(sorted({use.name for use in collect_fields(spec)}))
+        parent = args.artifacts_dir.resolve(strict=True)
+        path = parent / uuid.uuid4().hex
+        path.mkdir(mode=0o700)
+        directory = path
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        durable_json(directory / "reviewed-plan.json", plan)
+        report = run_stoppable(_execute(target, plan, fields, directory))
+        print(json.dumps({**report, "artifacts": str(directory)}, indent=2))
+        return EXIT_OK
+    except ReloadCheckError as exc:
+        code, error = EXIT_CHECK_FAILED, str(exc)
+    except (Exception, KeyboardInterrupt) as exc:
+        code = EXIT_ERROR
+        error = (
+            str(exc)
+            if isinstance(exc, (ValueError, OSError, ReloadRejectedError, ReloadUncertainError))
+            else f"Reload stopped ({type(exc).__name__})."
+        )
+    print(
+        json.dumps(
+            {
+                "error": error,
+                **(
+                    {
+                        "artifacts": str(directory),
+                        "recovery": "Inspect the journal and live state before retrying; no rollback.",
+                    }
+                    if directory is not None
+                    else {}
+                ),
+            }
+        ),
+        file=sys.stderr,
+    )
+    return code

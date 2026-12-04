@@ -103,8 +103,13 @@ def _parser() -> argparse.ArgumentParser:
         "plan", help="compare candidate to live script without writing"
     )
     script_plan.add_argument("file", type=Path)
-    script_plan.add_argument("--app", type=UUID, required=True)
-    script_plan.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
+    script_target = script_plan.add_mutually_exclusive_group(required=True)
+    script_target.add_argument("--app", type=UUID, help="app UUID for broker planning")
+    script_target.add_argument("--target", help="policy-bound direct Qlikfile target")
+    script_plan.add_argument(
+        "--qlikfile", type=Path, help="manifest for --target (default: Qlikfile.toml)"
+    )
+    script_plan.add_argument("--connection", help="SSO broker connection (with --app)")
     script_plan.add_argument("--output", type=Path, required=True)
     script_apply = script_ops.add_parser(
         "apply", help="preview or explicitly save a reviewed script"
@@ -120,6 +125,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     script_apply.add_argument("--artifacts-dir", type=Path, help="existing recovery directory")
     script_apply.add_argument("--connection", help="reuse an explicitly script-enabled broker")
+    script_apply.add_argument("--target", help="policy-bound direct Qlikfile target for live apply")
+    script_apply.add_argument(
+        "--qlikfile", type=Path, help="manifest for --target (default: Qlikfile.toml)"
+    )
     script_check = script_ops.add_parser("check", help="syntax check in a transient app")
     script_check.add_argument("file", type=Path)
     script_check.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
@@ -177,7 +186,7 @@ def _parser() -> argparse.ArgumentParser:
     manifest.add_argument("--output", type=Path, required=True)
 
     app = commands.add_parser(
-        "app", help="validate a tracked Qlikfile and preflight a target without writes"
+        "app", help="check or perform an explicitly authorized operation on a Qlikfile target"
     )
     app_ops = app.add_subparsers(dest="app_op", required=True)
     app_check = app_ops.add_parser(
@@ -188,6 +197,47 @@ def _parser() -> argparse.ArgumentParser:
         "--target",
         help="Qlikfile target to preflight live through trusted policy (needs no writes)",
     )
+    app_plan = app_ops.add_parser("plan", help="make one read-only plan for QVS and sheets")
+    app_plan.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
+    app_plan.add_argument("--target", required=True)
+    app_plan.add_argument("--output", type=Path, required=True, help="new private review artifact")
+    app_plan.add_argument(
+        "--baseline", type=Path, help="previous verified frontend ownership baseline"
+    )
+    app_apply = app_ops.add_parser("apply", help="execute one reviewed Qlikfile deployment phase")
+    app_apply.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
+    app_apply.add_argument("--target", required=True)
+    app_apply.add_argument("--phase", required=True, choices=("script", "reload", "frontend"))
+    app_apply.add_argument("--review-plan", type=Path, required=True)
+    app_apply.add_argument("--confirm-plan", required=True, help="exact combined app plan hash")
+    app_apply.add_argument(
+        "--run-dir", type=Path, required=True, help="existing private run directory"
+    )
+    app_reload = app_ops.add_parser(
+        "reload", help="reload and save an explicitly authorized PEM target"
+    )
+    app_reload.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
+    app_reload.add_argument("--target", required=True)
+    app_reload.add_argument(
+        "--review-plan", type=Path, required=True, help="fresh no-op script plan"
+    )
+    app_reload.add_argument("--confirm-plan", required=True, help="exact no-op script plan hash")
+    app_reload.add_argument("--artifacts-dir", type=Path, required=True)
+    for name in ("frontend-plan", "frontend-apply"):
+        frontend = app_ops.add_parser(
+            name, help="review or apply sheets on a policy-bound PEM target"
+        )
+        frontend.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
+        frontend.add_argument("--target", required=True)
+        if name == "frontend-plan":
+            frontend.add_argument("--output", type=Path, required=True)
+            frontend.add_argument("--baseline", type=Path)
+        else:
+            frontend.add_argument("--review-plan", type=Path, required=True)
+            frontend.add_argument(
+                "--confirm-plan", required=True, help="exact reviewed envelope hash"
+            )
+            frontend.add_argument("--artifacts-dir", type=Path, required=True)
     return parser
 
 
@@ -400,14 +450,37 @@ def _run(args: argparse.Namespace) -> Any:
 
             return write_diff(args.before, args.candidate, args.output)
         if args.script_op == "plan":
+            import asyncio
+
             from .artifacts import durable_json
-            from .script_plan import plan_script
+            from .engine.client import QlikEngineError
+            from .policy import READ
+            from .script_plan import direct_plan_basis, plan_script, resolve_script_target
 
             if args.output.exists() or args.output.is_symlink():
                 raise FileExistsError(f"Artifact already exists: {args.output}")
             candidate = args.file.read_bytes()
-            observed = broker.ask(args.connection, op="script_plan_basis", app=str(args.app))
-            plan = plan_script(candidate, args.app, observed)
+            if args.target is not None:
+                if args.connection is not None:
+                    raise ValueError("Use either --target or --connection, not both.")
+                target = resolve_script_target(
+                    args.target, args.qlikfile or Path("Qlikfile.toml"), args.file, READ
+                )
+                try:
+                    observed = asyncio.run(direct_plan_basis(target))
+                except QlikEngineError as exc:
+                    raise ValueError(str(exc)) from exc
+                app = target.app_id
+            else:
+                if args.qlikfile is not None:
+                    raise ValueError("--qlikfile requires --target.")
+                observed = broker.ask(
+                    args.connection or os.getenv("QLIK_CONNECTION") or "default",
+                    op="script_plan_basis",
+                    app=str(args.app),
+                )
+                app = args.app
+            plan = plan_script(candidate, app, observed)
             durable_json(args.output, plan)
             return {
                 "status": plan["status"],
@@ -464,6 +537,22 @@ def main(argv: list[str] | None = None) -> int:
             from .appcheck import run as run_app_check
 
             return run_app_check(args)
+        if args.op == "app" and args.app_op == "plan":
+            from .app_plan import run as run_app_plan
+
+            return run_app_plan(args)
+        if args.op == "app" and args.app_op == "apply":
+            from .app_apply import run as run_app_apply
+
+            return run_app_apply(args)
+        if args.op == "app" and args.app_op == "reload":
+            from .app_reload import run as run_app_reload
+
+            return run_app_reload(args)
+        if args.op == "app" and args.app_op in {"frontend-plan", "frontend-apply"}:
+            from .app_frontend import run as run_app_frontend
+
+            return run_app_frontend(args)
         if args.op == "script" and args.script_op == "apply":
             from .script_apply import run as run_script_apply
 

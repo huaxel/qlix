@@ -212,7 +212,7 @@ The driver is executable local code, not a downloaded manifest dependency. It ex
 
 `dsl apply` defaults to an offline rehearsal against the exact reviewed plan. Only `--apply --confirm-plan HASH --base-url URL --artifacts-dir DIR` enables persistent writes. The endpoint must be the one reviewed by the operator: the plan binds the app ID, not the server. Without `--connection`, live apply opens its own browser session and requires the endpoint lease to be free. With `--connection NAME`, it reuses a broker explicitly enabled for frontend writes to that app. Coordinate with other users before ending a shared connection; do not run duplicate sign-ins or concurrent writers. The runtime checks for live drift, journals before mutation, saves and verifies, and writes a new ownership baseline; it does not provide automatic rollback. Start on a disposable app.
 
-Direct certificate/API-key transports and administrative QRS lifecycle commands are not implemented outside the read-only `qlix direct` mode described above. The Python-only `qlix.engine.reload.reload_open_document` configures and monitors a full reload on a caller-owned, dedicated Engine session; it does not save, cancel, or retry. It requires positive Engine success, terminal progress, and no reported reload or indexing errors. Qlik documents that `GetProgress(0)` provides reduced information, so missing terminal evidence fails closed. A reload can already have written shared outputs even if no app save occurs. The caller must handle authorization, backups, domain checks, recovery, and saving. The existing transient-only monitor remains separate and can request cancellation of its owned temporary reload.
+The legacy `dsl apply` command uses browser authentication. For policy-scoped PEM apply, use the target-aware workflow below. API-key transports and administrative QRS lifecycle commands are not implemented. The Python-only `qlix.engine.reload.reload_open_document` configures and monitors a full reload on a caller-owned, dedicated Engine session; it does not save, cancel, or retry. It requires positive Engine success, terminal progress, and no reported reload or indexing errors. Qlik documents that `GetProgress(0)` provides reduced information, so missing terminal evidence fails closed. A reload can already have written shared outputs even if no app save occurs. The caller must handle authorization, backups, domain checks, recovery, and saving. The existing transient-only monitor remains separate and can request cancellation of its owned temporary reload.
 
 ## Targets, policy, and read-only preflight
 
@@ -229,12 +229,12 @@ sheets = "bi-as-code.yaml"
 
 `qlix app check Qlikfile.toml` validates every target offline and needs no credentials: files must exist inside the Qlikfile directory, the sheet YAML must compile, and each tracked digest is reported. It deliberately does not claim Qlik script syntax, reload, or render acceptance.
 
-`qlix app check Qlikfile.toml --target smoke` adds a live, read-only preflight. A trusted policy must first resolve the target: transport, endpoint, app UUID scope, and capabilities. The command refuses before connecting when the target is unknown, the requested connection or app is outside its scope, a capability is not implemented, or the policy could be granted by the checkout.
+`qlix app check Qlikfile.toml --target smoke` adds a live, read-only preflight. A trusted policy must first resolve the target: transport, endpoint, app UUID scope, and capabilities. The command refuses before connecting when the target is unknown, the requested connection or app is outside its scope, the read operation is not granted or supported, or the policy could be granted by the checkout.
 
 - Policy lives in `$XDG_CONFIG_HOME/qlix/policy.toml`, or at the absolute path in `QLIX_POLICY_FILE` for CI. A policy inside the Qlikfile's directory or Git worktree is refused.
 - SSO targets name an existing broker connection and its exact endpoint. The receiving broker re-checks that endpoint before opening an Engine session, so a reconnect between requests cannot redirect the check.
 - Direct targets name a `[direct.NAME]` profile or carry inline `engine_url`/`cert_dir`/`user_directory`/`user_id`/`connect_ip` settings.
-- This release implements only the `read` capability. Write capabilities (`script_save`, `reload`, `frontend_apply`, `create`) are recognised and refused. The command never saves, reloads, or otherwise mutates the app; policy restricts `qlix`, not the credential.
+- Target-aware adapters implement `read`; the direct adapter also implements the guarded `script_save`, `reload`, and `frontend_apply` workflows below. Grants are independent of adapter support. Start with `read` and grant additional operations only where intended. `app check` never saves, reloads, or otherwise mutates the app. Transport identifies how to connect, not what an identity may do: trusted policy limits `qlix`, and Qlik enforces its own permissions. The [backlog](BACKLOG.md#architectural-principles) describes how guarded writes will extend this boundary.
 
 See [the example manifest](examples/Qlikfile.toml) and [example policy](examples/policy.example.toml).
 
@@ -246,6 +246,69 @@ The JSON report separates three buckets. Read them instead of inferring from the
 
 Exit codes are locked for target-aware commands: `0` no definite failure or no-op, `2` check failure or drift, `1` runtime, policy, or usage error. `0` with `status: not_verified` means nothing failed but a reload or review is still required; a report is only `passed` when every bucket is empty. Out-of-scope access is therefore a `1`, never a `2`, and a usage error in `qlix app` exits `1` instead of argparse's default `2`. Legacy `script check`, `dsl validate-fields`, and `dsl validate-expressions` keep their current exit behaviour until they migrate to this contract.
 
+### Plan and save a load script over PEM
+
+Use a trusted direct target scoped to the intended app. Grant `read` to plan, and add `script_save` only if that app may be changed. Keep the referenced direct profile and PEM files outside the checkout. The script path must match the one in the target manifest.
+
+```sh
+qlix script plan examples/synthetic-smoke.qvs --qlikfile examples/Qlikfile.toml \
+  --target smoke --output "$WORK/script-plan.json"
+qlix script apply examples/synthetic-smoke.qvs --review-plan "$WORK/script-plan.json"
+```
+
+Only after reviewing the plan and authorizing the save, repeat the apply command with `--qlikfile examples/Qlikfile.toml --target smoke --apply --confirm-plan HASH --artifacts-dir "$WORK"`. This rechecks the grant, endpoint, app UUID, and live script hash; validates syntax in a transient app; and saves and verifies the reviewed script. It does **not** reload data, modify sheets, or retry an uncertain save. Keep recovery artifacts private. The guarded PEM script save and subsequent no-op script plan were verified on a disposable app using the synthetic fixture.
+
+### Reload a saved script over PEM
+
+First generate a fresh `script plan` for the same target. It must report `noop`; review the saved QVS and authorize the reload separately. The `reload` grant allows running that script and saving the resulting data model, not changing the script or sheets. A QVS reload can write external outputs before any app save, so review those effects first. Use an app with no competing writers.
+
+```sh
+qlix app reload examples/Qlikfile.toml --target smoke \
+  --review-plan "$WORK/noop-script-plan.json" --confirm-plan HASH --artifacts-dir "$WORK"
+```
+
+This is a live command, not a preview. It checks the current script digest, waits for terminal reload evidence, checks declared fields and a changed reload time before saving, then verifies both after reopening. It journals attempted and acknowledged phases. It cannot roll back or automatically retry an uncertain reload or save. The guarded PEM reload and reopen check were also verified on a disposable app using the synthetic QVS fixture.
+
+### Plan and apply sheets over PEM
+
+Use `read` to capture a private frontend review after reload. It binds the app UUID, endpoint, saved-script digest, reload time, snapshots, and compiled plan. Keep the review outside Git: it can contain sensitive object definitions.
+
+```sh
+qlix app frontend-plan examples/Qlikfile.toml --target smoke --output "$WORK/frontend-review.json"
+```
+
+Inspect the `plan` and confirm only the intended actions. After approving that exact review, grant `frontend_apply` and run:
+
+```sh
+qlix app frontend-apply examples/Qlikfile.toml --target smoke \
+  --review-plan "$WORK/frontend-review.json" --confirm-plan HASH --artifacts-dir "$WORK"
+```
+
+Use the outer `reviewHash`, not the nested `planHash`. The existing runtime rechecks live state, preserves unmanaged objects, and journals before writes. The command reopens the app and emits `baseline.json` only if a fresh plan is a no-op. Use that file with `frontend-plan --baseline` on the next run. This does not edit the load script, reload, or publish; verify the rendered KPI separately. On the disposable synthetic app, the PEM pilot saved one measure, one sheet, and one KPI; a fresh plan was a no-op, and the Engine returned the KPI value and formatted text `3`. Qlik Sense also displayed `3` in the browser at a usable viewport; a cramped split initially gave the chart body zero height.
+
+### Plan the whole app without writes
+
+```sh
+qlix app plan examples/Qlikfile.toml --target smoke \
+  --baseline "$WORK/baseline.json" --output "$WORK/app-plan.json"
+```
+
+Omit `--baseline` for a new managed frontend. The private plan binds the endpoint, app UUID, source digests, and observed state. It contains the script plan and, where possible, a frontend review. If the script differs, sheet review is deferred until the script has been saved and the resulting model inspected after an authorized reload. A matching saved script and reload timestamp do not prove which script produced the model; `no_changes_observed` means the script and frontend compare unchanged, not that reload provenance was verified. Missing declared fields or frontend conflicts are `blocked` (exit 2). The command uses only a read grant; possessing the outer plan hash does not authorize a write.
+
+### Apply a combined plan one phase at a time
+
+Create a private empty run directory outside Git (`RUN=$(mktemp -d)` with `umask 077`). For a QVS change, start with the reviewed `script` phase. Each invocation runs **one** phase and requires that phase's policy grant and the exact outer hash of its own `app plan` review:
+
+```sh
+qlix app apply examples/Qlikfile.toml --target smoke --phase script \
+  --review-plan "$WORK/app-plan.json" --confirm-plan HASH --run-dir "$RUN"
+```
+
+1. After the script save is verified, produce a fresh plan. The saved script must compare `noop`. Review and authorize `--phase reload` separately, using the same run directory. QVS can write external outputs during reload.
+2. After the reload is verified, produce another fresh plan and review its sheet changes. Use `--phase frontend` with that plan and the same run directory. It must reflect the reload recorded by this run. For a sheet-only change to the current model, start with `frontend` in a new run directory; it cannot change the script or reload.
+
+Keep `run.json`, phase journals, and reviews private. Resume only from a **verified** phase; a run left `started` requires inspection and manual reconciliation, not a retry. There is no rollback or automatic continuation. The combined execution was also verified live on a disposable app: a comment-only script change, a separately approved reload, and a sheet title update. Replanning found no changes; the Engine still returned the synthetic KPI value `3`.
+
 ## Consumer cutover
 
 `qlix` owns generic connection, Engine/QRS client, and frontend delivery code. Atom keeps deployment URLs and app bindings, QVS/DSL assets, and domain validation. Dotfiles keeps installation and shell/Rex wiring plus personal defaults, not a second broker. Dotfiles retired its implementation after a live two-terminal SSO and metadata smoke test; installation consumes a verified wheel. Atom still has its original implementation until a pinned build is available for reproducible installation and its caller migration is complete. Do not replace either with an absolute checkout path. See [the capability crosswalk](CAPABILITIES.md) for what has moved and how it compares with Qlik's tools, and [the cutover checklist](CUTOVER.md) for switching consumers.
@@ -255,4 +318,4 @@ Exit codes are locked for target-aware commands: `0` no definite failure or no-o
 - Connection broker and lifecycle test patterns: Dotfiles `bin/qlik` and `scripts/tests/qlik-cli.test.py` from the local worktree based on `8a15e10` (including uncommitted broker lifecycle changes).
 - Engine client, browser auth, frontend DSL and examples: Project Atom `qlik/tools/`, `python/libs/core/qlik_frontend/`, and `qlik/specs/` at `96805840f` (local extraction). Domain-specific operations and production fixtures are not part of this package.
 - License: [MIT](LICENSE), selected by the owner of the extracted code. `qlix` is an independent project, not an official Qlik product.
-- Before a PyPI upload: verify the exact release artifacts, confirm package-name acceptance and branding, and get explicit release approval. Browser SSO and read-only inventory were smoke-tested on one client-managed deployment; live writes were not tested. See [RELEASE.md](RELEASE.md).
+- Before a PyPI upload: verify the exact release artifacts, confirm package-name acceptance and branding, and get explicit release approval. Browser SSO and read-only inventory were smoke-tested on one client-managed deployment. The guarded PEM script save, reload, and frontend apply were also smoke-tested on a disposable synthetic app. See [RELEASE.md](RELEASE.md).

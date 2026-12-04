@@ -1,0 +1,169 @@
+import json
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+
+from qlix import app_apply
+from qlix.cli import main
+from qlix.script_plan import plan_script
+
+APP = UUID("00000000-0000-0000-0000-000000000001")
+ENDPOINT = "wss://engine.invalid:4747"
+SCRIPT = b"LET x = 1;"
+
+
+@pytest.fixture
+def workflow(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    root.mkdir()
+    run = tmp_path / "run"
+    run.mkdir(mode=0o700)
+    manifest, script, sheets = (
+        root / name for name in ("Qlikfile.toml", "load.qvs", "sheets.yaml")
+    )
+    manifest.write_text(
+        'version = 1\n[targets.smoke]\nconnection = "work"\n'
+        'script = "load.qvs"\nsheets = "sheets.yaml"\n'
+    )
+    script.write_bytes(SCRIPT)
+    sheets.write_bytes(
+        (Path(__file__).resolve().parents[1] / "examples/bi-as-code.yaml").read_bytes()
+    )
+    for name in ("root.pem", "client.pem", "client_key.pem"):
+        (tmp_path / name).touch()
+    policy = tmp_path / "policy.toml"
+    text = f'''version = 1
+[targets.smoke]
+transport = "direct"
+connection = "work"
+engine_url = "{ENDPOINT}"
+cert_dir = "{tmp_path}"
+user_directory = "TEST"
+user_id = "service"
+apps = ["{APP}"]
+capabilities = ["script_save", "reload", "frontend_apply"]
+'''
+    policy.write_text(text)
+    monkeypatch.setenv("QLIX_POLICY_FILE", str(policy))
+    calls = []
+    failure = set()
+
+    def recorded(name, expected_hash):
+        calls.append(name)
+        state = json.loads((run / "run.json").read_text())
+        assert state["status"] == "started" and state["phase"] == name
+        plan = json.loads((run / name / "reviewed-app-plan.json").read_text())
+        assert state["planHash"] == plan["planHash"]
+        assert expected_hash
+        if name in failure:
+            raise OSError("lost reply")
+
+    async def script_apply(candidate, plan, directory, target):
+        assert candidate == SCRIPT and target.app_id == APP and directory == run / "script"
+        recorded("script", plan["planHash"])
+        return {"status": "verified", "saved": True}
+
+    async def reload(target, plan, fields, directory, *, expected_before):
+        assert target.app_id == APP and expected_before == "before" and fields == ("SmokeValue",)
+        recorded("reload", plan["planHash"])
+        return {"status": "verified", "saved": True, "lastReloadTime": "after"}
+
+    async def frontend(target, spec, review, directory):
+        recorded("frontend", review["reviewHash"])
+        return {"status": "verified", "saved": False}
+
+    monkeypatch.setattr(app_apply.script_apply, "_apply_direct", script_apply)
+    monkeypatch.setattr(app_apply.app_reload, "_execute", reload)
+    monkeypatch.setattr(app_apply.app_frontend, "_apply", frontend)
+
+    def invoke(phase, *, changed=False, stamp="before", mutate=None):
+        binding = {"appId": str(APP), "endpoint": ENDPOINT}
+        digest = sha256(SCRIPT).hexdigest()
+        observed = "0" * 64 if changed else digest
+        script_plan = plan_script(SCRIPT, APP, {**binding, "sha256": observed})
+        frontend_review = None
+        if phase == "frontend":
+            spec = app_apply.parse_spec(sheets)
+            frontend_review = app_apply.app_frontend.build_frontend_review(
+                spec,
+                binding,
+                digest,
+                stamp,
+                {
+                    "appId": str(APP),
+                    "sheets": [],
+                    "libraryObjects": [],
+                    "modelFields": ["SmokeValue"],
+                },
+                {"appId": str(APP), "masters": {}, "masterLibraryComplete": True},
+                None,
+            )
+        review = {
+            "schemaVersion": 1,
+            "kind": "qlix/app-plan",
+            "target": binding,
+            "sourceSha256": {"script": digest, "sheets": sha256(sheets.read_bytes()).hexdigest()},
+            "observed": {"scriptSha256": observed, "lastReloadTime": stamp},
+            "scriptPlan": script_plan,
+            "frontendReview": frontend_review,
+        }
+        if mutate:
+            mutate(review)
+        review["planHash"] = app_apply._hash(review)
+        path = tmp_path / "review.json"
+        path.write_text(json.dumps(review))
+        return main(
+            [
+                "app",
+                "apply",
+                str(manifest),
+                "--target",
+                "smoke",
+                "--phase",
+                phase,
+                "--review-plan",
+                str(path),
+                "--confirm-plan",
+                review["planHash"],
+                "--run-dir",
+                str(run),
+            ]
+        )
+
+    return invoke, calls, failure, run, policy, text
+
+
+def test_guarded_resume_requires_fresh_review_after_reload(workflow):
+    invoke, calls, _, run, _, _ = workflow
+    assert invoke("reload") == 2
+    assert invoke("script", changed=True) == 0
+    assert invoke("frontend") == 2
+    assert invoke("reload") == 0
+    assert invoke("frontend") == 2
+    assert invoke("frontend", stamp="after") == 0
+    assert invoke("frontend", stamp="after") == 2
+    assert calls == ["script", "reload", "frontend"]
+    assert json.loads((run / "run.json").read_text())["phase"] == "frontend"
+
+
+def test_uncertain_phase_is_not_replayed(workflow):
+    invoke, calls, failure, run, _, _ = workflow
+    assert invoke("script", changed=True) == 0
+    failure.add("reload")
+    assert invoke("reload") == 1
+    assert invoke("reload") == 2
+    assert invoke("frontend", stamp="after") == 2
+    assert calls == ["script", "reload"]
+    assert json.loads((run / "run.json").read_text())["status"] == "started"
+
+
+def test_individual_grants_and_bound_inputs_rechecked(workflow):
+    invoke, calls, _, _, policy, text = workflow
+    policy.write_text(text.replace(', "reload"', ""))
+    assert invoke("script", changed=True) == 0
+    assert invoke("reload") == 1
+    policy.write_text(text)
+    assert invoke("reload", mutate=lambda r: r["sourceSha256"].update(sheets="wrong")) == 2
+    assert calls == ["script"]
