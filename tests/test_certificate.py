@@ -319,3 +319,97 @@ def test_model_requires_complete_direct_settings(capsys):
     assert code == 1
     error = json.loads(capsys.readouterr().err)["error"]
     assert "--engine-url" in error and "--cert-dir" in error
+
+
+async def test_direct_reload_progress_can_arrive_before_reload_reply(tls_export):
+    from qlix.engine.reload import reload_open_document
+
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+    methods = []
+
+    async def engine(ws):
+        async def receive(method):
+            request = json.loads(await ws.recv())
+            methods.append(request["method"])
+            assert request["method"] == method
+            return request["id"]
+
+        async def reply(request_id, result):
+            await ws.send(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}))
+
+        await ws.send(json.dumps({"method": "OnConnected"}))
+        await reply(await receive("ConfigureReload"), {})
+        reload_id = await receive("DoReloadEx")
+        progress_id = await receive("GetProgress")
+        await ws.send(json.dumps({"method": "OnProgress"}))
+        await reply(progress_id, {"qFinished": False, "qErrorData": []})
+        await reply(reload_id, {"qResult": {"qSuccess": True}})
+        await reply(await receive("GetProgress"), {"qFinished": True, "qErrorData": []})
+        await ws.wait_closed()
+
+    observed = []
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with certificate_session(
+            f"wss://localhost:{port}", directory, user_directory="corp", user_id="job"
+        ) as session:
+            await reload_open_document(
+                session,
+                7,
+                timeout_seconds=2,
+                poll_seconds=0.1,
+                on_progress=lambda finished, errors: observed.append((finished, errors)),
+            )
+    assert observed == [(False, 0), (True, 0)]
+    assert methods == ["ConfigureReload", "DoReloadEx", "GetProgress", "GetProgress"]
+
+
+async def test_direct_rpc_timeout_does_not_consume_the_next_reply(tls_export):
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+
+    async def engine(ws):
+        await ws.send(json.dumps({"method": "OnConnected"}))
+        first = json.loads(await ws.recv())
+        second = json.loads(await ws.recv())
+        for request in (first, second):
+            await ws.send(
+                json.dumps({"id": request["id"], "result": {"method": request["method"]}})
+            )
+        await ws.wait_closed()
+
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with certificate_session(
+            f"wss://localhost:{port}", directory, user_directory="corp", user_id="job"
+        ) as session:
+            with pytest.raises(QlikEngineError, match="Timed out"):
+                await session.rpc(7, "First", timeout_ms=100)
+            assert await session.rpc(7, "Second", timeout_ms=1000) == {"method": "Second"}
+
+
+async def test_direct_reload_disconnect_is_uncertain_without_retry(tls_export):
+    from qlix.engine.reload import ReloadUncertainError, reload_open_document
+
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+    methods = []
+
+    async def engine(ws):
+        await ws.send(json.dumps({"method": "OnConnected"}))
+        configure = json.loads(await ws.recv())
+        methods.append(configure["method"])
+        await ws.send(json.dumps({"id": configure["id"], "result": {}}))
+        reload = json.loads(await ws.recv())
+        methods.append(reload["method"])
+        await ws.close()
+
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with certificate_session(
+            f"wss://localhost:{port}", directory, user_directory="corp", user_id="job"
+        ) as session:
+            with pytest.raises(ReloadUncertainError, match="outcome is uncertain"):
+                await reload_open_document(session, 7, timeout_seconds=2)
+    assert methods == ["ConfigureReload", "DoReloadEx"]

@@ -15,6 +15,7 @@ from qlix.policy import (
     PolicyError,
     ResolvedTarget,
     TargetRequest,
+    UnsupportedOperationError,
     assert_trusted_policy_location,
     load_policy,
     open_read_only,
@@ -60,11 +61,12 @@ def write_policy(path, text, mode=0o600):
     return path
 
 
-def resolve(policy, project, *, env=None, request=None):
+def resolve(policy, project, *, env=None, request=None, operation="read"):
     return resolve_target(
         request or TargetRequest(name="smoke", connection="work"),
         manifest_path=project,
         env={POLICY_FILE_ENV: str(policy), **(env or {})},
+        operation=operation,
     )
 
 
@@ -76,7 +78,7 @@ def test_resolves_sso_target(trusted, project):
     assert resolved.endpoint == ENDPOINT
     assert resolved.capabilities == frozenset({"read"})
     assert resolved.policy_path == trusted
-    resolved.require("read")
+    resolved.require_operation("read")
 
 
 def test_default_app_requires_one_scope(trusted, project):
@@ -141,14 +143,6 @@ def test_unknown_target_is_refused(trusted, project):
         (
             SSO_POLICY.replace('capabilities = ["read"]', 'capabilities = ["teleport"]'),
             "unknown capabilities",
-        ),
-        (
-            SSO_POLICY.replace('capabilities = ["read"]', 'capabilities = ["script_save"]'),
-            "read-only release implements only",
-        ),
-        (
-            SSO_POLICY.replace('capabilities = ["read"]', 'capabilities = ["read", "reload"]'),
-            "read-only release implements only",
         ),
         (SSO_POLICY.replace('transport = "sso"', 'transport = "ftp"'), "requires transport"),
         (
@@ -355,11 +349,39 @@ def test_invalid_inline_direct_is_refused(trusted, project, body, message):
         resolve(write_policy(trusted, body), project)
 
 
-def test_transport_capability_enforcement(trusted, project, monkeypatch):
-    resolved = resolve(write_policy(trusted, SSO_POLICY), project)
-    monkeypatch.setitem(policy_mod.TRANSPORT_CAPABILITIES, "sso", frozenset())
+@pytest.mark.parametrize(("body", "transport"), [(SSO_POLICY, "sso"), (INLINE_DIRECT, "direct")])
+@pytest.mark.parametrize("operation", ["script_save", "reload", "frontend_apply", "create"])
+def test_transport_support_and_grants_are_independent(
+    trusted, project, monkeypatch, body, transport, operation
+):
+    if transport == "direct":
+        cert_dir = trusted.parent / "certs"
+        cert_dir.mkdir()
+        for name in ("root.pem", "client.pem", "client_key.pem"):
+            (cert_dir / name).touch()
+        body = body.replace("/srv/qlix/certs", str(cert_dir))
+    read_only = write_policy(trusted, body)
+    with pytest.raises(PolicyError, match="does not grant"):
+        resolve(read_only, project, operation=operation)
+
+    expanded = body.replace('capabilities = ["read"]', f'capabilities = ["read", "{operation}"]')
+    with_grant = write_policy(trusted, expanded)
+    assert resolve(with_grant, project).capabilities == {"read", operation}
+    monkeypatch.setitem(policy_mod.ADAPTER_OPERATIONS, transport, frozenset({"read"}))
+    with pytest.raises(UnsupportedOperationError, match="does not support"):
+        resolve(with_grant, project, operation=operation)
+
+    monkeypatch.setitem(policy_mod.ADAPTER_OPERATIONS, transport, frozenset({"read", operation}))
+    assert resolve(with_grant, project, operation=operation).transport == transport
+    with pytest.raises(PolicyError, match="does not grant"):
+        resolve(write_policy(trusted, body), project, operation=operation)
+
+
+@pytest.mark.parametrize("body", [SSO_POLICY, INLINE_DIRECT])
+def test_write_grant_does_not_imply_read(trusted, project, body):
+    write_only = body.replace('capabilities = ["read"]', 'capabilities = ["create"]')
     with pytest.raises(PolicyError, match="does not grant 'read'"):
-        resolved.require("read")
+        resolve(write_policy(trusted, write_only), project)
 
 
 class FakeAsk:

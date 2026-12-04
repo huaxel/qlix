@@ -5,12 +5,8 @@ requests a target name and a logical connection; policy â€” never the checkout â
 decides which transport is used, which endpoint it points at, which app UUIDs
 the target may touch, and which capabilities are granted.
 
-The first slice implements read-only preflight. Capability names that would
-write (``script_save``, ``reload``, ``frontend_apply``, ``create``) are
-recognised and refused, so a later slice adds them to the matrix instead of
-introducing a second command tree. A policy is also the only place access is
-granted: a policy that lives inside the manifest's directory or Git worktree is
-refused before anything connects.
+Authorization and transport support are checked independently. Policy and
+referenced direct profiles must live outside the authoring checkout.
 """
 
 from __future__ import annotations
@@ -29,21 +25,25 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from . import broker
-from .direct_config import DirectProfile, load_direct_profile
+from .direct_config import DirectProfile, direct_config_path, load_direct_profile
+from .engine.certificate import canonical_engine_endpoint
+from .engine.client import EngineSession
 
 POLICY_FILE_ENV = "QLIX_POLICY_FILE"
 SUPPORTED_POLICY_VERSION = 1
 
 READ = "read"
+SCRIPT_SAVE = "script_save"
+RELOAD = "reload"
+FRONTEND_APPLY = "frontend_apply"
 KNOWN_CAPABILITIES = frozenset({"read", "script_save", "reload", "frontend_apply", "create"})
-READ_ONLY_CAPABILITIES = frozenset({READ})
+PREFLIGHT_OPERATIONS = frozenset({READ})
 TRANSPORTS = ("sso", "direct")
 
-# What each transport can actually do. A capability the transport does not
-# implement is refused here rather than silently switching transports.
-TRANSPORT_CAPABILITIES: dict[str, frozenset[str]] = {
-    "sso": READ_ONLY_CAPABILITIES,
-    "direct": READ_ONLY_CAPABILITIES,
+# Operations implemented by the target-aware adapters, not permission grants.
+ADAPTER_OPERATIONS: dict[str, frozenset[str]] = {
+    "sso": PREFLIGHT_OPERATIONS,
+    "direct": PREFLIGHT_OPERATIONS | {SCRIPT_SAVE, RELOAD, FRONTEND_APPLY},
 }
 
 _CONNECTION_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
@@ -72,6 +72,10 @@ _INLINE_DIRECT_KEYS = frozenset(
 
 class PolicyError(ValueError):
     """The target request is missing, unknown, or not permitted by policy."""
+
+
+class UnsupportedOperationError(ValueError):
+    """The selected adapter does not implement an authorized operation."""
 
 
 @dataclass(frozen=True)
@@ -119,13 +123,22 @@ class ResolvedTarget:
     endpoint: str | None = None
     direct: DirectProfile | None = None
 
-    def require(self, capability: str) -> None:
-        """Refuse a capability unless policy grants it *and* the transport has it."""
-        supported = TRANSPORT_CAPABILITIES.get(self.transport, frozenset())
-        if capability not in self.capabilities or capability not in supported:
-            raise PolicyError(
-                f"Target {self.name!r} does not grant {capability!r} over {self.transport}."
+    def require_grant(self, operation: str) -> None:
+        """Check trusted policy independently of adapter support."""
+        if operation not in self.capabilities:
+            raise PolicyError(f"Target {self.name!r} does not grant {operation!r}.")
+
+    def require_supported(self, operation: str) -> None:
+        """Refuse operations that the selected adapter cannot execute."""
+        if operation not in ADAPTER_OPERATIONS.get(self.transport, frozenset()):
+            raise UnsupportedOperationError(
+                f"The {self.transport} adapter does not support {operation!r}."
             )
+
+    def require_operation(self, operation: str) -> None:
+        """Check authorization and adapter support before dispatch."""
+        self.require_grant(operation)
+        self.require_supported(operation)
 
 
 class ReadOnlyApp(Protocol):
@@ -152,32 +165,33 @@ def policy_path(env: Mapping[str, str] | None = None) -> Path:
     return root / "qlix" / "policy.toml"
 
 
-def assert_trusted_policy_location(path: Path, manifest_path: Path) -> None:
+def assert_trusted_policy_location(
+    path: Path, manifest_path: Path, *, label: str = "qlix policy"
+) -> Path:
     """Refuse a policy a checkout could grant itself access with."""
     try:
         resolved = path.resolve(strict=True)
     except FileNotFoundError:
-        raise PolicyError(f"No qlix policy file at {path}.") from None
+        raise PolicyError(f"No {label} file at {path}.") from None
     except OSError as exc:
-        raise PolicyError(
-            f"Could not read qlix policy file {path}: {exc.strerror or exc}."
-        ) from None
+        raise PolicyError(f"Could not read {label} file {path}: {exc.strerror or exc}.") from None
     if not resolved.is_file():
-        raise PolicyError(f"Policy path is not a regular file: {resolved}.")
+        raise PolicyError(f"{label.capitalize()} path is not a regular file: {resolved}.")
     manifest_base = manifest_path.resolve().parent
     if resolved.is_relative_to(manifest_base):
         raise PolicyError(
-            "The qlix policy must live outside the tracked target directory; "
+            f"The {label} must live outside the tracked target directory; "
             "a checkout cannot grant itself access."
         )
     manifest_root = _repository_root(manifest_base)
-    if manifest_root is not None and _repository_root(resolved.parent) == manifest_root:
+    if manifest_root is not None and resolved.is_relative_to(manifest_root):
         raise PolicyError(
-            "The qlix policy must live outside the checked-out repository; "
+            f"The {label} must live outside the checked-out repository; "
             "a checkout cannot grant itself access."
         )
     if resolved.stat().st_mode & 0o022:
-        raise PolicyError(f"Policy file {resolved} is writable by group or others.")
+        raise PolicyError(f"{label.capitalize()} file {resolved} is writable by group or others.")
+    return resolved
 
 
 def _repository_root(path: Path) -> Path | None:
@@ -188,7 +202,7 @@ def _repository_root(path: Path) -> Path | None:
     return None
 
 
-def load_policy(path: Path) -> Policy:
+def load_policy(path: Path, *, manifest_path: Path | None = None) -> Policy:
     """Read and strictly validate a policy file."""
     policy_file = Path(path)
     try:
@@ -221,11 +235,11 @@ def load_policy(path: Path) -> Policy:
     for name, raw in raw_targets.items():
         if not isinstance(name, str) or _TARGET_NAME_RE.fullmatch(name) is None:
             raise PolicyError(f"Invalid policy target name {name!r}.")
-        targets[name] = _parse_target(name, raw)
+        targets[name] = _parse_target(name, raw, manifest_path=manifest_path)
     return Policy(path=policy_file, version=version, targets=targets)
 
 
-def _parse_target(name: str, raw: object) -> PolicyTarget:
+def _parse_target(name: str, raw: object, *, manifest_path: Path | None) -> PolicyTarget:
     if not isinstance(raw, dict):
         raise PolicyError(f"Policy target {name!r} must be a TOML table.")
     unknown = set(raw) - _TARGET_KEYS
@@ -236,7 +250,7 @@ def _parse_target(name: str, raw: object) -> PolicyTarget:
     transport = raw.get("transport")
     if transport not in TRANSPORTS:
         raise PolicyError(f"Policy target {name!r} requires transport 'sso' or 'direct'.")
-    capabilities = _capabilities(name, transport, raw.get("capabilities"))
+    capabilities = _capabilities(name, raw.get("capabilities"))
     connection = _connection(name, raw.get("connection"))
     app_ids, default_app = _apps(name, raw.get("apps"), raw.get("app"))
 
@@ -271,7 +285,12 @@ def _parse_target(name: str, raw: object) -> PolicyTarget:
                 f"direct profile {profile_name!r}."
             )
         try:
-            direct = load_direct_profile(profile_name)
+            profile_path = direct_config_path()
+            if manifest_path is not None:
+                profile_path = assert_trusted_policy_location(
+                    profile_path, manifest_path, label="qlix profile"
+                )
+            direct = load_direct_profile(profile_name, path=profile_path)
         except ValueError as exc:
             raise PolicyError(f"Policy target {name!r}: {exc}") from None
     else:
@@ -287,7 +306,7 @@ def _parse_target(name: str, raw: object) -> PolicyTarget:
     )
 
 
-def _capabilities(name: str, transport: str, raw: object) -> frozenset[str]:
+def _capabilities(name: str, raw: object) -> frozenset[str]:
     if (
         not isinstance(raw, list)
         or not raw
@@ -300,18 +319,6 @@ def _capabilities(name: str, transport: str, raw: object) -> frozenset[str]:
     if unknown:
         raise PolicyError(
             f"Policy target {name!r} names unknown capabilities: " + ", ".join(unknown)
-        )
-    unimplemented = sorted(set(raw) - READ_ONLY_CAPABILITIES)
-    if unimplemented:
-        raise PolicyError(
-            f"Policy target {name!r} requests {', '.join(unimplemented)}; "
-            "this read-only release implements only: read."
-        )
-    unsupported = sorted(set(raw) - TRANSPORT_CAPABILITIES[transport])
-    if unsupported:
-        raise PolicyError(
-            f"Policy target {name!r} requests capabilities the {transport} transport "
-            "does not implement: " + ", ".join(unsupported)
         )
     return frozenset(raw)
 
@@ -427,11 +434,11 @@ def resolve_target(
     *,
     manifest_path: Path,
     env: Mapping[str, str] | None = None,
+    operation: str = READ,
 ) -> ResolvedTarget:
     """Bind a manifest request to the first policy that is allowed to grant it."""
-    path = policy_path(env)
-    assert_trusted_policy_location(path, manifest_path)
-    policy = load_policy(path)
+    path = assert_trusted_policy_location(policy_path(env), manifest_path)
+    policy = load_policy(path, manifest_path=manifest_path)
     target = policy.targets.get(request.name)
     if target is None:
         raise PolicyError(f"Policy {path} has no target {request.name!r}.")
@@ -466,7 +473,12 @@ def resolve_target(
         endpoint=target.endpoint,
         direct=target.direct,
     )
-    resolved.require(READ)
+    resolved.require_operation(operation)
+    if operation in {SCRIPT_SAVE, RELOAD, FRONTEND_APPLY} and resolved.direct is not None:
+        for name in ("root.pem", "client.pem", "client_key.pem"):
+            assert_trusted_policy_location(
+                resolved.direct.cert_dir / name, manifest_path, label="PEM credential"
+            )
     return resolved
 
 
@@ -534,7 +546,7 @@ class _BrokerApp:
 @asynccontextmanager
 async def open_read_only(target: ResolvedTarget) -> AsyncIterator[ReadOnlyApp]:
     """Open one app through the resolved transport, read-only and app-scoped."""
-    target.require(READ)
+    target.require_operation(READ)
     if target.transport == "sso":
         if target.connection is None or target.endpoint is None:
             raise PolicyError(f"Target {target.name!r} has no SSO connection or endpoint.")
@@ -552,20 +564,35 @@ async def open_read_only(target: ResolvedTarget) -> AsyncIterator[ReadOnlyApp]:
         yield _BrokerApp(target.connection, str(target.app_id), target.endpoint)
         return
 
+    async with open_direct_session(target, READ) as session:
+        document = await session.open_doc(str(target.app_id))
+        yield _DirectApp(session, ReadOnlyDocument(document))
+
+
+def direct_endpoint(target: ResolvedTarget) -> str:
+    if target.transport != "direct" or target.direct is None:
+        raise UnsupportedOperationError("This operation requires a direct Engine adapter.")
+    return canonical_engine_endpoint(target.direct.engine_url)
+
+
+@asynccontextmanager
+async def open_direct_session(
+    target: ResolvedTarget, operation: str
+) -> AsyncIterator[EngineSession]:
+    target.require_operation(operation)
+    endpoint = direct_endpoint(target)
     direct = target.direct
-    if direct is None:
-        raise PolicyError(f"Target {target.name!r} has no direct connection settings.")
+    assert direct is not None
     if not direct.cert_dir.is_dir():
         raise ValueError(f"Certificate directory is missing: {direct.cert_dir}")
     from .engine.certificate import certificate_session
 
     async with certificate_session(
-        direct.engine_url,
+        endpoint,
         direct.cert_dir,
         user_directory=direct.user_directory,
         user_id=direct.user_id,
         app=target.app_id,
         connect_ip=direct.connect_ip,
     ) as session:
-        document = await session.open_doc(str(target.app_id))
-        yield _DirectApp(session, ReadOnlyDocument(document))
+        yield session

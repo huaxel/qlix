@@ -888,3 +888,192 @@ def test_cancellation_during_save_is_journaled_as_failed(inputs):
     record = doc.records[-1]
     assert record["status"] == "failed" and record["errorType"] == "CancelledError"
     assert "rollback" in record["recovery"]
+
+
+@pytest.mark.parametrize("drift", [None, "before_apply", "before_save", "after_save"])
+async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatch, drift):
+    from contextlib import asynccontextmanager
+    from hashlib import sha256
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from qlix import app_frontend
+    from qlix.direct_config import DirectProfile
+    from qlix.policy import ResolvedTarget
+
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
+    doc = FakeDocument()
+    doc.handle = 7
+    doc.model_fields = ["SmokeStep", "SmokeValue"]
+    spec = parse_spec(Path(__file__).resolve().parents[1] / "examples/bi-as-code.yaml")
+    script = "LET x = 1;"
+    digest = sha256(script.encode()).hexdigest()
+    endpoint = "wss://engine.invalid:4747"
+    target = ResolvedTarget(
+        name="smoke",
+        transport="direct",
+        connection="work",
+        app_id=UUID(APP),
+        capabilities=frozenset({"read", "frontend_apply"}),
+        policy_path=tmp_path / "policy.toml",
+        direct=DirectProfile(endpoint, tmp_path, "TEST", "user"),
+    )
+    operations = []
+
+    async def open_doc(app):
+        assert app == APP
+        return doc
+
+    async def get_script(session, handle):
+        return script
+
+    async def app_layout():
+        changed = (
+            (drift == "before_apply" and len(operations) > 1)
+            or (drift == "before_save" and bool(doc.calls))
+            or (drift == "after_save" and doc.saves > 0)
+        )
+        return {"qLastReloadTime": "changed" if changed else "reviewed"}
+
+    @asynccontextmanager
+    async def session(selected, operation):
+        assert selected is target
+        selected.require_operation(operation)
+        operations.append(operation)
+        yield SimpleNamespace(open_doc=open_doc)
+
+    real_checkpoint = app_frontend.RecoveryJournal.checkpoint
+
+    def checkpoint(journal, record):
+        real_checkpoint(journal, record)
+        doc.checkpoint(record)
+
+    monkeypatch.setattr(app_frontend, "open_direct_session", session)
+    monkeypatch.setattr(app_frontend, "get_script", get_script)
+    monkeypatch.setattr(app_frontend.RecoveryJournal, "checkpoint", checkpoint)
+    doc.get_app_layout = app_layout
+    review = await app_frontend._plan(target, spec, digest, None)
+    assert review["plan"]["summary"]["create"] == 3
+    assert not doc.calls and not doc.saves
+    with pytest.raises(app_frontend.ReviewError):
+        app_frontend._verify(spec, target, digest, review, "wrong")
+    with pytest.raises(app_frontend.ReviewError):
+        app_frontend._verify(
+            spec, target, digest, {**review, "lastReloadTime": "edited"}, review["reviewHash"]
+        )
+    with pytest.raises(app_frontend.ReviewError):
+        app_frontend._verify(
+            spec,
+            target,
+            digest,
+            {**review, "target": {"appId": APP, "endpoint": "wss://other.invalid:4747"}},
+            review["reviewHash"],
+        )
+    app_frontend._verify(spec, target, digest, review, review["reviewHash"])
+    if drift is not None:
+        with pytest.raises(app_frontend.ReviewError):
+            await app_frontend._apply(target, spec, review, tmp_path)
+        assert doc.saves == (1 if drift == "after_save" else 0)
+        assert not (tmp_path / "baseline.json").exists()
+        if drift == "before_apply":
+            assert not doc.calls
+    else:
+        result = await app_frontend._apply(target, spec, review, tmp_path)
+        assert result["saved"] and result["status"] == "verified"
+        assert operations == ["read", "frontend_apply", "frontend_apply"]
+        baseline = json.loads((tmp_path / "baseline.json").read_text())
+        replay = await app_frontend._plan(target, spec, digest, baseline)
+        assert replay["plan"]["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+        assert doc.saves == 1
+
+
+@pytest.mark.parametrize(
+    "scenario,expected,frontend",
+    [
+        ("script_change", "needs_review", "deferred"),
+        ("create", "needs_review", "reviewable"),
+        ("missing_field", "blocked", "missing_fields"),
+        ("missing_reload_marker", "blocked", "no_reload_marker"),
+        ("conflict", "blocked", "conflicts"),
+        ("reload_during_capture", None, None),
+    ],
+)
+async def test_combined_read_only_plan_respects_reload_boundary(
+    tmp_path, monkeypatch, scenario, expected, frontend
+):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from qlix import app_plan
+    from qlix.direct_config import DirectProfile
+    from qlix.policy import ResolvedTarget
+
+    doc = FakeDocument()
+    doc.handle = 7
+    doc.model_fields = [] if scenario == "missing_field" else ["SmokeValue"]
+    if scenario == "conflict":
+        key = "bi_as_code_pilot__sheet__pilot"
+        doc.props[key] = {"qInfo": {"qId": key, "qType": "sheet"}, "cells": []}
+    target = ResolvedTarget(
+        name="smoke",
+        transport="direct",
+        connection="work",
+        app_id=UUID(APP),
+        capabilities=frozenset({"read"}),
+        policy_path=tmp_path / "policy.toml",
+        direct=DirectProfile("wss://engine.invalid:4747", tmp_path, "TEST", "user"),
+    )
+    script = "LET x = 1;"
+    sheet = (Path(__file__).resolve().parents[1] / "examples/bi-as-code.yaml").read_bytes()
+    observations = 0
+    model_reads = 0
+
+    async def open_doc(app):
+        assert app == APP
+        return doc
+
+    async def get_script(session, handle):
+        assert handle == 7
+        return "old" if scenario == "script_change" else script
+
+    async def app_layout():
+        nonlocal observations
+        observations += 1
+        return {
+            "qLastReloadTime": (
+                None
+                if scenario == "missing_reload_marker"
+                else "changed"
+                if scenario == "reload_during_capture" and observations > 1
+                else "reviewed"
+            )
+        }
+
+    async def capture(document):
+        nonlocal model_reads
+        model_reads += 1
+        return await capture_live(document)
+
+    @asynccontextmanager
+    async def session(selected, operation):
+        assert selected is target and operation == "read"
+        yield SimpleNamespace(open_doc=open_doc)
+
+    monkeypatch.setattr(app_plan, "open_direct_session", session)
+    monkeypatch.setattr(app_plan, "get_script", get_script)
+    monkeypatch.setattr(app_plan, "capture_live", capture)
+    doc.get_app_layout = app_layout
+    if expected is None:
+        with pytest.raises(app_plan.ReviewError, match="changed while planning"):
+            await app_plan.plan_app(target, script.encode(), sheet, None)
+    else:
+        plan = await app_plan.plan_app(target, script.encode(), sheet, None)
+        assert plan["status"] == expected
+        assert plan["phases"]["frontend"] == frontend
+        assert plan["phases"]["reload"] == (
+            "after_script_save" if scenario == "script_change" else "unverified"
+        )
+        assert model_reads == (0 if scenario in {"script_change", "missing_reload_marker"} else 1)
+        assert (plan["frontendReview"] is not None) == (scenario in {"create", "conflict"})
+    assert not doc.calls and not doc.saves

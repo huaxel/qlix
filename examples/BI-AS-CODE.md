@@ -18,6 +18,12 @@ qlix dsl compile examples/bi-as-code.yaml --check
 
 This checks the sheet spec, not QVS syntax or a data reload. Against a fake Engine, `python -m pytest -q tests/test_frontend_runtime.py -k checked_in_dashboard` tests the same sheet spec with a synthetic field inventory. It creates the managed sheet, changes its title, verifies a no-op on replay, and detects a manual title edit. It does not execute QVS or render a KPI.
 
+## Live PEM pilot result
+
+The three separate guarded PEM actions worked on one authorized disposable app: the script was saved and verified, reload persisted `SmokeStep` and `SmokeValue`, and frontend apply created one master measure, sheet, and KPI. The subsequent script and frontend plans were no-ops. The Engine calculated `3`, and Qlik Sense displayed `3` in the browser at a usable viewport. No publication or changes to unmanaged objects were planned. A second pass using `app plan` and `app apply` also verified the combined workflow: save a comment-only QVS change, reload, review and save a sheet title change, then replan with no changes. The Engine still returned `3`; the browser session expired before the renamed sheet could be checked visually.
+
+See the README for [PEM script save](../README.md#plan-and-save-a-load-script-over-pem), [reload](../README.md#reload-a-saved-script-over-pem), and [sheet apply](../README.md#plan-and-apply-sheets-over-pem). The steps below describe the separate browser-SSO workflow.
+
 ## Run on an authorized disposable app
 
 Use a new private artifact directory outside the checkout (`umask 077; WORK=$(mktemp -d)`). Keep live snapshots, plans, backups, and baselines out of Git. Use the same physical app UUID and proxy URL throughout, and verify both before writes. Do not reuse a shared or production app.

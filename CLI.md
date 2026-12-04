@@ -9,7 +9,7 @@ Use `qlix --version` and `qlix COMMAND --help` to check your installed build. Th
 | List apps, sheets, or field names without a browser | `qlix direct --profile work …` with a [configured certificate profile](README.md#read-engine-metadata-directly-with-a-client-certificate). Put profile options before the subcommand. |
 | Reuse browser SSO for reads, full snapshots, or live validation | `qlix connect work --url HTTPS_PROXY_URL --wait`, then pass `--connection work` to the read or validation command. |
 | Compile YAML, compare local files, plan a frontend change, or preview a reviewed apply | The corresponding offline `qlix dsl` or `qlix script` command. No sign-in is needed. |
-| Save a reviewed change | Follow the [script](README.md#load-scripts) or [frontend](README.md#frontend-dsl) apply workflow. The certificate CLI does not support writes. |
+| Save a reviewed change | Follow the [script](README.md#load-scripts) or [frontend](README.md#frontend-dsl) apply workflow. Direct PEM supports [guarded script save](README.md#plan-and-save-a-load-script-over-pem), [guarded reload](README.md#reload-a-saved-script-over-pem), and [guarded sheet apply](README.md#plan-and-apply-sheets-over-pem). |
 
 A profile and a broker can both be called `work`; they are separate. A broker marked `ready` reached the Hub; `qlix apps --connection work` checks Engine access. `qlix connections` is local status only.
 
@@ -33,6 +33,8 @@ qlix direct --profile work fields "$APP_ID"
 | `fields` | JSON array of field names |
 | `model --app UUID --profile NAME` or `model --app UUID --connection NAME` | JSON observed model: table membership, Engine-reported associations, and explicit unknowns. No row reads. |
 | `app check [QLIKFILE] [--target NAME]` | JSON report with `passed`, `failed`, and `not_verified` checks. Offline by default; `--target` uses [trusted policy](README.md#targets-policy-and-read-only-preflight). |
+| `app plan [QLIKFILE] --target NAME --output FILE` | Read-only summary and private combined app review. Exit **2** when blocked; otherwise inspect the phase statuses. |
+| `app apply [QLIKFILE] --target NAME --phase PHASE` | Execute one [separately approved phase](README.md#apply-a-combined-plan-one-phase-at-a-time), with an exact review hash and private run directory. |
 | `inspect` (SSO only) | JSON summary pointing to a new directory containing `app.json` and `library.json` |
 | `dsl compile` | Compiled JSON; silent on successful `--check` |
 | `dsl plan` / `dsl apply` without `--apply` | JSON plan |

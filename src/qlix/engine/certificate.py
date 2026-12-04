@@ -16,20 +16,28 @@ from uuid import UUID
 from .client import EngineSession, QlikEngineError, QlikSessionLimitError
 
 
-def _engine_url(base: str, app: UUID | None) -> str:
+def canonical_engine_endpoint(base: str) -> str:
     if not base.isascii() or any(ord(char) <= 32 or ord(char) == 127 for char in base):
         raise ValueError("Engine URL must be wss://HOST:PORT with an explicit port.")
     url = urlsplit(base)
     if (
         url.scheme != "wss"
         or not url.hostname
-        or not url.port
+        or url.port is None
+        or not 1 <= url.port <= 65535
         or url.username is not None
         or url.path not in {"", "/"}
         or any(char in base for char in "?#\\%")
     ):
         raise ValueError("Engine URL must be wss://HOST:PORT with no proxy path or credentials.")
-    return f"wss://{url.netloc}/app/{app or ''}"
+    host = url.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    return f"wss://{host}:{url.port}"
+
+
+def _engine_url(base: str, app: UUID | None) -> str:
+    return f"{canonical_engine_endpoint(base)}/app/{app or ''}"
 
 
 def _user_header(directory: str, user: str) -> str:
@@ -82,7 +90,10 @@ class _CertificateTransport:
         self._connect_ip = connect_ip
         self._socket: Any = None
         self._next_id = 0
-        self._lock = asyncio.Lock()
+        self._send_lock = asyncio.Lock()
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._reader: asyncio.Task[None] | None = None
+        self._read_error: QlikEngineError | None = None
 
     async def open(self, websocket_url: str) -> None:
         try:
@@ -112,6 +123,7 @@ class _CertificateTransport:
                 )
                 while (await self._receive()).get("method") != "OnConnected":
                     pass
+                self._reader = asyncio.create_task(self._read_replies())
         except TimeoutError as exc:
             raise QlikEngineError("Timed out waiting for the direct Engine session.") from exc
         except ssl.SSLCertVerificationError as exc:
@@ -140,6 +152,25 @@ class _CertificateTransport:
             raise QlikEngineError("The Engine sent an unexpected JSON-RPC message.")
         return message
 
+    def _fail_pending(self, error: QlikEngineError) -> None:
+        self._read_error = error
+        for reply in self._pending.values():
+            if not reply.done():
+                reply.set_exception(type(error)(str(error)))
+
+    async def _read_replies(self) -> None:
+        # Only this task reads the socket. Notifications and late replies to
+        # timed-out calls must not consume another request's response.
+        try:
+            while True:
+                message = await self._receive()
+                request_id = message.get("id")
+                reply = self._pending.get(request_id) if type(request_id) is int else None
+                if reply is not None and not reply.done():
+                    reply.set_result(message)
+        except QlikEngineError as exc:
+            self._fail_pending(exc)
+
     async def rpc(
         self,
         handle: int,
@@ -149,38 +180,56 @@ class _CertificateTransport:
     ) -> dict[str, Any]:
         from websockets.exceptions import ConnectionClosed
 
-        async with self._lock:
-            self._next_id += 1
-            request_id = self._next_id
-            request = {
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "handle": handle,
-                "method": method,
-                "params": params or [],
-            }
-            try:
-                async with asyncio.timeout(30 if timeout_ms is None else timeout_ms / 1000):
+        self._next_id += 1
+        request_id = self._next_id
+        request = {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "handle": handle,
+            "method": method,
+            "params": params or [],
+        }
+        reply = asyncio.get_running_loop().create_future()
+        try:
+            async with asyncio.timeout(30 if timeout_ms is None else timeout_ms / 1000):
+                async with self._send_lock:
+                    if self._read_error is not None:
+                        raise type(self._read_error)(str(self._read_error))
+                    if self._socket is None:
+                        raise QlikEngineError("The direct Engine connection closed.")
+                    self._pending[request_id] = reply
                     await self._socket.send(json.dumps(request))
-                    while True:
-                        message = await self._receive()
-                        if message.get("id") == request_id:
-                            break
-            except TimeoutError as exc:
-                raise QlikEngineError("Timed out waiting for an Engine response.") from exc
-            except ConnectionClosed as exc:
-                raise QlikEngineError("The direct Engine connection closed.") from exc
-            error = message.get("error")
-            if error is not None:
-                code = error.get("code") if isinstance(error, dict) else None
-                diagnostic = f" (code {code})" if type(code) is int else ""
-                raise QlikEngineError(f"Engine rejected the RPC{diagnostic}.")
-            result = message.get("result")
-            if not isinstance(result, dict):
-                raise QlikEngineError("The Engine returned an unexpected RPC result.")
-            return cast(dict[str, Any], result)
+                message = await reply
+        except TimeoutError as exc:
+            raise QlikEngineError("Timed out waiting for an Engine response.") from exc
+        except ConnectionClosed as exc:
+            raise QlikEngineError("The direct Engine connection closed.") from exc
+        finally:
+            self._pending.pop(request_id, None)
+            if not reply.done():
+                reply.cancel()
+            elif not reply.cancelled():
+                # A reader failure can race with a send failure or cancellation.
+                reply.exception()
+        error = message.get("error")
+        if error is not None:
+            code = error.get("code") if isinstance(error, dict) else None
+            diagnostic = f" (code {code})" if type(code) is int else ""
+            raise QlikEngineError(f"Engine rejected the RPC{diagnostic}.")
+        result = message.get("result")
+        if not isinstance(result, dict):
+            raise QlikEngineError("The Engine returned an unexpected RPC result.")
+        return cast(dict[str, Any], result)
 
     async def close(self) -> None:
-        if self._socket is not None:
-            socket, self._socket = self._socket, None
-            await socket.close()
+        self._fail_pending(QlikEngineError("The direct Engine connection closed."))
+        reader, self._reader = self._reader, None
+        if reader is not None:
+            reader.cancel()
+        try:
+            if self._socket is not None:
+                socket, self._socket = self._socket, None
+                await socket.close()
+        finally:
+            if reader is not None:
+                await asyncio.gather(reader, return_exceptions=True)

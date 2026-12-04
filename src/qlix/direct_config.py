@@ -20,12 +20,16 @@ class DirectProfile:
 _REQUIRED_KEYS = ("engine_url", "cert_dir", "user_directory", "user_id")
 
 
-def load_direct_profile(name: str) -> DirectProfile:
+def direct_config_path() -> Path:
     xdg_root = os.getenv("XDG_CONFIG_HOME")
     root = Path(xdg_root) if xdg_root else Path.home() / ".config"
     if not root.is_absolute():
         raise ValueError("XDG_CONFIG_HOME must be an absolute path for qlix profiles.")
-    path = root / "qlix" / "config.toml"
+    return root / "qlix" / "config.toml"
+
+
+def load_direct_profile(name: str, *, path: Path | None = None) -> DirectProfile:
+    path = path if path is not None else direct_config_path()
     try:
         with path.open("rb") as source:
             config = tomllib.load(source)
