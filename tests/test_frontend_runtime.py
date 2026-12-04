@@ -1175,7 +1175,14 @@ def test_qlikfile_export_is_private_repeatable_and_never_mutates(
                 ]
             }
         assert method == "GetVariables"
-        assert params == [{"qShowReserved": False, "qShowConfig": False, "qShowSession": False}]
+        assert params == [
+            {
+                "qType": "variable",
+                "qShowReserved": False,
+                "qShowConfig": False,
+                "qShowSession": False,
+            }
+        ]
         return {
             "qList": [
                 {

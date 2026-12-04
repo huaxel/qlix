@@ -51,6 +51,25 @@ qlix app export Qlikfile.toml --target dev --output "$work/frontend.json"
 
 This captures the visible persistent frontend, including nested objects and master definitions, through the target's policy-bound PEM connection. The artifact records its visibility limits and does not establish ownership. Definitions can include sensitive literals; keep the file outside Git and review before sharing. This is not a full app backup or an importable YAML project. Add `--include-variables` only if you need variable definitions; it requests no evaluated values and excludes system, reserved, and session variables. Definitions may include credentials or other sensitive literals. `--include-bookmarks` includes the IDs and titles of visible `bookmark` objects only. It does not retrieve saved selections or layout patches, and cannot restore a bookmark. Bookmark and snapshot objects themselves are always left out of the frontend snapshot because they store selection state or captured chart data; the artifact lists them under `omitted`. Titles may also contain sensitive information.
 
+## Bring existing objects under Git management
+
+```sh
+qlix app adopt Qlikfile.toml --target dev --output adopted-baseline.json
+qlix app plan Qlikfile.toml --target dev --baseline adopted-baseline.json --output plan.json
+```
+
+`app adopt` needs only the `read` capability and never changes the app. Write
+the sheet YAML with the **existing** object IDs you want to manage, then run it.
+For each declared ID it reports `matches`, `differs`, `different_parent`, or
+`missing`. Only when every declared object already matches does it write an
+ownership baseline (exit 0). Otherwise it writes nothing and exits 2: edit the
+YAML until it describes the live objects exactly, then adopt again. Objects the
+YAML does not declare stay unmanaged and are never claimed.
+
+Pass the baseline to `app plan --baseline` so later YAML edits become reviewed
+updates instead of ownership conflicts. Adoption only claims objects; it does
+not convert an app to YAML for you.
+
 ## Create a blank app (direct PEM only)
 
 Use a dedicated Qlikfile target with no app UUID, bound to a trusted local policy
