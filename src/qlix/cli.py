@@ -8,6 +8,7 @@ import os
 import sys
 from functools import partial
 from importlib.metadata import version
+from importlib.resources import files
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -30,6 +31,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=version("qlix"))
     commands = parser.add_subparsers(dest="op", required=True)
     broker.add_commands(commands)
+    commands.add_parser("skill", help="print this build's bundled agent guide (offline)")
     direct = commands.add_parser(
         "direct",
         help="read Engine metadata using a PEM client certificate",
@@ -533,6 +535,9 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_ERROR
         raise
     try:
+        if args.op == "skill":
+            sys.stdout.write(files("qlix").joinpath("SKILL.md").read_text(encoding="utf-8"))
+            return 0
         if args.op == "app" and args.app_op == "check":
             from .appcheck import run as run_app_check
 

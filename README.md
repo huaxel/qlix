@@ -8,6 +8,8 @@ A standalone CLI and Python library for the Qlik Sense Engine API (QIX), plus a 
 
 Start with the [CLI quick reference](CLI.md) for command examples, JSON output, and exit codes. The [backlog](BACKLOG.md) tracks the Qlikfile and data-catalog work. This README describes the source checkout; check `qlix --version` when using an installed release.
 
+For agent-assisted work, `qlix skill` prints the `SKILL.md` bundled with that installation. It runs offline and does not register anything in your agent harness.
+
 ## Install
 
 Requires Python 3.12+ on Unix.

@@ -21,3 +21,4 @@ jobs:
       - run: node --test tests/frontend_ui_acceptance.test.mjs
       - run: uv build
       - run: uv run twine check --strict dist/*
+      - run: bash scripts/check-wheel-skill.sh dist/*.whl
