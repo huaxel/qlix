@@ -334,6 +334,9 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(json.loads(snapshot.read_text())["modelFields"], ["demo"])
                 self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
                 self.assertEqual(output.stat().st_mode & 0o777, 0o700)
+                state = json.loads((output / "state.json").read_text())
+                self.assertEqual(set(state) >= {"objects", "masters", "modelFields"}, True)
+                self.assertEqual((output / "state.json").stat().st_mode & 0o777, 0o600)
                 self._call(env, "inspect", "--app", app, "--output-dir", str(output), ok=False)
                 spec = str(PACKAGE.parents[1] / "examples/synthetic-smoke.yaml")
                 self.assertTrue(

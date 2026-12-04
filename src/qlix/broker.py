@@ -795,7 +795,7 @@ async def serve(
 
                 state = await capture_live(doc)
                 snapshot, library = inspection_documents(state, app)
-                return {"snapshot": snapshot, "library": library}
+                return {"snapshot": snapshot, "library": library, "state": state}
             if op == "model":
                 from qlix.model import read_model
 

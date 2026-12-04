@@ -26,4 +26,4 @@ Use UUIDs and default JSON for automation; `--table` is for interactive reading.
 ## Read statuses, not just exit codes
 
 - Target-aware `app` commands use exit `1` for runtime, policy, or configuration errors and `2` for check failures, conflicts, or drift. A `0` from `app check` can still mean `not_verified`; a `0` from `app plan` can still need review.
-- Legacy `dsl plan` can exit `0` with `status: conflicts`; require `status: reviewable` before considering apply. Read the actual phase and JSON status before reporting success.
+- `dsl plan` exits `2` with `status: conflicts` and `0` with `status: reviewable`; still require `status: reviewable` before considering apply. Read the actual phase and JSON status before reporting success.

@@ -159,3 +159,30 @@ def test_audits_include_container_show_conditions_and_mini_chart_dimension_field
     assert {"vTabFlag", "vItemFlag", "vMin", "vMax"} <= variables
     fields = {use.location: use.name for use in collect_fields(spec)}
     assert fields["sheets.s1.objects.t1.columns.m.mini_chart.dimension_field"] == "F_MINI"
+
+
+def test_plan_exits_two_on_conflicts_and_still_prints_the_plan(tmp_path, capsys):
+    import asyncio
+
+    from test_frontend_runtime import FakeDocument
+
+    from qlix.dsl.runtime import capture_live, inspection_documents
+
+    doc = FakeDocument()
+    # An existing, unowned object that reuses the spec's sheet ID.
+    doc.props["frontend_smoke__sheet__pilot"] = {
+        "qInfo": {"qId": "frontend_smoke__sheet__pilot", "qType": "sheet"},
+        "qMetaDef": {"title": "Created by hand"},
+        "cells": [],
+    }
+    snapshot, _ = inspection_documents(asyncio.run(capture_live(doc)), APP)
+    path = tmp_path / "app.json"
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+    args = ["dsl", "plan", str(SPEC), "--app", APP, "--snapshot", str(path)]
+    assert main(args) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "conflicts"
+    empty, library = inspection_documents(asyncio.run(capture_live(FakeDocument())), APP)
+    path.write_text(json.dumps(empty), encoding="utf-8")
+    (tmp_path / "library.json").write_text(json.dumps(library), encoding="utf-8")
+    assert main([*args, "--library", str(tmp_path / "library.json")]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "reviewable"
