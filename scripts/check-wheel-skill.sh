@@ -11,8 +11,13 @@ expected=$(cd -- "$(dirname -- "$0")/.." && pwd -P)/src/qlix/SKILL.md
 wheel=$(cd -- "$(dirname -- "$1")" && pwd -P)/$(basename -- "$1")
 umask 077
 smoke=$(mktemp -d)
-uv venv --offline "$smoke/venv"
-uv pip install --offline --python "$smoke/venv/bin/python" "$wheel"
+root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+# Resolve dependencies to the locked versions. This needs the package index
+# unless UV_OFFLINE=1 and the local uv cache already holds index metadata.
+uv export --project "$root" --frozen --no-dev --no-emit-project --no-hashes \
+    --extra browser --extra direct -o "$smoke/constraints.txt" > /dev/null
+uv venv "$smoke/venv"
+uv pip install --python "$smoke/venv/bin/python" -c "$smoke/constraints.txt" "$wheel"
 cd -- "$smoke"
 HOME="$smoke/empty-home" XDG_CONFIG_HOME="$smoke/empty-config" \
     QLIX_RUNTIME_DIR="$smoke/empty-runtime" "$smoke/venv/bin/qlix" skill > guide.md
