@@ -994,6 +994,7 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
         ("create", "needs_review", "reviewable"),
         ("missing_field", "blocked", "missing_fields"),
         ("missing_reload_marker", "blocked", "no_reload_marker"),
+        ("first_reload", "needs_review", "deferred"),
         ("conflict", "blocked", "conflicts"),
         ("reload_during_capture", None, None),
     ],
@@ -1006,6 +1007,7 @@ async def test_combined_read_only_plan_respects_reload_boundary(
     from uuid import UUID
 
     from qlix import app_plan
+    from qlix.artifacts import durable_json
     from qlix.direct_config import DirectProfile
     from qlix.policy import ResolvedTarget
 
@@ -1024,6 +1026,21 @@ async def test_combined_read_only_plan_respects_reload_boundary(
         policy_path=tmp_path / "policy.toml",
         direct=DirectProfile("wss://engine.invalid:4747", tmp_path, "TEST", "user"),
     )
+    bootstrap = "blank" if scenario == "first_reload" else None
+    if bootstrap is not None:
+        directory = tmp_path / "policy.toml.creation"
+        directory.mkdir(mode=0o700)
+        durable_json(
+            directory / "blank.json",
+            {
+                "kind": "qlix/app-creation",
+                "schemaVersion": 1,
+                "target": "blank",
+                "endpoint": "wss://engine.invalid:4747",
+                "appId": APP,
+                "status": "acknowledged",
+            },
+        )
     script = "LET x = 1;"
     sheet = (Path(__file__).resolve().parents[1] / "examples/bi-as-code.yaml").read_bytes()
     observations = 0
@@ -1043,12 +1060,17 @@ async def test_combined_read_only_plan_respects_reload_boundary(
         return {
             "qLastReloadTime": (
                 None
-                if scenario == "missing_reload_marker"
+                if scenario in {"missing_reload_marker", "first_reload"}
                 else "changed"
                 if scenario == "reload_during_capture" and observations > 1
                 else "reviewed"
-            )
+            ),
+            "qHasData": False,
+            "qIsOpenedWithoutData": False,
         }
+
+    async def tables_and_keys():
+        return {"qtr": [], "qk": []}
 
     async def capture(document):
         nonlocal model_reads
@@ -1064,16 +1086,226 @@ async def test_combined_read_only_plan_respects_reload_boundary(
     monkeypatch.setattr(app_plan, "get_script", get_script)
     monkeypatch.setattr(app_plan, "capture_live", capture)
     doc.get_app_layout = app_layout
+    doc.get_tables_and_keys = tables_and_keys
     if expected is None:
         with pytest.raises(app_plan.ReviewError, match="changed while planning"):
             await app_plan.plan_app(target, script.encode(), sheet, None)
     else:
-        plan = await app_plan.plan_app(target, script.encode(), sheet, None)
+        plan = await app_plan.plan_app(
+            target, script.encode(), sheet, None, first_reload_from=bootstrap
+        )
         assert plan["status"] == expected
         assert plan["phases"]["frontend"] == frontend
         assert plan["phases"]["reload"] == (
-            "after_script_save" if scenario == "script_change" else "unverified"
+            "after_script_save"
+            if scenario == "script_change"
+            else "first_reload"
+            if bootstrap
+            else "unverified"
         )
-        assert model_reads == (0 if scenario in {"script_change", "missing_reload_marker"} else 1)
+        assert model_reads == (
+            0 if scenario in {"script_change", "missing_reload_marker", "first_reload"} else 1
+        )
         assert (plan["frontendReview"] is not None) == (scenario in {"create", "conflict"})
     assert not doc.calls and not doc.saves
+
+
+@pytest.mark.parametrize("include_variables", [False, True])
+@pytest.mark.parametrize("include_bookmarks", [False, True])
+def test_qlikfile_export_is_private_repeatable_and_never_mutates(
+    tmp_path, monkeypatch, capsys, include_variables, include_bookmarks
+):
+    import stat
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from qlix import app_export
+    from qlix.cli import main
+    from qlix.direct_config import DirectProfile
+    from qlix.policy import ResolvedTarget
+
+    doc = FakeDocument()
+    doc.handle = 7
+    doc.props["other-sheet"] = {
+        "qInfo": {"qId": "other-sheet", "qType": "sheet"},
+        "qMetaDef": {"title": "Private sheet title"},
+        "cells": [],
+    }
+    # Persistent generics that capture selection state or chart data.
+    doc.props["savedBk"] = {
+        "qInfo": {"qId": "savedBk", "qType": "bookmark"},
+        "qBookmark": {"qStateData": [{"qFieldItems": ["selected secret"]}]},
+    }
+    doc.props["savedSnap"] = {
+        "qInfo": {"qId": "savedSnap", "qType": "snapshot"},
+        "qData": "captured secret",
+    }
+    endpoint = "wss://engine.invalid:4747"
+    target = ResolvedTarget(
+        name="smoke",
+        transport="direct",
+        connection="work",
+        app_id=UUID(APP),
+        capabilities=frozenset({"read"}),
+        policy_path=tmp_path / "policy.toml",
+        direct=DirectProfile(endpoint, tmp_path, "TEST", "user"),
+    )
+    opens = []
+
+    async def open_doc(app):
+        assert app == APP
+        return doc
+
+    reads = []
+
+    async def rpc(handle, method, params):
+        reads.append(method)
+        assert handle == 7
+        if method == "GetBookmarks":
+            assert params == [{"qTypes": ["bookmark"], "qIncludePatches": False}]
+            return {
+                "qList": [
+                    {
+                        "qInfo": {"qId": "zBk", "qType": "bookmark"},
+                        "qMeta": {"title": "Pilot", "owner": "not exported"},
+                        "qData": {"selections": ["not exported"]},
+                    },
+                    {"qInfo": {"qId": "aBk", "qType": "bookmark"}},
+                ]
+            }
+        assert method == "GetVariables"
+        assert params == [{"qShowReserved": False, "qShowConfig": False, "qShowSession": False}]
+        return {
+            "qList": [
+                {
+                    "qName": "zVar",
+                    "qDefinition": "=Sum(Value)",
+                    "qIsScriptCreated": True,
+                    "qText": "not exported",
+                },
+                {"qName": "aVar", "qDefinition": ""},
+                {"qName": "Reserved", "qIsReserved": True},
+            ]
+        }
+
+    @asynccontextmanager
+    async def session(selected, operation):
+        assert selected is target and operation == "read"
+        opens.append(operation)
+        yield SimpleNamespace(open_doc=open_doc, rpc=rpc)
+
+    monkeypatch.setattr(app_export, "resolve_target", lambda *a, **k: target)
+    monkeypatch.setattr(app_export, "open_direct_session", session)
+    manifest = Path(__file__).resolve().parents[1] / "examples/Qlikfile.toml"
+    outputs = [tmp_path / f"export-{index}.json" for index in range(2)]
+    for path in outputs:
+        args = ["app", "export", str(manifest), "--target", "smoke", "--output", str(path)]
+        if include_variables:
+            args.append("--include-variables")
+        if include_bookmarks:
+            args.append("--include-bookmarks")
+        assert main(args) == 0
+        assert "Private sheet title" not in capsys.readouterr().out
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert main(args) == 1  # Existing output is refused before opening the app.
+    assert opens == ["read", "read"]
+    assert outputs[0].read_bytes() == outputs[1].read_bytes()
+    export = json.loads(outputs[0].read_text())
+    assert export["schemaVersion"] == 1 and export["kind"] == "qlix/frontend-export"
+    assert export["snapshot"]["sheets"][0]["title"] == "Private sheet title"
+    assert export["scope"]["publishedAndCommunityCoverage"] == "not_verified"
+    assert (
+        reads == (["GetVariables"] * include_variables + ["GetBookmarks"] * include_bookmarks) * 2
+    )
+    assert "not exported" not in outputs[0].read_text()
+    assert "secret" not in outputs[0].read_text()
+    assert "objects" not in export["snapshot"]
+    assert "bookmarkAndSnapshotObjects" in export["scope"]["omitted"]
+    if include_bookmarks:
+        assert export["bookmarks"] == [
+            {"id": "aBk", "title": None},
+            {"id": "zBk", "title": "Pilot"},
+        ]
+        assert "bookmarkSelections" in export["scope"]["omitted"]
+    else:
+        assert "bookmarks" not in export and "bookmarks" in export["scope"]["omitted"]
+    if include_variables:
+        assert "variables" not in export["scope"]["omitted"]
+        assert export["variables"] == [
+            {"name": "aVar", "definition": ""},
+            {"name": "zVar", "definition": "=Sum(Value)", "scriptCreated": True},
+        ]
+    else:
+        assert "variables" not in export
+        assert "variables" in export["scope"]["omitted"]
+    assert not doc.calls and doc.saves == 0
+
+
+@pytest.mark.parametrize(
+    ("transport", "grants", "message"),
+    [
+        ("direct", frozenset(), "does not grant"),
+        ("sso", frozenset({"read"}), "requires a direct Engine adapter"),
+    ],
+)
+async def test_qlikfile_export_refuses_before_connecting(
+    tmp_path, monkeypatch, transport, grants, message
+):
+    from uuid import UUID
+
+    from qlix import app_export
+    from qlix.policy import ResolvedTarget
+
+    def no_session(*args):
+        pytest.fail("must refuse before opening a transport")
+
+    monkeypatch.setattr(app_export, "open_direct_session", no_session)
+    target = ResolvedTarget("smoke", transport, "work", UUID(APP), grants, tmp_path / "policy.toml")
+    with pytest.raises(ValueError, match=message):
+        await app_export.export_app(target)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {},
+        {"qList": [{"qName": "v"}]},
+        {
+            "qList": [
+                {"qName": "v", "qDefinition": "0"},
+                {"qName": "v", "qDefinition": "1"},
+            ]
+        },
+    ],
+)
+async def test_export_refuses_incomplete_or_ambiguous_variable_inventory(reply):
+    from types import SimpleNamespace
+
+    from qlix.app_export import _variable_definitions
+
+    async def rpc(*args):
+        return reply
+
+    with pytest.raises(ApplyError):
+        await _variable_definitions(SimpleNamespace(rpc=rpc), SimpleNamespace(handle=1))
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {},
+        {"qList": [{"qInfo": {"qType": "bookmark"}}]},
+        {"qList": [{"qInfo": {"qId": "x", "qType": "bookmark"}}] * 2},
+    ],
+)
+async def test_export_refuses_incomplete_or_ambiguous_bookmark_inventory(reply):
+    from types import SimpleNamespace
+
+    from qlix.app_export import _bookmark_inventory
+
+    async def rpc(*args):
+        return reply
+
+    with pytest.raises(ApplyError):
+        await _bookmark_inventory(SimpleNamespace(rpc=rpc), SimpleNamespace(handle=1))

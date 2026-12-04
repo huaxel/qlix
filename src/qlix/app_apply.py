@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import app_frontend, app_reload, broker, script_apply
+from .app_create import CreationReceiptError, creation_evidence, first_reload_claim
 from .artifacts import durable_json
 from .dsl.field_audit import collect_fields
 from .dsl.planner import canonical_json, load_plan_json
@@ -72,6 +73,8 @@ def _transition(
     stamp: str | None,
     script_status: str,
     origin: dict[str, Any],
+    *,
+    first_reload: bool = False,
 ) -> None:
     if previous is not None:
         if any(previous.get(key) != value for key, value in origin.items()):
@@ -87,9 +90,11 @@ def _transition(
         raise app_frontend.ReviewError(
             "Script phase requires a new run and a reviewed script change."
         )
-    if phase == "reload" and (prior_phase != "script" or script_status != "noop" or stamp is None):
+    if phase == "reload" and (
+        prior_phase != "script" or script_status != "noop" or (stamp is None and not first_reload)
+    ):
         raise app_frontend.ReviewError(
-            "Reload requires a verified script phase and a fresh no-op script plan with a reload marker."
+            "Reload requires a verified script phase and a fresh no-op script plan with a reload marker or acknowledged creation receipt."
         )
     if phase == "frontend":
         if script_status != "noop" or stamp is None or prior_phase not in {None, "reload"}:
@@ -120,6 +125,22 @@ def run(args: argparse.Namespace) -> int:
         report = load_plan_json(args.review_plan)
         binding = {"appId": str(target.app_id), "endpoint": direct_endpoint(target)}
         script_plan, stamp = _review(report, args.confirm_plan, binding, script, sheet)
+        first_reload = "firstReload" in report
+        claim = None
+        if first_reload:
+            evidence = report["firstReload"]
+            source = evidence.get("creationTarget") if isinstance(evidence, dict) else None
+            if (
+                phase != "reload"
+                or stamp is not None
+                or not isinstance(source, str)
+                or report.get("phases", {}).get("reload") != "first_reload"
+                or evidence != creation_evidence(target, source)
+            ):
+                raise app_frontend.ReviewError(
+                    "First-reload review does not match the creation receipt or phase."
+                )
+            claim = first_reload_claim(target, source)
         frontend = report.get("frontendReview")
         spec = parse_spec(sheet.decode("utf-8"))
         require_live_supported(spec)
@@ -144,7 +165,9 @@ def run(args: argparse.Namespace) -> int:
         state_path = directory / "run.json"
         previous = load_plan_json(state_path) if state_path.exists() else None
         origin = {"schemaVersion": 1, "target": binding, "sourceSha256": report["sourceSha256"]}
-        _transition(previous, phase, stamp, script_plan["status"], origin)
+        _transition(
+            previous, phase, stamp, script_plan["status"], origin, first_reload=first_reload
+        )
         phase_directory = directory / phase
         phase_directory.mkdir(mode=0o700)
         durable_json(phase_directory / "reviewed-app-plan.json", report)
@@ -159,7 +182,12 @@ def run(args: argparse.Namespace) -> int:
             fields = tuple(sorted({use.name for use in collect_fields(spec)}))
             result = run_stoppable(
                 app_reload._execute(
-                    target, script_plan, fields, phase_directory, expected_before=stamp
+                    target,
+                    script_plan,
+                    fields,
+                    phase_directory,
+                    expected_before=stamp,
+                    first_reload_claim=claim,
                 )
             )
         else:
@@ -184,7 +212,12 @@ def run(args: argparse.Namespace) -> int:
             )
         )
         return EXIT_OK
-    except (app_frontend.ReviewError, app_reload.ReloadCheckError, PreflightError) as exc:
+    except (
+        app_frontend.ReviewError,
+        app_reload.ReloadCheckError,
+        CreationReceiptError,
+        PreflightError,
+    ) as exc:
         code = EXIT_CHECK_FAILED
         error = exc.public_reason if isinstance(exc, PreflightError) else str(exc)
     except (Exception, KeyboardInterrupt) as exc:

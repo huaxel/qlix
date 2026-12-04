@@ -27,7 +27,10 @@ SCRIPT = "LET x = 1;"
         ("stale_reopen", "save_acknowledged", ["reload", "save"], app_reload.ReloadCheckError),
     ],
 )
-async def test_guarded_reload_phases(tmp_path, monkeypatch, fault, stage, operations, error):
+@pytest.mark.parametrize("first_reload", [False, True])
+async def test_guarded_reload_phases(
+    tmp_path, monkeypatch, fault, stage, operations, error, first_reload
+):
     monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
     target = ResolvedTarget(
         name="smoke",
@@ -45,16 +48,22 @@ async def test_guarded_reload_phases(tmp_path, monkeypatch, fault, stage, operat
     }
     calls = []
     opens = 0
-    timestamp = "before"
+    timestamp = None if first_reload else "before"
     journal = tmp_path / "journal.json"
+    claim = tmp_path / "first-reload.json" if first_reload else None
 
     async def get_script(session, handle):
         return "edited" if fault == "drift" else SCRIPT
 
     async def layout():
         return {
-            "qLastReloadTime": "before" if fault == "stale_reopen" and opens == 2 else timestamp
+            "qLastReloadTime": "before" if fault == "stale_reopen" and opens == 2 else timestamp,
+            "qHasData": timestamp is not None,
+            "qIsOpenedWithoutData": False,
         }
+
+    async def tables():
+        return {"qtr": [] if timestamp is None else [{"qName": "Smoke"}], "qk": []}
 
     async def field_exists(field):
         assert field == "SmokeValue"
@@ -62,7 +71,9 @@ async def test_guarded_reload_phases(tmp_path, monkeypatch, fault, stage, operat
 
     async def open_doc(app):
         assert app == str(APP)
-        return SimpleNamespace(handle=7, get_app_layout=layout, field_exists=field_exists)
+        return SimpleNamespace(
+            handle=7, get_app_layout=layout, get_tables_and_keys=tables, field_exists=field_exists
+        )
 
     @asynccontextmanager
     async def session(selected, operation):
@@ -74,6 +85,8 @@ async def test_guarded_reload_phases(tmp_path, monkeypatch, fault, stage, operat
     async def reload(session, handle):
         nonlocal timestamp
         assert json.loads(journal.read_text())["stage"] == "reload_attempted"
+        if claim is not None:
+            assert json.loads(claim.read_bytes())["status"] == "attempted"
         calls.append("reload")
         if fault == "reload_lost":
             raise ReloadUncertainError("lost reply")
@@ -91,11 +104,22 @@ async def test_guarded_reload_phases(tmp_path, monkeypatch, fault, stage, operat
     monkeypatch.setattr(app_reload, "reload_open_document", reload)
     monkeypatch.setattr(app_reload, "save_script", save)
     if error is None:
-        report = await app_reload._execute(target, plan, ("SmokeValue",), tmp_path)
+        report = await app_reload._execute(
+            target, plan, ("SmokeValue",), tmp_path, first_reload_claim=claim
+        )
         assert report["status"] == "verified" and report["saved"] and opens == 2
     else:
         with pytest.raises(error):
-            await app_reload._execute(target, plan, ("SmokeValue",), tmp_path)
+            await app_reload._execute(
+                target, plan, ("SmokeValue",), tmp_path, first_reload_claim=claim
+            )
+    if first_reload and fault == "reload_lost":
+        another_run = tmp_path / "another-run"
+        another_run.mkdir()
+        with pytest.raises(FileExistsError):
+            await app_reload._execute(
+                target, plan, ("SmokeValue",), another_run, first_reload_claim=claim
+            )
     assert calls == operations
     assert (json.loads(journal.read_text())["stage"] if journal.exists() else None) == stage
 
@@ -169,3 +193,35 @@ capabilities = ["OPERATION"]
     assert main([*args, reviewed["planHash"]]) == 0
     assert calls == [(APP, reviewed["planHash"], ("SmokeValue",))]
     assert json.loads(capsys.readouterr().out)["status"] == "verified"
+
+
+EMPTY = {"qtr": [], "qk": []}
+LOADED = {"qtr": [{"qName": "T", "qFields": [{"qName": "F"}]}], "qk": []}
+
+
+@pytest.mark.parametrize(
+    ("layout", "tables"),
+    [
+        ({}, LOADED),
+        ({}, {}),
+        ({}, {"qtr": [], "qk": [{"qTables": ["A", "B"]}]}),
+        ({"qIsOpenedWithoutData": True}, EMPTY),
+        ({"qHasData": False, "qIsOpenedWithoutData": True}, EMPTY),
+        ({"qHasData": True, "qIsOpenedWithoutData": False}, EMPTY),
+        ({"qHasData": False, "qIsOpenedWithoutData": False, "qLastReloadTime": "x"}, EMPTY),
+    ],
+)
+def test_first_reload_refuses_incomplete_or_nonblank_model(layout, tables):
+    with pytest.raises(app_reload.ReloadCheckError):
+        app_reload.require_blank_model(layout, tables)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    [
+        {},  # Observed on Qlik Sense Enterprise for a newly created app.
+        {"qHasData": False, "qIsOpenedWithoutData": False, "qLastReloadTime": ""},
+    ],
+)
+def test_first_reload_accepts_blank_model_with_empty_inventory(layout):
+    app_reload.require_blank_model(layout, EMPTY)
