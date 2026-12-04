@@ -25,7 +25,14 @@ async def _variable_definitions(session: EngineSession, doc: Document) -> list[d
     reply = await session.rpc(
         doc.handle,
         "GetVariables",
-        [{"qShowReserved": False, "qShowConfig": False, "qShowSession": False}],
+        [
+            {
+                "qType": "variable",
+                "qShowReserved": False,
+                "qShowConfig": False,
+                "qShowSession": False,
+            }
+        ],
     )
     rows = reply.get("qList") if isinstance(reply, dict) else None
     if not isinstance(rows, list):

@@ -223,6 +223,18 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="include bookmark IDs and titles, not saved selections",
     )
+    app_adopt = app_ops.add_parser(
+        "adopt",
+        help="claim existing objects declared in the sheet YAML (read-only)",
+        description=(
+            "Compare each object ID declared in the sheet YAML with the live app. "
+            "Write an ownership baseline only if every declared object already "
+            "matches. Pass it to 'app plan --baseline' to manage those objects."
+        ),
+    )
+    app_adopt.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
+    app_adopt.add_argument("--target", required=True)
+    app_adopt.add_argument("--output", type=Path, required=True, help="new ownership baseline file")
     app_plan = app_ops.add_parser("plan", help="make one read-only plan for QVS and sheets")
     app_plan.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
     app_plan.add_argument("--target", required=True)
@@ -579,6 +591,12 @@ def main(argv: list[str] | None = None) -> int:
             from .appcheck import run as run_app_check
 
             return run_app_check(args)
+        if args.op == "app" and args.app_op == "adopt":
+            from .app_adopt import run as run_app_adopt
+
+            report, code = run_app_adopt(args)
+            print(json.dumps(report, indent=2))
+            return code
         if args.op == "app" and args.app_op == "plan":
             from .app_plan import run as run_app_plan
 

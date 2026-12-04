@@ -573,7 +573,12 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
             elif method == "GetVariables":
                 assert opened and handle == 7
                 assert params == [
-                    {"qShowReserved": False, "qShowConfig": False, "qShowSession": False}
+                    {
+                        "qType": "variable",
+                        "qShowReserved": False,
+                        "qShowConfig": False,
+                        "qShowSession": False,
+                    }
                 ]
                 result = {"qList": [{"qName": "vQlxExportFixture", "qDefinition": "314159"}]}
             elif method == "GetBookmarks":
