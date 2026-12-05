@@ -208,6 +208,12 @@ qlix dsl apply spec.yaml --app "$APP_ID" --snapshot inspection/app.json \
   --library inspection/library.json --review-plan review.json
 ```
 
+Since 0.3.4, `dsl compile --summary` prints a validated
+sheet and object inventory and `--output PATH` writes JSON to a new private
+file. The parent directory must exist. Existing paths, including source aliases,
+are refused. These flags can be combined; use `--indent N` to change JSON
+indentation. `--check` cannot be combined with `--summary` or `--output`.
+
 Compilation, field auditing, UI manifest generation, planning, and apply preview are offline. `dsl plan` exits 2 when the plan has conflicts (the JSON is still printed); scripts should also check that the JSON status is `reviewable` before passing the plan to apply. `validate-expressions` uses the named broker for metadata-only checks of expressions, fields, variables, and bookmarks. Use `qlix dsl ui-schema` to export the acceptance suite schema. To run a compiled manifest, use `qlix dsl ui-run manifest.json --driver /path/to/trusted-driver.mjs --output report.json` (requires Node.js).
 
 The driver is executable local code, not a downloaded manifest dependency. It exports `async withTab({baseUrl, appId}, run)`, supplies an authenticated tab on the intended disposable app's sheet, awaits `run(tab)` once, and owns cleanup. The tab must expose `playwright`, `goto`, `reload`, `getAXState`, and `dev.logs` as used by the packaged runner. Keep driver stdout clear. The CLI writes a new private report and exits nonzero on assertion failure. It does not open a browser, start SSO, or manage Qlik slots on the driver's behalf; use a driver that reuses the authorized browser session. This integration is tested offline, not live.

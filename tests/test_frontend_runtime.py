@@ -1116,6 +1116,8 @@ def test_qlikfile_export_is_private_repeatable_and_never_mutates(
     tmp_path, monkeypatch, capsys, include_variables, include_bookmarks
 ):
     import stat
+    import subprocess
+    import sys
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     from uuid import UUID
@@ -1130,6 +1132,11 @@ def test_qlikfile_export_is_private_repeatable_and_never_mutates(
     doc.props["other-sheet"] = {
         "qInfo": {"qId": "other-sheet", "qType": "sheet"},
         "qMetaDef": {"title": "Private sheet title"},
+        "cells": [],
+    }
+    doc.props["z-fixture-community"] = {
+        "qInfo": {"qId": "z-fixture-community", "qType": "sheet"},
+        "qMetaDef": {"title": "Second private sheet title"},
         "cells": [],
     }
     # Persistent generics that capture selection state or chart data.
@@ -1246,6 +1253,26 @@ def test_qlikfile_export_is_private_repeatable_and_never_mutates(
     else:
         assert "variables" not in export
         assert "variables" in export["scope"]["omitted"]
+    if not include_variables and not include_bookmarks:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(manifest.parents[1] / "scripts/check-export-fixture.py"),
+                str(outputs[0]),
+                "--app",
+                APP,
+                "--published-sheet",
+                "other-sheet",
+                "--community-sheet",
+                "z-fixture-community",
+                "--sheets-only",
+            ],
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert json.loads(result.stdout)["opt_in_metadata_omitted"] is True
     assert not doc.calls and doc.saves == 0
 
 
