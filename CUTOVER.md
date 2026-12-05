@@ -4,12 +4,15 @@
 
 ## Current Atom state
 
-Atom `main` resolves published qlix 0.3.2. The unmerged QLX-11 worktree
-resolves 0.3.3, uses the packaged planning, inspection and schema commands,
-and checks the PRI consumer script and sheet spec together through an offline
-Qlikfile. The data-free gate passed; no Qlik deployment was performed for this
-cutover. The compiler's file output and validated inventory, and the live
-apply wrapper, remain in Atom.
+Atom `main` pins published qlix 0.3.4 and has retired the offline compiler, reader
+and schema wrappers (`compile_frontend.py`, `diff_frontend.py`,
+`inspect_frontend.py`, two schema exporters and `validate_frontend_fields.py`).
+The packaged planning, inspection, compile, schema, acceptance and field-audit
+commands replaced them, the PRI consumer script and sheet spec are checked
+together through an offline Qlikfile, and the data-free gate passes. The
+compiler's validated inventory and exclusive file output ship in 0.3.4. Only
+the live `apply_frontend.py` wrapper remains. No Qlik deployment was performed
+for this cutover.
 
 ## Cutover criteria
 
@@ -18,8 +21,8 @@ The goal is a working replacement for each workflow the consumers still need, no
 | Workflow | Evidence | Before retiring the original |
 | --- | --- | --- |
 | Dotfiles browser sign-in, reuse, and app/sheet metadata | Live two-terminal Rex smoke passed; idle/disconnect/error handling covered by subprocess tests. | Done for the local cutover; legacy broker and duplicate tests removed. |
-| Atom frontend compiler, plan, and bundle provenance | Offline compiler, planner, and Qlik regression suites passed using the wheel in a disposable Atom checkout. | Keep domain artifacts in Atom and rerun after switching the pinned dependency. |
-| Atom inventory, master snapshots, and syntax validation | Live QIX sheet/field commands and a complete private snapshot reused one socket (53 sheets, 261 fields, 140 reported masters). A seeded transient syntax check passed with zero errors and its second socket was not retained. Fake QRS contract tests pass. | Verify QRS on an authorized deployment if needed by consumers, and check legacy file formats before deleting wrappers. |
+| Atom frontend compiler, plan, and bundle provenance | Offline compiler, planner, and Qlik regression suites passed using the wheel in a disposable Atom checkout; the 0.3.4 compiler matched the retired wrapper's JSON and summary byte for byte on the vehicle and PRI specs. | Done: Atom pins 0.3.4 and the compiler wrapper is retired. Rerun the domain suites after any further dependency bump. |
+| Atom inventory, master snapshots, and syntax validation | Live QIX sheet/field commands and a complete private snapshot reused one socket (53 sheets, 261 fields, 140 reported masters). A seeded transient syntax check passed with zero errors and its second socket was not retained. Fake QRS contract tests pass. | The generic reader is retired in favour of packaged `inspect`/`state.json`; keep Atom's domain snapshot and expression validators until their packaged equivalents cover their checks. Verify QRS on an authorized deployment if consumers need it. |
 | Atom frontend writes and recovery | Policy-bound PEM apply was exercised live; fake Engine tests cover the browser-broker path, drift rejection, and journal-before-write. | With separate authorization, exercise installed `qlix dsl apply` through browser SSO on a disposable app: verify persistence and private recovery artifacts, replan to no-op, refuse a stale plan before writes, and restore the fixture. PEM evidence does not close this gate. |
 | Atom script deployment/reload | Local diff, hash-bound plan, guarded script-only save, and a caller-owned persistent reload helper are implemented. The helper monitors but does not save, retry, or cancel persistent work. | On an authorized disposable app, prove script save and that the deployment reports terminal progress through `GetProgress(0)`. Integrate the helper without changing Atom’s readiness checks, recovery policy or save ordering. |
 | Atom browser acceptance | The installed CLI can export the suite schema, compile a manifest, and invoke the packaged runner through a trusted driver module. | Smoke-test a real driver on a disposable app; keep any Atom suites and fixtures that assert business behavior. |
