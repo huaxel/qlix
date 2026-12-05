@@ -14,7 +14,13 @@ def main() -> int:
     parser.add_argument("--app", required=True, type=UUID)
     parser.add_argument("--published-sheet", required=True)
     parser.add_argument("--community-sheet", required=True)
-    parser.add_argument("--bookmark", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--bookmark", help="Check the full synthetic fixture, including this bookmark"
+    )
+    mode.add_argument(
+        "--sheets-only", action="store_true", help="Check a default export without opt-in metadata"
+    )
     args = parser.parse_args()
     if args.published_sheet == args.community_sheet:
         parser.error("The two fixture sheet IDs must be different.")
@@ -25,8 +31,7 @@ def main() -> int:
         scope = bundle["scope"]
         app = str(args.app)
         sheets = {sheet["id"] for sheet in snapshot["sheets"]}
-        variables = bundle["variables"]
-        bookmarks = bundle["bookmarks"]
+        omitted = scope["omitted"]
         checks = {
             "format": bundle["kind"] == "qlix/frontend-export" and bundle["schemaVersion"] == 1,
             "app_binding": all(
@@ -35,16 +40,26 @@ def main() -> int:
             ),
             "published_fixture_visible": args.published_sheet in sheets,
             "community_fixture_visible": args.community_sheet in sheets,
-            "variable_definition": [
-                row["definition"] for row in variables if row["name"] == "vQlxExportFixture"
-            ]
-            == ["314159"],
-            "bookmark_visible": any(row["id"] == args.bookmark for row in bookmarks),
-            "bookmark_metadata_only": (
-                "bookmarkSelections" in scope["omitted"]
-                and all(set(row) == {"id", "title"} for row in bookmarks)
-            ),
+            "coverage_not_claimed": scope["publishedAndCommunityCoverage"] == "not_verified",
         }
+        if args.sheets_only:
+            checks["opt_in_metadata_omitted"] = all(
+                key in omitted and key not in bundle for key in ("variables", "bookmarks")
+            )
+        else:
+            variables = bundle["variables"]
+            bookmarks = bundle["bookmarks"]
+            checks.update(
+                variable_definition=[
+                    row["definition"] for row in variables if row["name"] == "vQlxExportFixture"
+                ]
+                == ["314159"],
+                bookmark_visible=any(row["id"] == args.bookmark for row in bookmarks),
+                bookmark_metadata_only=(
+                    "bookmarkSelections" in omitted
+                    and all(set(row) == {"id", "title"} for row in bookmarks)
+                ),
+            )
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         print(json.dumps({"error": "Invalid or incomplete export fixture artifact."}))
         return 1

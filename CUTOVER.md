@@ -2,6 +2,15 @@
 
 `qlix` owns generic connection, QIX/QRS and frontend delivery code. Atom owns deployment defaults and business behavior. Dotfiles owns installation, operator defaults and Rex wiring. Do not retain local import shims or vendor the package in either repository.
 
+## Current Atom state
+
+Atom `main` resolves published qlix 0.3.2. The unmerged QLX-11 worktree
+resolves 0.3.3, uses the packaged planning, inspection and schema commands,
+and checks the PRI consumer script and sheet spec together through an offline
+Qlikfile. The data-free gate passed; no Qlik deployment was performed for this
+cutover. The compiler's file output and validated inventory, and the live
+apply wrapper, remain in Atom.
+
 ## Cutover criteria
 
 The goal is a working replacement for each workflow the consumers still need, not a PyPI release or matching command names. A locally built wheel is sufficient for rehearsal. Before a shared checkout depends on the package, pin an artifact its consumers can install reproducibly; do not put a developer's checkout or home-directory path in the shared lockfile.
@@ -11,7 +20,7 @@ The goal is a working replacement for each workflow the consumers still need, no
 | Dotfiles browser sign-in, reuse, and app/sheet metadata | Live two-terminal Rex smoke passed; idle/disconnect/error handling covered by subprocess tests. | Done for the local cutover; legacy broker and duplicate tests removed. |
 | Atom frontend compiler, plan, and bundle provenance | Offline compiler, planner, and Qlik regression suites passed using the wheel in a disposable Atom checkout. | Keep domain artifacts in Atom and rerun after switching the pinned dependency. |
 | Atom inventory, master snapshots, and syntax validation | Live QIX sheet/field commands and a complete private snapshot reused one socket (53 sheets, 261 fields, 140 reported masters). A seeded transient syntax check passed with zero errors and its second socket was not retained. Fake QRS contract tests pass. | Verify QRS on an authorized deployment if needed by consumers, and check legacy file formats before deleting wrappers. |
-| Atom frontend writes and recovery | Fake Engine tests exercise drift rejection, journal-before-write, save, and verification. | With separate authorization, test on a disposable app: reviewed apply, reinspection/no-op, and drift rejection before writes. |
+| Atom frontend writes and recovery | Policy-bound PEM apply was exercised live; fake Engine tests cover the browser-broker path, drift rejection, and journal-before-write. | With separate authorization, exercise installed `qlix dsl apply` through browser SSO on a disposable app: verify persistence and private recovery artifacts, replan to no-op, refuse a stale plan before writes, and restore the fixture. PEM evidence does not close this gate. |
 | Atom script deployment/reload | Local diff, hash-bound plan, guarded script-only save, and a caller-owned persistent reload helper are implemented. The helper monitors but does not save, retry, or cancel persistent work. | On an authorized disposable app, prove script save and that the deployment reports terminal progress through `GetProgress(0)`. Integrate the helper without changing Atom’s readiness checks, recovery policy or save ordering. |
 | Atom browser acceptance | The installed CLI can export the suite schema, compile a manifest, and invoke the packaged runner through a trusted driver module. | Smoke-test a real driver on a disposable app; keep any Atom suites and fixtures that assert business behavior. |
 
@@ -38,7 +47,7 @@ Do not remove the remaining Atom implementation merely because a wheel builds or
 
 ## Dotfiles live smoke and retirement
 
-The installed `0.1.0` wheel completed interactive browser SSO on WSLg from Rex. A second Rex terminal reused the same named broker to list apps and read sheet metadata. No apps were changed. Dotfiles then removed its broker and duplicate lifecycle tests; its Justfile accepts an approved wheel and verifies the supplied release SHA-256 before handing it to `uv`. The old implementing files' uncommitted changes were backed up privately before removal. The Atom import switch remains a rehearsal, not a production dependency change. A later parity run reached the Hub but the Engine socket closed with code 1001 (reported as a likely session limit). The transient syntax check did not run and private snapshot capture was not reached. No automatic retry or persistent app change occurred.
+The installed `0.1.0` wheel completed interactive browser SSO on WSLg from Rex. A second Rex terminal reused the same named broker to list apps and read sheet metadata. No apps were changed. Dotfiles then removed its broker and duplicate lifecycle tests; its Justfile accepts an approved wheel and verifies the supplied release SHA-256 before handing it to `uv`. The old implementing files' uncommitted changes were backed up privately before removal. At the time of this smoke, the Atom import switch was still only a rehearsal. A later parity run reached the Hub but the Engine socket closed with code 1001 (reported as a likely session limit). The transient syntax check did not run and private snapshot capture was not reached. No automatic retry or persistent app change occurred.
 
 The updated broker subsequently passed the socket reuse and snapshot smoke in Rex: from zero Engine sockets, three metadata commands and a full private snapshot reached one successful open, with the same broker PID. The snapshot was mode `0600`; it was removed after counting metadata. A synthetic transient syntax check with a seeded variable increased the count to two, confirmed success, and left no cached Engine socket. There was no persistent save, reload, or app modification.
 

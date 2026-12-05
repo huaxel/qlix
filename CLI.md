@@ -37,7 +37,7 @@ qlix direct --profile work fields "$APP_ID"
 | `app plan [QLIKFILE] --target NAME --output FILE` | Read-only summary and private combined app review. Exit **2** when blocked; otherwise inspect the phase statuses. |
 | `app apply [QLIKFILE] --target NAME --phase PHASE` | Execute one [separately approved phase](README.md#apply-a-combined-plan-one-phase-at-a-time), with an exact review hash and private run directory. |
 | `inspect` (SSO only) | JSON summary pointing to a new directory containing `app.json` and `library.json` |
-| `dsl compile` | Compiled JSON; silent on successful `--check` |
+| `dsl compile` | Compiled JSON by default; `--check` is silent. Since 0.3.4, `--summary` prints a validated inventory and `--output` writes JSON to a new private file. |
 | `dsl plan` / `dsl apply` without `--apply` | JSON plan |
 | Successful live `dsl apply` | A text summary with the recovery directory, not JSON |
 

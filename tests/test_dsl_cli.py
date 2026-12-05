@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+import yaml
 from jsonschema import Draft202012Validator
 
 from qlix.cli import main
@@ -29,6 +31,86 @@ def test_invalid_spec_fails_cleanly(tmp_path, capsys):
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "duplicate" in json.loads(captured.err)["error"].lower()
+
+
+def test_compile_summary_and_private_payload_match_default_compile(tmp_path, capsys):
+    args = ["dsl", "compile", str(SPEC)]
+    assert main(args) == 0
+    default = json.loads(capsys.readouterr().out)
+    assert main([*args, "--summary"]) == 0
+    summary = capsys.readouterr().out
+    assert "App: " + default["app"] in summary
+    assert "Sheet " in summary and "pos=[" in summary
+    output = tmp_path / "payload.json"
+    assert main([*args, "--summary", "-o", str(output), "--indent", "4"]) == 0
+    assert capsys.readouterr().out == summary
+    assert (
+        output.read_text(encoding="utf-8")
+        == json.dumps(default, indent=4, ensure_ascii=False) + "\n"
+    )
+    assert output.stat().st_mode & 0o777 == 0o600
+    original = output.read_bytes()
+    assert main([*args, "--output", str(output)]) == 1
+    assert json.loads(capsys.readouterr().err)["error"]
+    assert output.read_bytes() == original
+    other = tmp_path / "default.json"
+    assert main([*args, "-o", str(other)]) == 0
+    assert capsys.readouterr().out == ""
+    assert json.loads(other.read_bytes()) == default
+
+
+def test_compile_summary_identifies_container_children(tmp_path, capsys):
+    spec = yaml.safe_load(SPEC.read_text(encoding="utf-8"))
+    objects = spec["sheets"]["pilot"]["objects"]
+    objects["tabs"] = {
+        "type": "container",
+        "position": objects["constant"].pop("position"),
+        "tabs": [{"object": "constant", "label": "Count"}],
+    }
+    source = tmp_path / "container.yaml"
+    source.write_text(yaml.safe_dump(spec), encoding="utf-8")
+    assert main(["dsl", "compile", str(source), "--summary"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    child = next(line for line in lines if line.split()[:2] == ["constant", "kpi"])
+    assert "in=tabs" in child and "pos=" not in child
+
+
+@pytest.mark.parametrize("alias", ["source", "hardlink", "symlink", "dangling"])
+def test_compile_output_never_replaces_existing_paths(tmp_path, capsys, alias):
+    source = tmp_path / "source.yaml"
+    original = SPEC.read_bytes()
+    source.write_bytes(original)
+    output = tmp_path / "output.json"
+    if alias == "source":
+        output = source
+    elif alias == "hardlink":
+        output.hardlink_to(source)
+    elif alias == "symlink":
+        output.symlink_to(source)
+    else:
+        output.symlink_to(tmp_path / "absent.json")
+    assert main(["dsl", "compile", str(source), "-o", str(output)]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and json.loads(captured.err)["error"]
+    assert source.read_bytes() == original
+    if alias in {"symlink", "dangling"}:
+        assert output.is_symlink()
+    if alias == "dangling":
+        assert not (tmp_path / "absent.json").exists()
+
+
+def test_compile_summary_rejects_invalid_input_without_writing(tmp_path, capsys):
+    spec = tmp_path / "bad.yaml"
+    spec.write_text("version: 1\nversion: 2\n", encoding="utf-8")
+    output = tmp_path / "absent.json"
+    assert main(["dsl", "compile", str(spec), "--summary", "-o", str(output)]) == 1
+    assert capsys.readouterr().out == ""
+    assert not output.exists()
+    assert main(["dsl", "compile", str(SPEC), "--check", "-o", str(output)]) == 1
+    assert not output.exists()
+    with pytest.raises(SystemExit) as exc:
+        main(["dsl", "compile", str(SPEC), "--check", "--summary"])
+    assert exc.value.code == 2
 
 
 def test_plan_rejects_snapshot_for_other_app(tmp_path, capsys):

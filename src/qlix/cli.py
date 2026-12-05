@@ -147,7 +147,11 @@ def _parser() -> argparse.ArgumentParser:
     operations = dsl.add_subparsers(dest="dsl_op", required=True)
     compile_cmd = operations.add_parser("compile")
     compile_cmd.add_argument("spec", type=Path)
-    compile_cmd.add_argument("--check", action="store_true", help="validate without JSON output")
+    compile_mode = compile_cmd.add_mutually_exclusive_group()
+    compile_mode.add_argument("--check", action="store_true", help="validate without JSON output")
+    compile_mode.add_argument("--summary", action="store_true", help="print a validated inventory")
+    compile_cmd.add_argument("-o", "--output", type=Path, help="write JSON to a new private file")
+    compile_cmd.add_argument("--indent", type=int, default=2, help="JSON indentation (default: 2)")
     operations.add_parser("schema")
     operations.add_parser("ui-schema", help="print the UI acceptance suite JSON Schema")
     ui_run = operations.add_parser(
@@ -293,7 +297,6 @@ def _read_broker_input(path: Path) -> str:
 
 
 def _dsl(args: argparse.Namespace) -> Any:
-    from .dsl.compiler import compile_spec_to_dict
     from .dsl.planner import load_plan_json, plan_frontend
     from .dsl.schema import frontend_json_schema
     from .dsl.spec import QlikSpecError, parse_spec
@@ -302,8 +305,18 @@ def _dsl(args: argparse.Namespace) -> Any:
         if args.dsl_op == "schema":
             return frontend_json_schema()
         if args.dsl_op == "compile":
-            compiled = compile_spec_to_dict(args.spec)
-            return None if args.check else compiled
+            from .compile_frontend import compile_frontend
+
+            sys.stdout.write(
+                compile_frontend(
+                    args.spec,
+                    check=args.check,
+                    summary=args.summary,
+                    output=args.output,
+                    indent=args.indent,
+                )
+            )
+            return None
         if args.dsl_op == "validate-fields":
             from .field_check import check_fields
 
