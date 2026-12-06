@@ -258,6 +258,9 @@ lineage are listed in `incompleteTargets` and do not contribute references.
 This does not resolve library aliases, inspect files, evaluate script control
 flow, or establish a safe reload order. `unmatched` means no counterpart was
 found in the analyzed targets, not that a QVD is missing.
+The `impact` summary lists direct downstream target candidates per producer.
+It deduplicates targets, excludes self-reads and ignores assets with multiple
+producer targets. Inspect `groups` for the underlying paths and source sites.
 
 For a known path variable you can supply a scenario explicitly:
 
