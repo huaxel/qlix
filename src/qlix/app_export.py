@@ -14,7 +14,9 @@ from .policy import (
     READ,
     ResolvedTarget,
     TargetRequest,
+    UnsupportedOperationError,
     direct_endpoint,
+    open_broker_read_only,
     open_direct_session,
     resolve_target,
 )
@@ -102,18 +104,31 @@ def _drop_state_objects(snapshot: dict[str, Any]) -> int:
     return len(objects) - len(kept)
 
 
-async def export_app(
-    target: ResolvedTarget, *, include_variables: bool = False, include_bookmarks: bool = False
+def _project_frontend(
+    state: dict[str, Any], app: str
+) -> tuple[dict[str, Any], dict[str, Any], int]:
+    snapshot, library = inspection_documents(state, app)
+    excluded = _drop_state_objects(snapshot)
+    # Nested state cannot simply be dropped: the parent can still reference it.
+    nodes = [*snapshot["sheets"], *snapshot.get("objects", [])]
+    while nodes:
+        node = nodes.pop()
+        if node["properties"]["qInfo"]["qType"] in _STATE_OBJECT_TYPES:
+            raise ApplyError("Cannot export nested bookmark or snapshot objects safely.")
+        nodes.extend(node.get("visualizations", ()))
+        nodes.extend(node.get("children", ()))
+    return snapshot, library, excluded
+
+
+def _export_bundle(
+    projection: tuple[dict[str, Any], dict[str, Any], int],
+    app: str,
+    endpoint: str,
+    *,
+    variables: list[dict[str, Any]] | None = None,
+    bookmarks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    target.require_operation(READ)
-    endpoint = direct_endpoint(target)
-    app = str(target.app_id)
-    async with open_direct_session(target, READ) as session:
-        doc = await session.open_doc(app)
-        snapshot, library = inspection_documents(await capture_live(doc), app)
-        excluded = _drop_state_objects(snapshot)
-        variables = await _variable_definitions(session, doc) if include_variables else None
-        bookmarks = await _bookmark_inventory(session, doc) if include_bookmarks else None
+    snapshot, library, excluded = projection
     omitted = ["dataRows", "loadScript"]
     if excluded:
         omitted.append("bookmarkAndSnapshotObjects")
@@ -130,7 +145,7 @@ async def export_app(
             "omitted": omitted,
             **(
                 {"variableScope": "non-system, non-reserved, non-session definitions"}
-                if include_variables
+                if variables is not None
                 else {}
             ),
         },
@@ -139,6 +154,75 @@ async def export_app(
         **({"variables": variables} if variables is not None else {}),
         **({"bookmarks": bookmarks} if bookmarks is not None else {}),
     }
+
+
+async def broker_export(doc: Document, app: str, endpoint: str) -> dict[str, Any]:
+    """Project inside the broker so selection and snapshot state stays local."""
+    if doc.app_id != app:
+        raise ValueError("Engine document does not match the export app UUID.")
+    try:
+        projection = _project_frontend(await capture_live(doc), app)
+        return _export_bundle(projection, app, endpoint)
+    except (ApplyError, ValueError):
+        raise ValueError(
+            "The Engine inventory is incomplete or inconsistent; no export written."
+        ) from None
+    except QlikEngineError:
+        raise ValueError("The Engine refused the export; no export written.") from None
+
+
+def validate_broker_export(reply: Any, app: str, endpoint: str) -> dict[str, Any]:
+    if not (
+        isinstance(reply, dict)
+        and reply.keys() == {"kind", "schemaVersion", "target", "scope", "snapshot", "library"}
+        and reply["kind"] == "qlix/frontend-export"
+        and type(reply["schemaVersion"]) is int
+        and reply["schemaVersion"] == 1
+        and reply["target"] == {"appId": app, "endpoint": endpoint}
+    ):
+        raise ValueError("Invalid or misbound broker export reply; no export written.")
+    snapshot, library, scope = reply["snapshot"], reply["library"], reply["scope"]
+    if not (
+        isinstance(snapshot, dict)
+        and snapshot.get("appId") == app
+        and isinstance(snapshot.get("sheets"), list)
+        and isinstance(snapshot.get("inspectionConflicts", []), list)
+        and isinstance(library, dict)
+        and library.get("appId") == app
+        and library.get("masterLibraryComplete") is True
+        and isinstance(library.get("masters"), dict)
+        and isinstance(scope, dict)
+        and scope.keys() == {"visibility", "publishedAndCommunityCoverage", "omitted"}
+        and scope["visibility"] == "engine-visible-to-connected-identity"
+        and scope["publishedAndCommunityCoverage"] == "not_verified"
+        and isinstance(scope["omitted"], list)
+        and all(
+            item in scope["omitted"]
+            for item in ("bookmarks", "variables", "dataRows", "loadScript")
+        )
+    ):
+        raise ValueError("Invalid or misbound broker export reply; no export written.")
+    return reply
+
+
+async def export_app(
+    target: ResolvedTarget, *, include_variables: bool = False, include_bookmarks: bool = False
+) -> dict[str, Any]:
+    target.require_operation(READ)
+    if target.transport == "sso":
+        if include_variables or include_bookmarks:
+            raise UnsupportedOperationError("Variable and bookmark inventories require direct PEM.")
+        adapter = await open_broker_read_only(target)
+        return await adapter.export_frontend()
+
+    endpoint = direct_endpoint(target)
+    app = str(target.app_id)
+    async with open_direct_session(target, READ) as session:
+        doc = await session.open_doc(app)
+        projection = _project_frontend(await capture_live(doc), app)
+        variables = await _variable_definitions(session, doc) if include_variables else None
+        bookmarks = await _bookmark_inventory(session, doc) if include_bookmarks else None
+    return _export_bundle(projection, app, endpoint, variables=variables, bookmarks=bookmarks)
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:

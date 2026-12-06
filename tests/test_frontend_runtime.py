@@ -1272,15 +1272,31 @@ def test_qlikfile_export_is_private_repeatable_and_never_mutates(
         assert main(args) == 0
         printed = capsys.readouterr().out
         assert "Private sheet title" not in printed
-        assert json.loads(printed)["inspectionConflicts"] == 0
+        assert json.loads(printed) == {
+            "appId": APP,
+            "output": str(path),
+            "scope": json.loads(path.read_text())["scope"],
+            "inspectionConflicts": 0,
+        }
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert main(args) == 1  # Existing output is refused before opening the app.
     assert opens == ["read", "read"]
     assert outputs[0].read_bytes() == outputs[1].read_bytes()
     export = json.loads(outputs[0].read_text())
+    envelope = {"kind", "schemaVersion", "target", "scope", "snapshot", "library"}
+    scope_keys = {"visibility", "publishedAndCommunityCoverage", "omitted"}
+    if include_variables:
+        envelope.add("variables")
+        scope_keys.add("variableScope")
+    if include_bookmarks:
+        envelope.add("bookmarks")
+    assert set(export) == envelope and set(export["scope"]) == scope_keys
     assert export["schemaVersion"] == 1 and export["kind"] == "qlix/frontend-export"
+    assert export["target"] == {"appId": APP, "endpoint": endpoint}
     assert export["snapshot"]["sheets"][0]["title"] == "Private sheet title"
+    assert export["scope"]["visibility"] == "engine-visible-to-connected-identity"
     assert export["scope"]["publishedAndCommunityCoverage"] == "not_verified"
+    assert {"dataRows", "loadScript"} <= set(export["scope"]["omitted"])
     assert (
         reads == (["GetVariables"] * include_variables + ["GetBookmarks"] * include_bookmarks) * 2
     )
@@ -1332,7 +1348,7 @@ def test_qlikfile_export_is_private_repeatable_and_never_mutates(
     ("transport", "grants", "message"),
     [
         ("direct", frozenset(), "does not grant"),
-        ("sso", frozenset({"read"}), "requires a direct Engine adapter"),
+        ("sso", frozenset(), "does not grant"),
     ],
 )
 async def test_qlikfile_export_refuses_before_connecting(

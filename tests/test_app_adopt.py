@@ -4,14 +4,23 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
+import stat
+from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
 
+import pytest
 from test_frontend_runtime import APP, FakeDocument, run_apply
 
+from qlix import app_adopt
 from qlix.app_adopt import compare
+from qlix.cli import main
 from qlix.dsl.planner import canonical_json, ownership_baseline, plan_frontend
-from qlix.dsl.runtime import capture_live, inspection_documents
+from qlix.dsl.runtime import PreflightError, capture_live, inspection_documents
 from qlix.dsl.spec import parse_spec
+from qlix.policy import ResolvedTarget, TargetRequest
 
 SPEC = Path(__file__).resolve().parents[1] / "examples/bi-as-code.yaml"
 
@@ -56,12 +65,90 @@ def test_adopted_baseline_turns_conflicts_into_reviewed_updates():
     edited["sheets"]["pilot"]["title"] = "Reviewed title"
     edited_spec = parse_spec(edited)
     assert _plan(doc, edited_spec)["summary"]["conflict"] == 3
-    assert _plan(doc, edited_spec, adopted)["summary"] == {
-        "create": 0,
-        "update": 1,
-        "noop": 2,
-        "conflict": 0,
+    snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), APP)
+    plan = _plan(doc, edited_spec, adopted)
+    assert plan["summary"] == {"create": 0, "update": 1, "noop": 2, "conflict": 0}
+    (changed,) = [row for row in plan["entities"] if row["action"] == "update"]
+    assert [entry["path"] for entry in changed["changes"]] == ["/qMetaDef/title"]
+    assert "other-sheet" not in {row["id"] for row in plan["entities"]}
+
+    review = (edited_spec, snapshot, library, plan)
+    unmanaged = copy.deepcopy(doc.props["other-sheet"])
+    success = copy.deepcopy(doc)
+    result = run_apply(success, review, baseline=adopted)
+    assert result["saved"] and success.saves == doc.saves + 1
+    assert success.props[changed["id"]]["qMetaDef"]["title"] == "Reviewed title"
+    assert success.props["other-sheet"] == unmanaged
+    assert _plan(success, edited_spec, result["baseline"])["summary"]["noop"] == 3
+
+    doc.props[changed["id"]]["qMetaDef"]["title"] = "Intervening manual edit"
+    before = copy.deepcopy((doc.props, doc.calls, doc.saves, doc.records))
+    with pytest.raises(PreflightError, match="No persistent write attempted"):
+        run_apply(doc, review, baseline=adopted)
+    assert (doc.props, doc.calls, doc.saves, doc.records) == before
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_pem_cli_adoption_contract(tmp_path, monkeypatch, capsys, drift):
+    doc, deployed = _deployed()
+    sheet = "bi_as_code_pilot__sheet__pilot"
+    if drift:
+        doc.props[sheet]["qMetaDef"]["title"] = "Manual edit"
+    before = copy.deepcopy((doc.props, doc.calls, doc.saves, doc.records))
+    (tmp_path / "load.qvs").write_text("LOAD 1 AS X AUTOGENERATE 1;\n")
+    (tmp_path / "sheet.yaml").write_bytes(SPEC.read_bytes())
+    manifest = tmp_path / "Qlikfile.toml"
+    manifest.write_text(
+        'version = 1\n[targets.smoke]\nconnection = "work"\n'
+        f'app = "{APP}"\nscript = "load.qvs"\nsheets = "sheet.yaml"\n'
+    )
+    target = ResolvedTarget(
+        "smoke", "direct", "work", UUID(APP), frozenset({"read"}), tmp_path / "policy.toml"
+    )
+    opened = []
+
+    def resolve(request, *, manifest_path):
+        assert request == TargetRequest("smoke", "work", APP)
+        assert manifest_path == manifest
+        return target
+
+    async def open_doc(app):
+        assert app == APP
+        opened.append(app)
+        return doc
+
+    @asynccontextmanager
+    async def session(selected, operation):
+        assert selected is target and operation == "read"
+        yield SimpleNamespace(open_doc=open_doc)
+
+    monkeypatch.setattr(app_adopt, "resolve_target", resolve)
+    monkeypatch.setattr(app_adopt, "open_direct_session", session)
+    output = tmp_path / "baseline.json"
+    argv = ["app", "adopt", str(manifest), "--target", "smoke", "--output", str(output)]
+    assert main(argv) == (2 if drift else 0)
+    captured = capsys.readouterr()
+    assert not captured.err
+    report = json.loads(captured.out)
+    assert set(report) == {"appId", "status", "objects", "output"}
+    assert report["appId"] == APP
+    assert report["status"] == ("blocked" if drift else "adoptable")
+    assert report["output"] == (None if drift else str(output))
+    assert all(set(row) == {"id", "kind", "status"} for row in report["objects"])
+    assert {row["id"]: row["status"] for row in report["objects"]} == {
+        key: "differs" if drift and key == sheet else "matches"
+        for key in deployed["observedProperties"]
     }
+    if drift:
+        assert not output.exists()
+    else:
+        saved = output.read_bytes()
+        assert json.loads(saved) == json.loads(canonical_json(deployed))
+        assert stat.S_IMODE(output.stat().st_mode) == 0o600
+        assert main(argv) == 1  # Exclusive artifact creation; no reopen.
+        assert output.read_bytes() == saved
+    assert opened == [APP]
+    assert (doc.props, doc.calls, doc.saves, doc.records) == before
 
 
 def test_missing_differing_or_moved_objects_block_adoption():
@@ -78,3 +165,30 @@ def test_missing_differing_or_moved_objects_block_adoption():
     empty = FakeDocument()
     rows, matched = compare(spec, asyncio.run(capture_live(empty)), APP)
     assert [row["status"] for row in rows] == ["missing"] * 3 and not matched
+
+
+@pytest.mark.parametrize(
+    "problem", ["endpoint", "app", "partial", "missing-row", "unmanaged", "spec"]
+)
+def test_broker_adoption_refuses_unbound_or_invalid_baselines(problem):
+    doc, _ = _deployed()
+    spec = parse_spec(SPEC)
+    endpoint = "https://example.invalid/proxy"
+    reply = asyncio.run(app_adopt.broker_adopt(doc, APP, endpoint, spec))
+    assert app_adopt.validate_broker_adoption(reply, APP, endpoint, spec) == reply["adoption"]
+    adoption = reply["adoption"]
+    if problem == "endpoint":
+        reply["endpoint"] = "https://other.invalid"
+    elif problem == "app":
+        adoption["appId"] = "unknown"
+    elif problem == "partial":
+        adoption["objects"][0]["status"] = "differs"
+        adoption["status"] = "blocked"  # A blocked reply must not carry a baseline at all.
+    elif problem == "missing-row":
+        adoption["objects"].pop()
+    elif problem == "unmanaged":
+        adoption["baseline"]["observedProperties"]["other-sheet"] = doc.props["other-sheet"]
+    else:
+        adoption["baseline"]["spec"]["sheets"]["pilot"]["title"] = "Different intent"
+    with pytest.raises(ValueError, match="nothing adopted"):
+        app_adopt.validate_broker_adoption(reply, APP, endpoint, spec)

@@ -33,7 +33,7 @@ qlix direct --profile work fields "$APP_ID"
 | `fields` | JSON array of field names |
 | `model --app UUID --profile NAME` or `model --app UUID --connection NAME` | JSON observed model: table membership, Engine-reported associations, and explicit unknowns. No row reads. |
 | `app check [QLIKFILE] [--target NAME]` | JSON report with `passed`, `failed`, and `not_verified` checks, plus static `lineage` per target. Offline checks on a valid manifest also report `qvdLineage`: literal QVD producer/consumer candidates, excluded paths, and incomplete targets (informational only). `--target` uses [trusted policy](README.md#targets-policy-and-read-only-preflight). |
-| `app export [QLIKFILE] --target NAME --output FILE` | Summary pointing to a private JSON export of visible sheets, objects, and master items (direct PEM; trusted `read` grant). Variable definitions and the bookmark inventory are opt-in. Load script and data rows are not exported. The summary's `inspectionConflicts` count is non-zero when the app has an ownership/type mismatch that blocks planning. |
+| `app export [QLIKFILE] --target NAME --output FILE` | Summary pointing to a private JSON export of visible sheets, objects, and master items (direct PEM or ready browser-SSO broker; trusted `read` grant). Variable definitions and the bookmark inventory are opt-in, direct PEM only. Load script and data rows are not exported. The summary's `inspectionConflicts` count is non-zero when the app has an ownership/type mismatch that blocks planning. |
 | `app plan [QLIKFILE] --target NAME --output FILE` | Read-only summary and private combined app review. Exit **2** when blocked; otherwise inspect the phase statuses. |
 | `app apply [QLIKFILE] --target NAME --phase PHASE` | Execute one [separately approved phase](README.md#apply-a-combined-plan-one-phase-at-a-time), with an exact review hash and private run directory. |
 | `inspect` (SSO only) | JSON summary pointing to a new directory containing `app.json`, `library.json` and `state.json`, with `inspectionConflicts` counting ownership conflicts that will block app-wide planning |
@@ -50,7 +50,7 @@ work=$(mktemp -d)
 qlix app export Qlikfile.toml --target dev --output "$work/frontend.json"
 ```
 
-This captures the visible persistent frontend, including nested objects and master definitions, through the target's policy-bound PEM connection. The artifact records its visibility limits and does not establish ownership. Definitions can include sensitive literals; keep the file outside Git and review before sharing. This is not a full app backup or an importable YAML project. Add `--include-variables` only if you need variable definitions; it requests no evaluated values and excludes system, reserved, and session variables. Definitions may include credentials or other sensitive literals. `--include-bookmarks` includes the IDs and titles of visible `bookmark` objects only. It does not retrieve saved selections or layout patches, and cannot restore a bookmark. Bookmark and snapshot objects themselves are always left out of the frontend snapshot because they store selection state or captured chart data; the artifact lists them under `omitted`. Titles may also contain sensitive information.
+This captures the visible persistent frontend, including nested objects and master definitions, through the target's policy-bound connection. Browser SSO requires a ready named broker on the policy endpoint and limits replies to 16 MiB; reconnect using the same qlix build if an older broker does not support export. Neither opt-in inventory is supported over SSO. The artifact records its visibility limits and does not establish ownership. Definitions can include sensitive literals; keep the file outside Git and review before sharing. This is not a full app backup or an importable YAML project. Add `--include-variables` only if you need variable definitions; it requests no evaluated values and excludes system, reserved, and session variables. Definitions may include credentials or other sensitive literals. `--include-bookmarks` includes the IDs and titles of visible `bookmark` objects only. It does not retrieve saved selections or layout patches, and cannot restore a bookmark. Bookmark and snapshot objects themselves are always left out of the frontend snapshot because they store selection state or captured chart data; the artifact lists them under `omitted`. Titles may also contain sensitive information.
 
 ## Bring existing objects under Git management
 
@@ -59,8 +59,11 @@ qlix app adopt Qlikfile.toml --target dev --output adopted-baseline.json
 qlix app plan Qlikfile.toml --target dev --baseline adopted-baseline.json --output plan.json
 ```
 
-`app adopt` needs only the `read` capability and never changes the app. Write
-the sheet YAML with the **existing** object IDs you want to manage, then run it.
+`app adopt` needs only the `read` capability and never changes the app. It uses
+either direct PEM or a ready browser-SSO broker on the policy endpoint. With SSO,
+the broker returns the match report and, on success, the ownership baseline—not
+raw inspection state. The same 16 MiB broker reply limit applies. Write the sheet
+YAML with the **existing** object IDs you want to manage, then run it.
 For each declared ID it reports `matches`, `differs`, `different_parent`, or
 `missing`. Only when every declared object already matches does it write an
 ownership baseline (exit 0). Otherwise it writes nothing and exits 2: edit the

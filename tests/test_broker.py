@@ -86,6 +86,8 @@ class FakeMeasure:
         return self.properties
     async def get_layout(self):
         return {'qInfo': self.properties['qInfo']}
+    async def get_child_infos(self):
+        return []
 
 class BrowserEngineTransport:
     def __init__(self, *args, **kw):
@@ -120,7 +122,24 @@ class EngineSession:
         if os.environ.get('FAKE_FRONTEND_INVENTORY') == 'inconsistent':
             item = {'qInfo': {'qId': 'private-live-object', 'qType': 'sheet'}}
             return [item, item]
+        if os.environ.get('FAKE_EXPORT_BOOKMARK'):
+            return [{'qInfo': {'qId': 'book', 'qType': 'bookmark'}},
+                    {'qInfo': {'qId': 'pilot__sheet__existing', 'qType': 'sheet'}}]
         return []
+    async def get_object(self, key):
+        if key == 'pilot__sheet__existing':
+            return FakeMeasure({
+                'qInfo': {'qId': key, 'qType': 'sheet'},
+                'qMetaDef': {'title': 'Existing', 'description': ''},
+                'columns': 24, 'rows': 12, 'cells': [],
+                'qChildListDef': {'qData': {'title': '/title'}},
+                'unmanagedProperty': 'private observed default',
+            })
+        assert key == 'book'
+        return FakeMeasure({
+            'qInfo': {'qId': key, 'qType': 'bookmark'},
+            'qBookmark': {'qStateData': ['private selection']},
+        })
     async def list_master_ids(self):
         return {'dimension': [], 'measure': list(self.measures)}
     async def get_app_layout(self):
@@ -254,6 +273,22 @@ class BrokerSocketErrors(unittest.TestCase):
                 broker.ask("work", op="status")
             client.connect.assert_called_once()
             client.sendall.assert_called_once()
+
+    def test_scoped_app_reads_refuse_oversized_and_truncated_replies(self):
+        for op in ("export_app", "adopt_app"):
+            for raw, error in ((b"1" * 9, ValueError), (b'{"r":1}', ConnectionError)):
+                with (
+                    self.subTest(op=op, raw=raw),
+                    patch.object(broker, "root", return_value=Path("unused")),
+                    patch.object(broker, "MAX_APP_READ_REPLY_BYTES", 8),
+                    patch.object(broker.socket, "socket") as socket_factory,
+                ):
+                    client = socket_factory.return_value.__enter__.return_value
+                    file = client.makefile.return_value.__enter__.return_value
+                    file.readline.return_value = raw
+                    with self.assertRaises(error):
+                        broker.ask("work", op=op)
+                    file.readline.assert_called_once_with(9)
 
 
 class Lifecycle(unittest.TestCase):
@@ -834,6 +869,139 @@ class Lifecycle(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("endpoint mismatch", result.stderr)
                 self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 0)
+            finally:
+                if self._call(env, "connections"):
+                    self._call(env, "disconnect", "work")
+
+    def test_policy_bound_app_reads_over_socket(self):
+        app = "00000000-0000-0000-0000-000000000001"
+        url = "https://example.invalid/proxy"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            (project / "Qlikfile.toml").write_text(
+                'version = 1\n[targets.smoke]\nconnection = "work"\n'
+                f'app = "{app}"\nscript = "load.qvs"\nsheets = "sheet.yaml"\n'
+            )
+            (project / "load.qvs").write_text("LET test = 1;")
+            sheet = project / "sheet.yaml"
+            spec = {
+                "version": 1,
+                "app": "pilot",
+                "dimensions": {},
+                "measures": {},
+                "sheets": {"existing": {"title": "Existing", "grid": [24, 12], "objects": {}}},
+            }
+            sheet.write_text(json.dumps(spec))
+            policy = root / "policy.toml"
+            policy.write_text(
+                'version = 1\n[targets.smoke]\ntransport = "sso"\nconnection = "work"\n'
+                f'endpoint = "{url}"\napps = ["{app}"]\ncapabilities = ["read"]\n'
+            )
+            env = make_env(tmp, FAKE_EXPORT_BOOKMARK="1") | {"QLIX_POLICY_FILE": str(policy)}
+            output = root / "export.json"
+            argv = (
+                "app",
+                "export",
+                str(project / "Qlikfile.toml"),
+                "--target",
+                "smoke",
+                "--output",
+                str(output),
+            )
+
+            def send(op="export_app", **params):
+                script = f"from qlix.broker import ask; ask('work', op={op!r}, **{params!r})"
+                return subprocess.run(
+                    [sys.executable, "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+
+            try:
+                self._call(env, "connect", "work", "--url", url, "--wait")
+                self.assertIn(
+                    "endpoint mismatch", send(app=app, endpoint="https://other.invalid").stderr
+                )
+                self.assertIn("explicit app UUID", send(endpoint=url, context="saved").stderr)
+                self.assertIn(
+                    "endpoint mismatch",
+                    send("adopt_app", endpoint="https://other.invalid", app=app, spec=spec).stderr,
+                )
+                self.assertIn(
+                    "explicit app UUID", send("adopt_app", endpoint=url, spec=spec).stderr
+                )
+                self.assertIn(
+                    "Invalid app adoption specification",
+                    send("adopt_app", endpoint=url, app=app, spec={}).stderr,
+                )
+                for flag in ("--include-variables", "--include-bookmarks"):
+                    self.assertIn(
+                        "require direct PEM", self._call(env, *argv, flag, ok=False)["error"]
+                    )
+                self.assertFalse(output.exists())
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 0)
+
+                preflight = self._call(env, "app", "check", argv[2], "--target", "smoke")
+                self.assertEqual(preflight["failed"], [])
+                self.assertTrue(preflight["script"]["match"])
+                result = self._call(env, *argv)
+                self.assertEqual(result["appId"], app)
+                self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+                raw = output.read_text()
+                artifact = json.loads(raw)
+                self.assertEqual(artifact["target"], {"appId": app, "endpoint": url})
+                self.assertIn("bookmarkAndSnapshotObjects", artifact["scope"]["omitted"])
+                self.assertNotIn("private selection", raw)
+                self.assertNotIn("state", artifact)
+                baseline = root / "baseline.json"
+                adopt_args = (
+                    "app",
+                    "adopt",
+                    str(project / "Qlikfile.toml"),
+                    "--target",
+                    "smoke",
+                    "--output",
+                )
+                adoption = self._call(env, *adopt_args, str(baseline))
+                self.assertEqual(
+                    adoption,
+                    {
+                        "appId": app,
+                        "status": "adoptable",
+                        "output": str(baseline),
+                        "objects": [
+                            {"id": "pilot__sheet__existing", "kind": "sheet", "status": "matches"}
+                        ],
+                    },
+                )
+                self.assertEqual(baseline.stat().st_mode & 0o777, 0o600)
+                adopted = baseline.read_text()
+                self.assertNotIn("private", adopted)
+                self.assertEqual(
+                    set(json.loads(adopted)["observedProperties"]), {"pilot__sheet__existing"}
+                )
+
+                spec["sheets"]["existing"]["title"] = "Changed"
+                sheet.write_text(json.dumps(spec))
+                drift_output = root / "drift.json"
+                drift = subprocess.run(
+                    [*CLI, *adopt_args, str(drift_output)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(drift.returncode, 2, drift.stderr)
+                self.assertEqual(json.loads(drift.stdout)["objects"][0]["status"], "differs")
+                self.assertIsNone(json.loads(drift.stdout)["output"])
+                self.assertFalse(drift_output.exists())
+                self.assertEqual(baseline.read_text(), adopted)
+                self.assertFalse((root / "saved-measures.json").exists())
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 1)
             finally:
                 if self._call(env, "connections"):
                     self._call(env, "disconnect", "work")
