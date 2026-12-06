@@ -8,8 +8,10 @@ import json
 from pathlib import Path
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
-from qlix.dsl.planner import plan_frontend
+from qlix.dsl.planner import _same_property_value, plan_frontend
 from qlix.dsl.runtime import (
     ApplyError,
     PreflightError,
@@ -297,6 +299,54 @@ def test_creates_in_dependency_order_and_records_verified_baseline(inputs):
     assert doc.child_parent_updates[0]["cells"][0]["name"] == (
         "sample__sheet__overview__obj__count"
     )
+
+
+def test_browser_numeric_representation_preserves_title_only_review(inputs):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    sheet_id = "sample__sheet__overview"
+    bounds = doc.props[sheet_id]["cells"][0]["bounds"]
+    assert type(bounds["x"]) is float
+    # JavaScript JSON.stringify emits integral numbers without a fractional part.
+    for key, value in bounds.items():
+        if isinstance(value, float) and value.is_integer():
+            bounds[key] = int(value)
+    unchanged = saved_inputs(doc, inputs[0], baseline)[3]
+    assert unchanged["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+
+    edited = inputs[0].model_dump()
+    edited["sheets"]["overview"]["title"] = "Reviewed title"
+    changed = saved_inputs(doc, parse_spec(edited), baseline)
+    update = next(row for row in changed[3]["entities"] if row["id"] == sheet_id)
+    assert update["action"] == "update"
+    assert [change["path"] for change in update["changes"]] == ["/qMetaDef/title"]
+    assert type(update["properties"]["cells"][0]["bounds"]["x"]) is int
+    assert run_apply(doc, changed, baseline=baseline)["saved"] is True
+
+
+@given(st.integers(min_value=-(2**53), max_value=2**53))
+@example(2**53)
+@example(0)
+def test_exact_browser_number_comparison_keeps_array_and_type_boundaries(value):
+    expected = [{"bounds": [float(value), None]}]
+    assert _same_property_value(expected, [{"bounds": [value, None]}])
+    assert not _same_property_value(expected, [{"bounds": [value + 1, None]}])
+    assert not _same_property_value(expected, [{"bounds": [None, value]}])
+    assert not _same_property_value(expected, [{"bounds": [str(value), None]}])
+    assert not _same_property_value(expected, [{"bounds": [value, None], "extra": True}])
+
+
+@pytest.mark.parametrize("drift", [True, False, "0", 0.000001, None])
+def test_browser_numeric_comparison_does_not_hide_cell_drift(inputs, drift):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    sheet_id = "sample__sheet__overview"
+    doc.props[sheet_id]["cells"][0]["bounds"]["x"] = drift
+    plan = saved_inputs(doc, inputs[0], baseline)[3]
+    sheet = next(row for row in plan["entities"] if row["id"] == sheet_id)
+    assert plan["status"] == "conflicts"
+    assert sheet["action"] == "conflict"
+    assert [entry["path"] for entry in sheet["drift"]] == ["/cells"]
 
 
 def test_saved_normalization_is_idempotent_and_noop_does_not_save(inputs):

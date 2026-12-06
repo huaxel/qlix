@@ -372,6 +372,26 @@ def _change(path: str, before: Any, after: Any, bp: bool, ap: bool) -> dict[str,
     }
 
 
+def _same_property_value(left: Any, right: Any) -> bool:
+    """Compare complete property values, allowing only equivalent JSON numbers.
+
+    Browser JSON round-trips may encode 0.0 as 0. Keep dictionary keys, array
+    order and membership, and nonnumeric types exact. Do not use this for
+    fingerprints or reviewed-document comparisons.
+    """
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(
+            _same_property_value(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _same_property_value(a, b) for a, b in zip(left, right, strict=True)
+        )
+    if type(left) in (int, float) and type(right) in (int, float):
+        return left == right  # Exact comparison, without rounding or coercing integers.
+    return canonical_json(left) == canonical_json(right)
+
+
 def _owned_differences(
     expected: Any, actual: Any, present: bool = True, path: str = ""
 ) -> list[dict[str, Any]]:
@@ -385,7 +405,7 @@ def _owned_differences(
                 )
             )
         return differences
-    if not present or canonical_json(expected) != canonical_json(actual):
+    if not present or not _same_property_value(expected, actual):
         return [_change(path, expected, actual, True, present)]
     return []
 
@@ -409,8 +429,11 @@ def _merge_target(
             )
             conflicts.extend(issues)
         return merged, conflicts
-    if cp and not pp and canonical_json(current) != canonical_json(desired):
-        return copy.deepcopy(current), [_change(path, current, desired, True, True)]
+    if cp:
+        if _same_property_value(current, desired):
+            return copy.deepcopy(current), []
+        if not pp:
+            return copy.deepcopy(current), [_change(path, current, desired, True, True)]
     return copy.deepcopy(desired), []
 
 
@@ -449,7 +472,7 @@ def _changes(
                 )
             )
         return result
-    if bp != ap or canonical_json(before) != canonical_json(after):
+    if bp != ap or not _same_property_value(before, after):
         return [_change(path, before, after, bp, ap)]
     return []
 
