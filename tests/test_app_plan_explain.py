@@ -1,0 +1,86 @@
+"""The operator view is additive and never suggests an ungranted apply."""
+
+import json
+import shlex
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+
+from qlix import app_plan
+from qlix.cli import _parser, main
+from qlix.policy import ResolvedTarget
+
+APP = UUID("00000000-0000-0000-0000-000000000001")
+ENDPOINT = "wss://engine.invalid:4747"
+HASH = "9" * 64
+FIXTURE = Path(__file__).resolve().parents[1] / "examples/native-contract.Qlikfile.toml"
+
+
+@pytest.mark.parametrize(
+    ("status", "phases", "grant", "expected"),
+    [
+        ("needs_review", ("changed", "after_script_save", "deferred"), "script_save", "script"),
+        ("needs_review", ("changed", "after_script_save", "deferred"), None, None),
+        ("needs_review", ("noop", "first_reload", "deferred"), "reload", "reload"),
+        ("needs_review", ("noop", "unverified", "reviewable"), "frontend_apply", "frontend"),
+        ("blocked", ("noop", "unverified", "missing_fields"), "frontend_apply", None),
+        ("no_changes_observed", ("noop", "unverified", "noop"), "frontend_apply", None),
+    ],
+)
+def test_explain_plan_cli_stays_additive(
+    tmp_path, monkeypatch, capsys, status, phases, grant, expected
+):
+    target = ResolvedTarget(
+        "native-contract",
+        "direct",
+        "synthetic",
+        APP,
+        frozenset({"read", *([grant] if grant else [])}),
+        tmp_path / "policy.toml",
+    )
+    report = {
+        "status": status,
+        "phases": dict(zip(("script", "reload", "frontend"), phases, strict=True)),
+        "target": {"appId": str(APP), "endpoint": ENDPOINT},
+        "planHash": HASH,
+        "frontendReview": {
+            "plan": {"summary": {"create": 1, "update": 0, "noop": 0, "conflict": 0}}
+        }
+        if phases[2] == "reviewable"
+        else None,
+        "missingFieldLocations": ["sheets.pilot.object"] if status == "blocked" else [],
+    }
+
+    async def plan(selected, *args, **kwargs):
+        assert selected is target
+        return report
+
+    monkeypatch.setattr(app_plan, "resolve_target", lambda *a, **k: target)
+    monkeypatch.setattr(app_plan, "plan_app", plan)
+    base = ["app", "plan", str(FIXTURE), "--target", target.name]
+    for flag in ([], ["--explain"]):
+        output = tmp_path / f"review -- quoted' {len(flag)}.json"
+        assert main(base + ["--output", str(output), *flag]) == (2 if status == "blocked" else 0)
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == {
+            key: report[key] for key in ("status", "phases", "planHash")
+        } | {"output": str(output)}
+        assert json.loads(output.read_text()) == report
+        if not flag:
+            assert not captured.err
+            continue
+        assert "direct PEM" in captured.err and HASH in captured.err
+        assert "Not verified" in captured.err
+        commands = [line for line in captured.err.splitlines() if line.startswith("qlix app apply")]
+        if expected is None:
+            assert not commands
+            if grant is None:
+                assert "does not grant script_save" in captured.err
+        else:
+            (command,) = commands
+            args = _parser().parse_args(shlex.split(command)[1:])
+            assert args.phase == expected
+            assert args.run_dir == Path("$RUN")
+            assert args.target == target.name and args.confirm_plan == HASH
+            assert args.review_plan == output and args.manifest == FIXTURE

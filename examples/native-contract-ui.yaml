@@ -1,0 +1,30 @@
+# Read-only rendering assertions for the paired synthetic QVS/frontend fixture.
+version: 1
+start_sheet: pilot
+steps:
+  - name: synthetic-data-rendered
+    sheet: pilot
+    values:
+      - object: total
+        text: "3"
+    table_headers:
+      - object: rows
+        text: Step
+        visible: true
+      - object: rows
+        text: Synthetic total
+        visible: true
+    table_rows:
+      - object: rows
+        cells: ["1", "1"]
+      - object: rows
+        cells: ["2", "1"]
+      - object: rows
+        cells: ["3", "1"]
+cleanup:
+  # The suite performs no Engine reload, clicks, or selection changes.
+  - name: fixture-still-visible
+    sheet: pilot
+    values:
+      - object: total
+        text: "3"

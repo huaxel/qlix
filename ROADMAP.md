@@ -1,4 +1,28 @@
-# qlix 0.4.0 roadmap
+# qlix roadmap
+
+## 0.5.0: make a Qlik change reviewable and verifiable
+
+Start with [the paired QVS and frontend fixture](examples/native-contract.Qlikfile.toml).
+The operator should find the workflow from `app --help`, understand what the
+plan will change, and distinguish offline checks, Engine readback, and a
+rendered result. The combined plan hash still requires explicit approval.
+
+| Priority | Candidate evidence |
+| --- | --- |
+| Discoverable CLI | `app plan --explain` reports binding, phase status and a conditional apply command; legacy JSON and exit codes stay fixed. `dsl apply --json` is opt-in. The explain walkthrough ran read-only on a title change in local YAML. |
+| Native frontend contract | Compile-time checks enforce a documented QIX subset for sheets, KPIs and native straight tables; compiler corruption tests fail before deployment. This is not a full renderer schema. |
+| QVS and real browser proof | A disposable app passed script save, first reload, frontend readback, five no-ops, and the packaged browser KPI/table suite. A deliberately wrong header failed. QVS parsing, reload and rendering remain separate kinds of evidence. |
+
+See the [contract and live evidence](docs/native-frontend-contract.md). Before
+publication, verify the exact wheel and source artifact, run Atom's offline
+checks with the candidate wheel, and seek explicit release approval. Keep
+automatic promotion, scheduling, extra chart coverage, and broader write
+parity out of this release.
+
+## 0.4.0 roadmap (historical)
+
+[Published 0.4.0](https://pypi.org/project/qlix/0.4.0/) met the core
+[read-only SSO rehearsal](docs/sso-app-commands.md#live-rehearsal-result).
 
 **Release goal:** Adopt an existing Qlik app into Git management without a PEM
 certificate. A browser-SSO operator should be able to check a target, export

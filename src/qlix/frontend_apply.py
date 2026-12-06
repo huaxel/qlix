@@ -194,7 +194,22 @@ def run(args: argparse.Namespace) -> int:
                 execute(args, spec, snapshot, reviewed, baseline, library, journal)
             )
             durable_json(run_directory / "baseline.json", result["baseline"])
-        print(f"Verified frontend; saved={result['saved']}; recovery/baseline: {run_directory}")
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "status": "verified",
+                        "appId": args.app_id,
+                        "planHash": args.confirm_plan,
+                        "saved": result["saved"],
+                        "recoveryDirectory": str(run_directory),
+                        "baseline": str(run_directory / "baseline.json"),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print(f"Verified frontend; saved={result['saved']}; recovery/baseline: {run_directory}")
         return 0
     except QlikSessionLimitError:
         print("Error: Engine refused the session; endpoint cooldown started.", file=sys.stderr)

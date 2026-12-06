@@ -94,3 +94,35 @@ def test_invalid_broker_reply_leaves_apply_outcome_unknown(
     monkeypatch.setattr(broker.socket, "socket", lambda *a: sock)
     with pytest.raises(ConnectionError, match="invalid reply"):
         broker.ask("work", op="apply_frontend")
+
+
+@pytest.mark.usefixtures("offline_plan")
+@pytest.mark.parametrize("machine", [False, True])
+def test_verified_frontend_reports_recovery_in_selected_format(
+    tmp_path, monkeypatch, capsys, machine
+):
+    import json
+
+    def reply(*args, **kwargs):
+        assert kwargs["op"] == "apply_frontend"
+        (Path(kwargs["recovery_dir"]) / "baseline.json").write_text("{}")
+        return {"saved": True}
+
+    monkeypatch.setattr(frontend_apply.broker, "ask", reply)
+    args = _args(tmp_path)
+    args.json = machine
+    assert frontend_apply.run(args) == 0
+    captured = capsys.readouterr()
+    assert not captured.err
+    (recovery,) = tmp_path.iterdir()
+    if machine:
+        assert json.loads(captured.out) == {
+            "status": "verified",
+            "appId": APP,
+            "planHash": "hash",
+            "saved": True,
+            "recoveryDirectory": str(recovery),
+            "baseline": str(recovery / "baseline.json"),
+        }
+    else:
+        assert captured.out == f"Verified frontend; saved=True; recovery/baseline: {recovery}\n"

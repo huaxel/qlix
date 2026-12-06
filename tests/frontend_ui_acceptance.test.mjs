@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buttonEnabled, countVisibleMatchingRows, decodeImageUrl, manifestDigest, opaqueHex, readOpaqueColor, runUiAcceptance, validateManifest, visibleBackgroundUrl, visibleButtonBackground, visibleSheetLogoUrl } from "../src/qlix/dsl/frontend_ui_acceptance.mjs";
+import { buttonEnabled, countVisibleMatchingHeaders, countVisibleMatchingRows, decodeImageUrl, manifestDigest, opaqueHex, readOpaqueColor, runUiAcceptance, validateManifest, visibleBackgroundUrl, visibleButtonBackground, visibleSheetLogoUrl } from "../src/qlix/dsl/frontend_ui_acceptance.mjs";
 
 // Advance fake browser time on observations instead of depending on CI scheduling.
 let observedTime;
@@ -227,6 +227,7 @@ function fakeTab({buttonState = enabled, delayedEffect = false, transientEffect 
       evaluate: async (callback, argument) => {
         if (callback === readOpaqueColor) return opaque ? "rgb(34, 85, 170)" : null;
         if (callback.name === "visibleBackgroundUrl") return backgroundImage.includes(argument);
+        if (callback.name === "countVisibleMatchingHeaders") return headers.filter(value => value === argument).length;
         if (callback.name === "visibleButtonBackground") return backgroundImage;
         if (callback.name === "decodeImageUrl") return imageDecodes;
         if (callback.name === "visibleRowPrecedes") {
@@ -409,6 +410,29 @@ test("button image checks compare the computed URL and reject wrong or disabled 
   assert.throws(() => validateManifest(manifest({steps: [step("bad_image", {
     buttonImages: [{...images[0], url: "/content/Icons/.."}],
   })]})));
+});
+test("native headers match printed text exactly despite accessibility instructions", t => {
+  const previous = globalThis.getComputedStyle;
+  globalThis.getComputedStyle = node => node.style;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.getComputedStyle;
+    else globalThis.getComputedStyle = previous;
+  });
+  const visible = {visibility: "visible", display: "table-cell", opacity: "1"};
+  const header = (innerText, parentElement = null, height = 10) => ({
+    innerText, parentElement, style: visible, getClientRects: () => [{width: 50, height}],
+    getAttribute: name => name === "aria-label" ? `${innerText}. Press space for column options.` : null,
+  });
+  const table = (...headers) => ({querySelectorAll: () => headers});
+  const step = header("Step");
+  const hidden = {style: {...visible, display: "none"}, parentElement: null, getAttribute: () => null};
+  const ariaHidden = {style: visible, parentElement: null, getAttribute: name => name === "aria-hidden" ? "true" : null};
+  const candidates = table(step, header("Next Step"), header("Step", hidden),
+    header("Step", ariaHidden), header("Step", null, 0));
+  assert.equal(countVisibleMatchingHeaders(candidates, "Step"), 1);
+  assert.equal(countVisibleMatchingHeaders(table(step, header("Step")), "Step"), 2);
+  assert.equal(countVisibleMatchingHeaders(table(step), "Steps"), 0);
+  assert.equal(countVisibleMatchingHeaders(table(header("Synthetic\ntotal")), "Synthetic total"), 1);
 });
 test("table header checks reject unexpected and ambiguous visible columns", async () => {
   const checks = [{id: id("table"), text: "Year", visible: true},
