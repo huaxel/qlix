@@ -21,4 +21,4 @@
 - Qlik's [Python Platform SDK](https://qlik.dev/toolkits/platform-sdk/) is planned for deprecation and explicitly not recommended for new integrations.
 - Cloud support, browser SSO on arbitrary proxies, server administration and a generic RPC CLI are **not** implied by this consolidation. The Python Engine client provides lower-level methods; permissions and deployment capabilities still come from Qlik.
 
-Finish the verified ports before deleting their originals. See [CUTOVER.md](CUTOVER.md) for the consumer switch; Atom's remaining original is the live frontend apply wrapper.
+Atom's generic frontend apply wrapper is retired. See [CUTOVER.md](CUTOVER.md) for the remaining reload and browser-acceptance evidence required before any further retirement.
