@@ -48,6 +48,19 @@ async def test_success_confirms_terminal_progress_but_does_not_save():
     assert observed == [(True, 0)]
 
 
+async def test_clean_nonterminal_progress_polls_to_success():
+    engine = Engine(
+        intermediate={"qFinished": False, "qErrorData": []},
+        result={"qResult": {"qSuccess": True, "qFailureData": {"qErrors": []}}},
+    )
+    observed = []
+    await reload_open_document(
+        engine, 7, poll_seconds=0.005, on_progress=lambda *args: observed.append(args)
+    )
+    assert observed == [(False, 0), (True, 0)]
+    assert engine.calls == ["ConfigureReload", "DoReloadEx", "GetProgress", "GetProgress"]
+
+
 @pytest.mark.parametrize(
     "result",
     [
@@ -81,8 +94,14 @@ async def test_earlier_errors_are_not_lost_when_terminal_progress_is_clean():
     [
         {"progress": {"qFinished": False, "qErrorData": []}},
         {"progress": {"qFinished": True}},
+        {"progress": ["qFinished", "qErrorData"]},
+        {"progress": {"qProgressData": {"qFinished": True, "qErrorData": {"qMessage": "x"}}}},
         {"result": {"qResult": {}}},
         {"result": {"qResult": {"qSuccess": True, "qFailureData": {"qErrors": None}}}},
+        {"result": {"qResult": {"qSuccess": True, "qFailureData": ["qErrors"]}}},
+        # "false" and 1 are truthy but not the boolean the Engine contract requires.
+        {"result": {"qResult": {"qSuccess": "false"}}},
+        {"result": {"qResult": {"qSuccess": True, "qEndedWithMemoryConstraint": 1}}},
     ],
 )
 async def test_malformed_or_nonterminal_evidence_is_uncertain(engine_options):
@@ -90,6 +109,22 @@ async def test_malformed_or_nonterminal_evidence_is_uncertain(engine_options):
     with pytest.raises(ReloadUncertainError):
         await reload_open_document(engine, 7)
     assert engine.calls == ["ConfigureReload", "DoReloadEx", "GetProgress"]
+
+
+async def test_transport_failure_is_uncertain_not_rejected():
+    class Broken(Engine):
+        async def rpc(self, handle, method, params, timeout_ms):
+            if method == "DoReloadEx":
+                self.calls.append(method)
+                raise ConnectionError("Engine socket closed during reload")
+            return await super().rpc(handle, method, params, timeout_ms)
+
+    engine = Broken()
+    with pytest.raises(ReloadUncertainError, match="Check server status") as error:
+        await reload_open_document(engine, 7)
+    assert isinstance(error.value.__cause__, ConnectionError)
+    assert not isinstance(error.value, ReloadRejectedError)
+    assert engine.calls == ["ConfigureReload", "DoReloadEx"]
 
 
 async def test_timeout_does_not_replay_save_or_assume_server_cancellation():
