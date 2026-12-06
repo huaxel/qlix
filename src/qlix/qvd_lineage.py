@@ -25,6 +25,11 @@ class Asset(TypedDict):
     consumers: list[Site]
 
 
+class Impact(TypedDict):
+    target: str
+    candidates: list[str]
+
+
 def parse_prefixes(
     values: list[str], targets: Mapping[str, ManifestTarget]
 ) -> dict[tuple[str, str], str]:
@@ -86,9 +91,15 @@ def summarize_qvds(
                     excluded.append({**site, "path": path, "role": role, "reason": reason})
 
     groups = []
+    downstream: dict[str, set[str]] = defaultdict(set)
     for (connection, path), sites in sorted(assets.items()):
         writers = {site["target"] for site in sites["producers"]}
         readers = {site["target"] for site in sites["consumers"]}
+        if len(writers) == 1:
+            # Only one producer target makes an asset unambiguous; a shared asset
+            # cannot attribute a downstream read to any of its producer targets.
+            (producer,) = writers
+            downstream[producer].update(readers - {producer})
         if len(writers) > 1:
             status = "multiple-producer-targets"
         elif writers and readers - writers:
@@ -98,10 +109,16 @@ def summarize_qvds(
         else:
             status = "unmatched"
         groups.append({"connection": connection, "path": path, "status": status, **sites})
+    impact: list[Impact] = [
+        {"target": target, "candidates": sorted(candidates)}
+        for target, candidates in sorted(downstream.items())
+        if candidates
+    ]
     report: dict[str, Any] = {
         "groups": groups,
         "excluded": excluded,
         "incompleteTargets": incomplete,
+        "impact": impact,
     }
     if prefixes:
         report["assumedPrefixes"] = [
