@@ -2,8 +2,9 @@
 
 The goal is to create or update a native Qlik app from Git-tracked **QVS load scripts and sheet YAML**, using one declarative manifest. Add a read-only way for people and agents to discover the data model and its verified business relationships. Keep deployment identities, permission grants, live snapshots, and recovery artifacts outside the authoring repo.
 
-## Status at qlix 0.3.6
+## Status at qlix 0.3.7
 
+- **Released in [0.3.7](https://pypi.org/project/qlix/0.3.7/):** cross-target QVD candidates in offline `app check`, with explicit `--qvd-prefix` assumptions. See the [0.4.0 roadmap](ROADMAP.md).
 - **Released on [PyPI](https://pypi.org/project/qlix/0.3.6/):** Qlikfile and trusted target policy, offline/live preflight, model metadata, guarded PEM deployment phases, app creation and first reload, read-only export and adoption, and the bundled agent guide. [CLI reference](CLI.md).
 - **Released in 0.3.3–0.3.4 for the Atom cutover:** `dsl plan` exits `2` on conflicts, broker `inspect` also writes the private full inventory as `state.json`, `dsl compile` adds `--summary`, `--output` and `--indent` (validated inventory, exclusive private file creation), and the export fixture verifier gained `--sheets-only`.
 - **Released in 0.3.5–0.3.6:** static QVS lineage, lineage in offline `app check`, published-app master-template inventory fixes, early inspection-conflict counts, and exact numeric equivalence for browser-round-tripped frontend properties.
