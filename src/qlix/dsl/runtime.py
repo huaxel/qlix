@@ -262,8 +262,18 @@ async def _read_master_inventory(doc: EngineDocument, objects: dict[str, Any]) -
 
 
 def _require_library_references(objects: dict[str, Any], masters: dict[str, Any]) -> None:
-    """Refuse a library reference the master inventory omits or misclassifies."""
+    """Refuse a library reference the master inventory omits or misclassifies.
+
+    A master visualization (``masterobject``) is a template: its hypercube keeps
+    short local placeholders (``d1``, ``m17``) that resolve inside the template,
+    not against the app-level master inventory. Qlik renders such a saved object
+    while the app-level lists do not contain those ids, so validating them would
+    refuse ordinary published apps.
+    """
     for key, props in objects.items():
+        info = props.get("qInfo")
+        if isinstance(info, dict) and info.get("qType") == "masterobject":
+            continue
         listing = props.get("qListObjectDef")
         if listing is not None:
             if not isinstance(listing, dict):

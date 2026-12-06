@@ -34,6 +34,7 @@ from .engine.load_script import get_script
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_OK
 from .manifest import ManifestError, ManifestTarget, load_manifest
 from .policy import ResolvedTarget, TargetRequest, open_read_only, resolve_target
+from .script_lineage import LineageError, analyze_path
 
 SCHEMA_VERSION = 1
 KIND = "qlix/app-check"
@@ -290,12 +291,54 @@ async def broker_preflight(
     return await live_preflight(script, document, spec_text, tracked_sha256)
 
 
+def _lineage_checks(
+    target: ManifestTarget, buckets: Buckets, prefix: str, root: Path
+) -> dict[str, Any] | None:
+    """Report the script's literal tables, sources and outputs, offline.
+
+    A missing or cyclic literal include is a hard failure: the tracked target
+    cannot load as written. Variables or tables that nothing in the tracked
+    files declares are reported but never fail the check, because Qlik apps
+    routinely supply them from an app-level prefix or a deployment override.
+    """
+    try:
+        lineage = analyze_path(target.script, root=root)
+    except LineageError as exc:
+        buckets.failed.append(_check(f"{prefix}.script.lineage", _first_line(exc)))
+        return None
+    by_code: dict[str, list[dict[str, Any]]] = {}
+    for issue in lineage["issues"]:
+        by_code.setdefault(issue["code"], []).append(issue)
+    for code, issues in by_code.items():
+        first = issues[0]
+        locations = ", ".join(f"{Path(item['file']).name}:{item['line']}" for item in issues[:3])
+        more = f" (+{len(issues) - 3} more)" if len(issues) > 3 else ""
+        buckets.failed.append(
+            _check(
+                f"{prefix}.script.lineage",
+                f"{code}: {_first_line(first['detail'])} ({locations}{more})",
+            )
+        )
+    if not lineage["issues"]:
+        buckets.passed.append(
+            _check(
+                f"{prefix}.script.lineage",
+                "static lineage: "
+                f"{len(lineage['tables'])} table(s), {len(lineage['inputs'])} input(s), "
+                f"{len(lineage['outputs'])} output(s), "
+                f"{len(lineage['unresolved'])} unresolved reference(s)",
+            )
+        )
+    return lineage
+
+
 def _offline_checks(
-    target: ManifestTarget,
-) -> tuple[Buckets, str | None, str | None]:
+    target: ManifestTarget, root: Path
+) -> tuple[Buckets, str | None, str | None, dict[str, Any] | None]:
     """Check tracked files offline; return decoded sources when they are usable."""
     buckets = Buckets()
     prefix = f"targets.{target.name}"
+    lineage: dict[str, Any] | None = None
     script_text: str | None = None
     try:
         raw_script = target.script.read_bytes()
@@ -317,6 +360,9 @@ def _offline_checks(
                         f"tracked sha256 {script_digest(script_text)}",
                     )
                 )
+
+    if script_text is not None:
+        lineage = _lineage_checks(target, buckets, prefix, root)
 
     sheet_text: str | None = None
     try:
@@ -348,7 +394,7 @@ def _offline_checks(
             "offline checks cannot verify a reload or rendering",
         )
     )
-    return buckets, script_text, sheet_text
+    return buckets, script_text, sheet_text, lineage
 
 
 def _validated_live(
@@ -392,6 +438,7 @@ async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         "kind": KIND,
         "mode": "live" if args.target else "offline",
         "manifest": {"path": str(manifest_path), "version": None, "target": args.target},
+        "lineage": {},
     }
     try:
         manifest = load_manifest(manifest_path)
@@ -404,8 +451,13 @@ async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
     if args.target is None:
         buckets = Buckets()
+        lineages: dict[str, Any] = {}
         for target in manifest.targets.values():
-            target_buckets, _script, _sheets = _offline_checks(target)
+            target_buckets, _script, _sheets, lineage = _offline_checks(
+                target, manifest_path.parent
+            )
+            if lineage is not None:
+                lineages[target.name] = lineage
             buckets.extend(
                 target_buckets.passed, target_buckets.failed, target_buckets.not_verified
             )
@@ -415,13 +467,16 @@ async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     "live preflight not requested; no credentials were used",
                 )
             )
+        report["lineage"] = lineages
         report.update(buckets.render())
         return report, EXIT_CHECK_FAILED if buckets.failed else EXIT_OK
 
     live_target = manifest.targets.get(args.target)
     if live_target is None:
         raise ValueError(f"Qlikfile {manifest_path} has no target {args.target!r}.")
-    buckets, script_text, sheet_text = _offline_checks(live_target)
+    buckets, script_text, sheet_text, lineage = _offline_checks(live_target, manifest_path.parent)
+    if lineage is not None:
+        report["lineage"][live_target.name] = lineage
     if buckets.failed:
         report.update(buckets.render())
         return report, EXIT_CHECK_FAILED

@@ -156,7 +156,17 @@ Keep the export out of Git and store the private key in a private directory on t
 
 ## Load scripts
 
-### 1. Prepare a candidate offline
+### 1. Report static dependencies offline
+
+```sh
+qlix script lineage qlik/modules/pri-management/pri_management_dashboard.qvs
+```
+
+The report lists every literal table label, QVD/file/SQL input, `STORE` output, `INCLUDE`, and `SET`/`LET` variable, with file and line. Literal `INCLUDE` paths are followed relative to the including file, and a missing or cyclic include is an `issues` entry that exits **2**. A variable or table that nothing in the analyzed files declares lands in `unresolved` and exits **0**, because modules often depend on an app-level prefix or an injected variable; pass `--strict` when the analyzed set is meant to be complete. `--no-follow-includes` analyzes one file only.
+
+This is text analysis, not a QVS compiler: dynamic `$(...)` paths, macros and generated statements are reported as-is and not resolved, `CONNECT` details are redacted, and nothing here validates syntax, data, reload, or rendering.
+
+### 2. Prepare a candidate offline
 
 ```sh
 qlix script patch original.qvs --manifest changes.json --output candidate.qvs
@@ -164,7 +174,7 @@ qlix script patch original.qvs --manifest changes.json --output candidate.qvs
 
 The manifest has a `changes` array with `name`, `before`, and `after` strings. Each `before` must occur exactly once in the original; overlapping edits are refused. The command writes a new owner-only file and prints source and candidate hashes, not script contents. This prepares a candidate; it does not connect, validate, or deploy it.
 
-### 2. Compare with the live script
+### 3. Compare with the live script
 
 ```sh
 qlix script plan candidate.qvs --connection work --app "$APP_ID" --output script-plan.json
@@ -172,7 +182,7 @@ qlix script plan candidate.qvs --connection work --app "$APP_ID" --output script
 
 The private plan binds the endpoint and app ID to the live and candidate SHA-256 digests. `noop` means the UTF-8 bytes match exactly; line-ending differences count as changes. The plan does not check syntax, authorize deployment, reload, or save.
 
-### 3. Review the text locally
+### 4. Review the text locally
 
 ```sh
 qlix script diff before.qvs candidate.qvs --output review.diff
@@ -180,7 +190,7 @@ qlix script diff before.qvs candidate.qvs --output review.diff
 
 The diff is private and the JSON summary contains only hashes, a change flag, and the output path. Compare those hashes to the live plan before treating the diff as evidence for that plan.
 
-### 4. Rehearse and apply
+### 5. Rehearse and apply
 
 `qlix script apply candidate.qvs --review-plan script-plan.json` rehearses offline. Saving requires `--apply --confirm-plan HASH --base-url URL --artifacts-dir EXISTING_DIR`, an exact candidate and target match, a transient syntax check, and a fresh live script comparison. It backs up the old script privately, journals attempts, and reopens the app to verify the script after saving. It does **not** reload, verify the data model, or roll back automatically.
 
@@ -235,7 +245,7 @@ script = "synthetic-smoke.qvs"
 sheets = "bi-as-code.yaml"
 ```
 
-`qlix app check Qlikfile.toml` validates every target offline and needs no credentials: files must exist inside the Qlikfile directory, the sheet YAML must compile, and each tracked digest is reported. It deliberately does not claim Qlik script syntax, reload, or render acceptance.
+`qlix app check Qlikfile.toml` validates every target offline and needs no credentials: files must exist inside the Qlikfile directory, the sheet YAML must compile, each tracked digest is reported, and every target's script gets a static lineage section in `lineage.<target>`. That section lists literal tables, QVD/file/SQL inputs, `STORE` outputs and `INCLUDE`s. A missing or cyclic literal include fails the check, because the tracked target cannot load as written, and so does an unterminated string, bracket or block comment, because it hides the rest of the script from analysis. Includes that resolve outside the Qlikfile directory are reported as `external` and are not read. Variables or tables that only the app-level prefix supplies are reported as unresolved references and never fail it. It deliberately does not claim Qlik script syntax, reload, or render acceptance.
 
 `qlix app check Qlikfile.toml --target smoke` adds a live, read-only preflight. A trusted policy must first resolve the target: transport, endpoint, app UUID scope, and capabilities. The command refuses before connecting when the target is unknown, the requested connection or app is outside its scope, the read operation is not granted or supported, or the policy could be granted by the checkout.
 

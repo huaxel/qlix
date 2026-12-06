@@ -131,6 +131,20 @@ def _parser() -> argparse.ArgumentParser:
     script_apply.add_argument(
         "--qlikfile", type=Path, help="manifest for --target (default: Qlikfile.toml)"
     )
+    lineage = script_ops.add_parser(
+        "lineage", help="report static tables, inputs, outputs and variables offline"
+    )
+    lineage.add_argument("file", type=Path)
+    lineage.add_argument(
+        "--no-follow-includes",
+        action="store_true",
+        help="analyze only this file, without following literal INCLUDE paths",
+    )
+    lineage.add_argument(
+        "--strict",
+        action="store_true",
+        help="exit 2 when a variable or resident table is not satisfied by the analyzed files",
+    )
     script_check = script_ops.add_parser("check", help="syntax check in a transient app")
     script_check.add_argument("file", type=Path)
     script_check.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
@@ -513,6 +527,10 @@ def _run(args: argparse.Namespace) -> Any:
             from .script_diff import write_diff
 
             return write_diff(args.before, args.candidate, args.output)
+        if args.script_op == "lineage":
+            from .script_lineage import run as run_script_lineage
+
+            return run_script_lineage(args)
         if args.script_op == "plan":
             import asyncio
 
@@ -584,7 +602,13 @@ def _run(args: argparse.Namespace) -> Any:
         write_private_json(directory / "library.json", result["library"])
         # Full Engine inventory, for repair tools that compare against live state.
         write_private_json(directory / "state.json", result["state"])
-        return {"appId": str(args.app), "outputDir": str(directory)}
+        conflicts = result["snapshot"].get("inspectionConflicts") or []
+        return {
+            "appId": str(args.app),
+            "outputDir": str(directory),
+            # Non-zero blocks any app-wide plan until the mismatch is repaired.
+            "inspectionConflicts": len(conflicts),
+        }
     return broker.run_command(args)
 
 
@@ -646,6 +670,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.op == "dsl" and args.dsl_op == "ui-run" and result["passed"] is not True:
             return 1
         if args.op == "dsl" and args.dsl_op == "plan" and result["status"] == "conflicts":
+            return EXIT_CHECK_FAILED
+        if (
+            args.op == "script"
+            and args.script_op == "lineage"
+            and (result["status"] == "issues" or (args.strict and result["unresolved"]))
+        ):
             return EXIT_CHECK_FAILED
         if (
             (args.op == "script" and args.script_op == "check")

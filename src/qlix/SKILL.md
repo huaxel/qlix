@@ -9,7 +9,7 @@ Use `qlix --version` and the installed command's `--help` for syntax. This guide
 
 ## Start with the least access needed
 
-- **Offline:** `qlix app check Qlikfile.toml` checks local sources; `qlix dsl compile sheet.yaml --check` compiles the sheet DSL. Neither proves reload or rendering success.
+- **Offline:** `qlix app check Qlikfile.toml` checks local sources and reports each target's static script lineage (a missing or cyclic literal INCLUDE fails; app-supplied variables are only listed); `qlix dsl compile sheet.yaml --check` compiles the sheet DSL. `qlix script lineage FILE.qvs` reports the literal tables, QVD/file/SQL inputs, STORE outputs, INCLUDEs, and SET/LET variables without contacting an Engine. Neither a clean compile nor a clean lineage report proves reload or rendering success.
 - **Direct PEM reads:** `qlix direct --profile NAME apps` lists visible apps. `qlix direct --profile NAME sheets APP_UUID` and `fields APP_UUID` inspect one app. Use `qlix model --profile NAME --app APP_UUID` for observed tables, fields, and Engine associations. Don't infer business joins, keys, or types from associations. Don't fetch rows for metadata discovery.
 - **Browser SSO:** `qlix connections` lists local brokers; reuse one with `--connection NAME`. `ready` only means the browser reached the Hub; `qlix apps --connection NAME` checks QIX reachability. If sign-in is necessary, ask the operator to complete it in the browser. Do not retry a session-limit refusal in a loop.
 - **Qlikfile target:** `qlix app check Qlikfile.toml --target NAME` adds read-only preflight. The tracked manifest declares intent; trusted policy outside the checkout binds connection, endpoint, app UUID, and grants. PEM vs. SSO selects how to connect, not what the identity may do. Qlik also enforces its own permissions.
@@ -27,3 +27,4 @@ Use UUIDs and default JSON for automation; `--table` is for interactive reading.
 
 - Target-aware `app` commands use exit `1` for runtime, policy, or configuration errors and `2` for check failures, conflicts, or drift. A `0` from `app check` can still mean `not_verified`; a `0` from `app plan` can still need review.
 - `dsl plan` exits `2` with `status: conflicts` and `0` with `status: reviewable`; still require `status: reviewable` before considering apply. Read the actual phase and JSON status before reporting success.
+- `script lineage` exits `2` only for a missing or cyclic literal `INCLUDE`. Variables or `RESIDENT` tables that nothing in the analyzed files declares are reported as `unresolved` and exit `0`, because a fragment may rely on an app-level prefix or an injected variable; add `--strict` when the analyzed set is meant to be complete.

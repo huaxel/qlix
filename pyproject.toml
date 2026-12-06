@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "qlix"
-version = "0.3.4"
+version = "0.3.5"
 description = "CLI-centric Qlik Sense Engine API client, script manager, and declarative frontend DSL"
 readme = "README.md"
 license = "MIT"
@@ -40,6 +40,7 @@ Repository = "https://github.com/huaxel/qlix"
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.24.0",
+    "hypothesis>=6.100.0",
     "jsonschema>=4.25.0",
     "ruff>=0.8.0",
     "mypy>=1.13.0",

@@ -328,7 +328,8 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(masters.stat().st_mode & 0o777, 0o600)
                 self.assertTrue(json.loads(masters.read_text())["masterLibraryComplete"])
                 output = p / "inspection"
-                self._call(env, "inspect", "--app", app, "--output-dir", str(output))
+                inspected = self._call(env, "inspect", "--app", app, "--output-dir", str(output))
+                self.assertEqual(inspected["inspectionConflicts"], 0)
                 snapshot = output / "app.json"
                 library = output / "library.json"
                 self.assertEqual(json.loads(snapshot.read_text())["modelFields"], ["demo"])
