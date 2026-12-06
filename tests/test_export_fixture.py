@@ -118,3 +118,54 @@ def test_export_refusal_names_the_underlying_reason(tmp_path, monkeypatch):
     assert "no export written" in message
     assert "Master inventory omits or misclassifies a referenced measure: sheet-1." in message
     assert not (tmp_path / "export.json").exists()
+
+
+@pytest.mark.parametrize("problem", ["app", "endpoint", "raw-state", "bad-conflicts"])
+def test_sso_export_rejects_bad_reply_before_artifact(tmp_path, monkeypatch, capsys, problem):
+    from uuid import UUID
+
+    from qlix import app_export, broker
+    from qlix.cli import main
+    from qlix.policy import ResolvedTarget
+
+    endpoint = "https://example.invalid/proxy"
+    manifest = Path(__file__).resolve().parents[1] / "examples/Qlikfile.toml"
+    target = ResolvedTarget(
+        "smoke", "sso", "work", UUID(APP), frozenset({"read"}), tmp_path / "policy", endpoint
+    )
+    reply = app_export._export_bundle(
+        (
+            {"appId": APP, "sheets": []},
+            {"appId": APP, "masterLibraryComplete": True, "masters": {}},
+            0,
+        ),
+        APP,
+        endpoint,
+    )
+    if problem == "app":
+        reply["target"]["appId"] = "other-app"
+    elif problem == "endpoint":
+        reply["target"]["endpoint"] = "https://other.invalid"
+    elif problem == "raw-state":
+        reply["state"] = {"private": "do not log"}
+    else:
+        reply["snapshot"]["inspectionConflicts"] = 1
+    calls = []
+
+    def ask(name, *, op, timeout, **params):
+        assert name == "work"
+        calls.append(op)
+        if op == "status":
+            return {"url": endpoint, "state": "ready"}
+        assert op == "export_app" and params == {"endpoint": endpoint, "app": APP}
+        return reply
+
+    monkeypatch.setattr(app_export, "resolve_target", lambda *a, **k: target)
+    monkeypatch.setattr(broker, "ask", ask)
+    output = tmp_path / "export.json"
+    assert main(["app", "export", str(manifest), "--target", "smoke", "--output", str(output)]) == 1
+    assert calls == ["status", "export_app"]
+    assert not output.exists()
+    captured = capsys.readouterr()
+    assert not captured.out and "no export written" in captured.err
+    assert "do not log" not in captured.err

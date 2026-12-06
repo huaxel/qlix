@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -28,6 +28,9 @@ from . import broker
 from .direct_config import DirectProfile, direct_config_path, load_direct_profile
 from .engine.certificate import canonical_engine_endpoint
 from .engine.client import EngineSession
+
+if TYPE_CHECKING:
+    from .dsl.spec import FrontendSpec
 
 POLICY_FILE_ENV = "QLIX_POLICY_FILE"
 SUPPORTED_POLICY_VERSION = 1
@@ -568,9 +571,9 @@ class _DirectApp:
 
 
 class _BrokerApp:
-    """The only broker operations a preflight is allowed to send."""
+    """The allowlisted operations for a policy-bound browser read."""
 
-    ALLOWED_OPS = frozenset({"preflight_app"})
+    ALLOWED_OPS = frozenset({"preflight_app", "export_app", "adopt_app"})
 
     def __init__(self, connection: str, app_id: str, endpoint: str) -> None:
         self.connection = connection
@@ -578,8 +581,21 @@ class _BrokerApp:
         self.endpoint = endpoint
 
     async def preflight(self, spec_text: str, tracked_sha256: str) -> dict[str, Any]:
-        operation = "preflight_app"
-        if operation not in self.ALLOWED_OPS:  # defensive: the allowlist is static
+        return await self._read("preflight_app", text=spec_text, tracked_sha256=tracked_sha256)
+
+    async def export_frontend(self) -> dict[str, Any]:
+        from .app_export import validate_broker_export
+
+        return validate_broker_export(await self._read("export_app"), self.app_id, self.endpoint)
+
+    async def adopt_frontend(self, spec: FrontendSpec) -> dict[str, Any]:
+        from .app_adopt import validate_broker_adoption
+
+        reply = await self._read("adopt_app", spec=spec.model_dump(mode="json"))
+        return validate_broker_adoption(reply, self.app_id, self.endpoint, spec)
+
+    async def _read(self, operation: str, **params: Any) -> Any:
+        if operation not in self.ALLOWED_OPS:
             raise PolicyError(f"Broker operation {operation!r} is not read-only.")
         return await asyncio.to_thread(
             broker.ask,
@@ -587,31 +603,37 @@ class _BrokerApp:
             op=operation,
             app=self.app_id,
             endpoint=self.endpoint,
-            text=spec_text,
-            tracked_sha256=tracked_sha256,
             timeout=300,
+            **params,
         )
+
+
+async def open_broker_read_only(target: ResolvedTarget) -> _BrokerApp:
+    """Resolve a named, ready broker after the caller validates command options."""
+    target.require_operation(READ)
+    if target.transport != "sso":
+        raise UnsupportedOperationError("This operation requires a browser SSO adapter.")
+    if target.connection is None or target.endpoint is None:
+        raise PolicyError(f"Target {target.name!r} has no SSO connection or endpoint.")
+    status = await asyncio.to_thread(broker.ask, target.connection, timeout=5, op="status")
+    if not isinstance(status, dict):
+        raise ValueError(f"Connection {target.connection!r} returned an invalid status.")
+    if status.get("url") != target.endpoint:
+        raise PolicyError(
+            f"Connection {target.connection!r} is bound to another endpoint; "
+            "no Engine call was made."
+        )
+    state = status.get("state")
+    if state != "ready":
+        raise ValueError(f"Connection {target.connection!r} is {state!r}; connect it first.")
+    return _BrokerApp(target.connection, str(target.app_id), target.endpoint)
 
 
 @asynccontextmanager
 async def open_read_only(target: ResolvedTarget) -> AsyncIterator[ReadOnlyApp]:
     """Open one app through the resolved transport, read-only and app-scoped."""
-    target.require_operation(READ)
     if target.transport == "sso":
-        if target.connection is None or target.endpoint is None:
-            raise PolicyError(f"Target {target.name!r} has no SSO connection or endpoint.")
-        status = await asyncio.to_thread(broker.ask, target.connection, timeout=5, op="status")
-        if not isinstance(status, dict):
-            raise ValueError(f"Connection {target.connection!r} returned an invalid status.")
-        if status.get("url") != target.endpoint:
-            raise PolicyError(
-                f"Connection {target.connection!r} is bound to another endpoint; "
-                "no Engine call was made."
-            )
-        state = status.get("state")
-        if state != "ready":
-            raise ValueError(f"Connection {target.connection!r} is {state!r}; connect it first.")
-        yield _BrokerApp(target.connection, str(target.app_id), target.endpoint)
+        yield await open_broker_read_only(target)
         return
 
     async with open_direct_session(target, READ) as session:

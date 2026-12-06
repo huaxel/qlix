@@ -1,9 +1,13 @@
 # Design: policy-bound browser SSO app reads
 
-**Proposed, not implemented.** The current target-aware browser path supports
-`app check --target`. `app export` and `app adopt` use direct PEM. The legacy
-broker `inspect` and browser `dsl apply` workflows are not substitutes for
-manifest-policy enforcement.
+**Implemented and rehearsed on one disposable app.** The target-aware browser
+path supports `app check --target`, default `app export`, and `app adopt`.
+Export and adoption also passed broker subprocess tests against a fake Engine.
+Adoption compares
+inside the broker and returns only the report and, on a full match, the projected
+ownership baseline. Both replies are capped at 16 MiB. Export inventory opt-ins
+still use direct PEM. Legacy `inspect` and browser `dsl apply` are not substitutes
+for manifest-policy enforcement.
 
 ## Read path
 
@@ -17,8 +21,8 @@ manifest-policy enforcement.
    remembered app. Bind the response to the requested endpoint and UUID; reject
    inconsistent replies. The broker supplies the signed-in identity; its Hub
    readiness is not proof of Engine access or of a particular username.
-3. Add a narrow read-only snapshot operation, not a document handle or generic
-   RPC. Do not pipe the legacy `inspect` reply through: it includes raw state.
+3. Use narrow read-only export and adoption operations, not a document handle
+   or generic RPC. Do not pipe the legacy `inspect` reply through: it includes raw state.
    Reuse capture/validation and project only the data the command needs before
    sending a reply. Export must drop bookmark/snapshot objects and leave off
    data rows and script text. Initially refuse the two export inventory opt-ins
@@ -44,6 +48,19 @@ manifest-policy enforcement.
 - From the packaged CLI, rehearse SSO preflight, export and adoption on one
   authorized disposable app. Compare matched and changed specs; document the
   visibility actually observed. Do not claim community coverage from this run.
+
+## Live rehearsal result
+
+The checked candidate wheel on 2026-12-06 ran all three reads through one
+browser-SSO broker on the disposable synthetic acceptance app (`cbc3742f-…`).
+The trusted fixture policy granted only `read` for that app. Preflight found a
+matching script digest, 8 passed checks, no failures and 2 `not_verified` checks
+(script syntax and rendering). Default export returned one sheet and one master item
+with no ownership conflicts. Adoption matched all three declared objects and
+wrote a private baseline. Changing only the title in a local YAML copy returned
+exit 2 and created no baseline. The original preflight report and export were
+byte-identical before and after. No app was changed, reloaded or published.
+Community-sheet visibility was not tested.
 
 ## Later: frontend-only SSO writes
 

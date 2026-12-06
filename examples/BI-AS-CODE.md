@@ -18,6 +18,28 @@ qlix dsl compile examples/bi-as-code.yaml --check
 
 This checks the sheet spec, not QVS syntax or a data reload. Against a fake Engine, `python -m pytest -q tests/test_frontend_runtime.py -k checked_in_dashboard` tests the same sheet spec with a synthetic field inventory. It creates the managed sheet, changes its title, verifies a no-op on replay, and detects a manual title edit. It does not execute QVS or render a KPI.
 
+## Demo: adopt one sheet, preserve its neighbor
+
+Run this from the source checkout without Qlik credentials:
+
+```sh
+uv run --locked --extra browser --extra direct pytest -q \
+  tests/test_app_adopt.py -k adopted_baseline_turns_conflicts
+```
+
+The fake Engine starts with the pilot sheet and an unrelated sheet. The test
+adopts the matching pilot objects, then changes only the pilot title in the
+spec. Without the baseline the plan conflicts; with it the plan updates one
+title, leaves the neighboring sheet untouched, and replans to three no-ops
+after the save. In an alternate run, a manual title edit lands between review
+and apply. The same reviewed plan is refused before a save, mutation, or
+recovery checkpoint.
+
+This test demonstrates the ownership and drift checks against a fake Engine.
+The separate [live browser-SSO rehearsal](../docs/sso-app-commands.md#live-rehearsal-result)
+verified read-only adoption and refusal of a changed local spec; it did not
+apply a change.
+
 ## Live PEM pilot result
 
 The three separate guarded PEM actions worked on one authorized disposable app: the script was saved and verified, reload persisted `SmokeStep` and `SmokeValue`, and frontend apply created one master measure, sheet, and KPI. The subsequent script and frontend plans were no-ops. The Engine calculated `3`, and Qlik Sense displayed `3` in the browser at a usable viewport. No publication or changes to unmanaged objects were planned. A second pass using `app plan` and `app apply` also verified the combined workflow: save a comment-only QVS change, reload, review and save a sheet title change, then replan with no changes. The Engine still returned `3`; the browser session expired before the renamed sheet could be checked visually.
@@ -30,7 +52,7 @@ Use a new private artifact directory outside the checkout (`umask 077; WORK=$(mk
 
 1. **Review the load script.** With an authenticated SSO connection, run `qlix script check examples/synthetic-smoke.qvs --connection work` for a transient syntax check. Make a separate review plan with `qlix script plan examples/synthetic-smoke.qvs --connection work --app "$APP_ID" --output "$WORK/script-plan.json"` and inspect the planned script change. Use [the guarded script workflow](../README.md#load-scripts) to save only after approving that exact plan. Saving the script does **not** reload the app.
 2. **Reload through Qlik’s approved workflow.** This is separate from saving and requires its own authorization. Wait for a successful reload. Inspect the app with `qlix inspect --connection work --app "$APP_ID" --output-dir "$WORK/pre"`. Check the spec against the post-reload fields with `qlix dsl validate-fields examples/bi-as-code.yaml "$WORK/pre/app.json"`.
-3. **Review the sheet plan.** Run the commands below. Expect a reviewable plan for one new master measure, sheet, and KPI, not changes to other sheets. A zero exit from `dsl plan` does not mean the plan is reviewable.
+3. **Review the sheet plan.** Run the commands below. Expect a reviewable plan for one new master measure, sheet, and KPI, not changes to other sheets. Require both exit 0 and a JSON `status` of `reviewable` before proceeding.
 
    ```sh
    qlix dsl plan examples/bi-as-code.yaml --app "$APP_ID" \

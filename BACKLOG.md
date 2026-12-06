@@ -2,6 +2,16 @@
 
 The goal is to create or update a native Qlik app from Git-tracked **QVS load scripts and sheet YAML**, using one declarative manifest. Add a read-only way for people and agents to discover the data model and its verified business relationships. Keep deployment identities, permission grants, live snapshots, and recovery artifacts outside the authoring repo.
 
+## 0.4.0 candidate (unreleased)
+
+- Default `app export` and `app adopt` accept a policy-bound browser-SSO
+  connection with the existing `read` grant. The [disposable rehearsal](docs/sso-app-commands.md#live-rehearsal-result)
+  verified preflight, private export, adoption and refusal of changed local YAML.
+  Export inventory opt-ins remain PEM-only. No manifest-based SSO writes or
+  broader community-sheet visibility are claimed.
+- Offline `app check` adds direct downstream QVD candidates to `qvdLineage`.
+  Candidates are informational and do not determine reload order or readiness.
+
 ## Status at qlix 0.3.7
 
 - **Released in [0.3.7](https://pypi.org/project/qlix/0.3.7/):** cross-target QVD candidates in offline `app check`, with explicit `--qvd-prefix` assumptions. See the [0.4.0 roadmap](ROADMAP.md).

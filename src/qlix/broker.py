@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     from qlix.engine.client import EngineSession
 
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
+MAX_APP_READ_REPLY_BYTES = 16 * 1024 * 1024
+_BOUNDED_APP_READS = frozenset({"export_app", "adopt_app"})
 SESSION_LIMIT_BACKOFF_SECONDS = 300
 BACKENDS = ("playwright", "terminal-browser")
 
@@ -257,7 +259,14 @@ def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
             s.connect(str(sock))
             s.sendall(payload)
             with s.makefile("rb") as f:
-                raw = f.readline()
+                if request.get("op") in _BOUNDED_APP_READS:
+                    raw = f.readline(MAX_APP_READ_REPLY_BYTES + 1)
+                    if len(raw) > MAX_APP_READ_REPLY_BYTES:
+                        raise ValueError("app read reply exceeds the 16 MiB broker limit")
+                    if raw and not raw.endswith(b"\n"):
+                        raise ConnectionError("incomplete app read reply")
+                else:
+                    raw = f.readline()
     except TimeoutError:
         raise TimeoutError(f"timed out waiting for connection {name!r}") from None
     except OSError as exc:
@@ -711,6 +720,8 @@ async def serve(
             "check_script",
             "check_frontend",
             "preflight_app",
+            "export_app",
+            "adopt_app",
             "apply_frontend",
             "apply_script",
             "qrs_apps",
@@ -728,6 +739,15 @@ async def serve(
         needs_app = op not in {"apps", "check_script"}
         if op == "use" and not (ctx and ctx.strip()):
             raise ValueError("context is required")
+        adoption_spec = None
+        if op in _BOUNDED_APP_READS:
+            check_preflight_endpoint(req.get("endpoint"), url)
+            if not isinstance(req.get("app"), str) or not req["app"]:
+                raise ValueError("app read requires an explicit app UUID")
+            if op == "adopt_app":
+                from qlix.app_adopt import parse_broker_adoption_spec
+
+                adoption_spec = parse_broker_adoption_spec(req.get("spec"))
         target = req.get("app") or (selected.get(ctx) if ctx else None)
         if needs_app and not isinstance(target, str):
             raise ValueError("no app selected in this context; use --app or qlix use")
@@ -787,6 +807,15 @@ async def serve(
                 from qlix.appcheck import broker_preflight
 
                 return await broker_preflight(session, doc, req["text"], req.get("tracked_sha256"))
+            if op == "export_app":
+                from qlix.app_export import broker_export
+
+                return await broker_export(doc, app, url)
+            if op == "adopt_app":
+                from qlix.app_adopt import broker_adopt
+
+                assert adoption_spec is not None
+                return await broker_adopt(doc, app, url, adoption_spec)
             if op == "use" and ctx is not None:
                 selected[ctx] = app
                 return {"context": ctx, "app": app}
@@ -912,16 +941,26 @@ async def serve(
 
     async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
+            bound_reply = False
             try:
                 raw = await asyncio.wait_for(reader.readline(), 5)
                 if not raw:
                     return
-                reply = {"result": await dispatch(json.loads(raw))}
+                request = json.loads(raw)
+                bound_reply = (
+                    isinstance(request, dict)
+                    and isinstance(request.get("op"), str)
+                    and request["op"] in _BOUNDED_APP_READS
+                )
+                reply = {"result": await dispatch(request)}
             except BrokerBusyError as exc:
                 reply = {"error": _first_line(exc), "error_code": "busy"}
             except Exception as exc:
                 reply = {"error": _public_error(exc)}
-            writer.write(json.dumps(reply).encode() + b"\n")
+            payload = json.dumps(reply).encode() + b"\n"
+            if bound_reply and len(payload) > MAX_APP_READ_REPLY_BYTES:
+                payload = b'{"error":"app read reply exceeds the 16 MiB broker limit"}\n'
+            writer.write(payload)
             await writer.drain()
         except OSError:
             pass

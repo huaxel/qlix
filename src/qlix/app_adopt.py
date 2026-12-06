@@ -20,15 +20,23 @@ from .dsl.planner import (
     _parent,
     _snapshot_index,
     _target_index,
+    canonical_json,
     matches_declared,
     ownership_baseline,
 )
-from .dsl.runtime import ApplyError, capture_live, inspection_documents
-from .dsl.spec import FrontendSpec, parse_spec
+from .dsl.runtime import ApplyError, EngineDocument, capture_live, inspection_documents
+from .dsl.spec import FrontendSpec, ValidationError, parse_spec
 from .engine.client import QlikEngineError
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_OK
 from .manifest import load_manifest
-from .policy import READ, ResolvedTarget, TargetRequest, open_direct_session, resolve_target
+from .policy import (
+    READ,
+    ResolvedTarget,
+    TargetRequest,
+    open_broker_read_only,
+    open_direct_session,
+    resolve_target,
+)
 from .stoppable import StopRequested, run_stoppable
 
 
@@ -60,11 +68,7 @@ def compare(
     return rows, matched
 
 
-async def adopt(target: ResolvedTarget, spec: FrontendSpec) -> dict[str, Any]:
-    target.require_operation(READ)
-    app = str(target.app_id)
-    async with open_direct_session(target, READ) as session:
-        state = await capture_live(await session.open_doc(app))
+def _adoption_report(spec: FrontendSpec, state: dict[str, Any], app: str) -> dict[str, Any]:
     rows, matched = compare(spec, state, app)
     report: dict[str, Any] = {
         "kind": "qlix/app-adoption",
@@ -76,6 +80,90 @@ async def adopt(target: ResolvedTarget, spec: FrontendSpec) -> dict[str, Any]:
     if report["status"] == "adoptable":
         report["baseline"] = ownership_baseline(spec, app, matched)
     return report
+
+
+def parse_broker_adoption_spec(value: object) -> FrontendSpec:
+    if not isinstance(value, dict):
+        raise ValueError("App adoption requires a specification object.")
+    try:
+        return parse_spec(value)
+    except ValidationError:
+        raise ValueError("Invalid app adoption specification.") from None
+
+
+async def broker_adopt(
+    doc: EngineDocument, app: str, endpoint: str, spec: FrontendSpec
+) -> dict[str, Any]:
+    if doc.app_id != app:
+        raise ValueError("Engine document does not match the adoption app UUID.")
+    try:
+        report = _adoption_report(spec, await capture_live(doc), app)
+    except (ApplyError, PlanningError, ValueError):
+        raise ValueError("The Engine inventory could not be compared; nothing adopted.") from None
+    except QlikEngineError:
+        raise ValueError("The Engine refused the read; nothing adopted.") from None
+    return {"endpoint": endpoint, "adoption": report}
+
+
+def validate_broker_adoption(
+    reply: Any, app: str, endpoint: str, spec: FrontendSpec
+) -> dict[str, Any]:
+    error = "Invalid or misbound broker adoption reply; nothing adopted."
+    if not (
+        isinstance(reply, dict)
+        and reply.keys() == {"endpoint", "adoption"}
+        and reply["endpoint"] == endpoint
+        and isinstance(report := reply["adoption"], dict)
+        and report.get("kind") == "qlix/app-adoption"
+        and type(report.get("schemaVersion")) is int
+        and report["schemaVersion"] == 1
+        and report.get("appId") == app
+        and isinstance(rows := report.get("objects"), list)
+    ):
+        raise ValueError(error)
+    expected = sorted(_target_index(compile_spec(spec)).items())
+    if len(rows) != len(expected):
+        raise ValueError(error)
+    for row, (key, entity) in zip(rows, expected, strict=True):
+        if not (
+            isinstance(row, dict)
+            and row.keys() == {"id", "kind", "status"}
+            and row["id"] == key
+            and row["kind"] == entity["kind"]
+            and row["status"] in ("matches", "differs", "different_parent", "missing")
+        ):
+            raise ValueError(error)
+    adoptable = all(row["status"] == "matches" for row in rows)
+    keys = {"kind", "schemaVersion", "appId", "objects", "status"}
+    if adoptable:
+        keys.add("baseline")
+    if report.keys() != keys or report["status"] != ("adoptable" if adoptable else "blocked"):
+        raise ValueError(error)
+    if adoptable:
+        baseline = report["baseline"]
+        if not isinstance(baseline, dict) or not isinstance(
+            observed := baseline.get("observedProperties"), dict
+        ):
+            raise ValueError(error)
+        try:
+            verified = ownership_baseline(spec, app, observed)
+            if canonical_json(baseline) != canonical_json(verified):
+                raise ValueError(error)
+        except PlanningError:
+            raise ValueError(error) from None
+    return report
+
+
+async def adopt(target: ResolvedTarget, spec: FrontendSpec) -> dict[str, Any]:
+    target.require_operation(READ)
+    app = str(target.app_id)
+    if target.transport == "sso":
+        adapter = await open_broker_read_only(target)
+        return await adapter.adopt_frontend(spec)
+
+    async with open_direct_session(target, READ) as session:
+        state = await capture_live(await session.open_doc(app))
+    return _adoption_report(spec, state, app)
 
 
 def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
