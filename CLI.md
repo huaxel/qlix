@@ -32,11 +32,12 @@ qlix direct --profile work fields "$APP_ID"
 | `sheets` | JSON array of objects with `id` and `title` |
 | `fields` | JSON array of field names |
 | `model --app UUID --profile NAME` or `model --app UUID --connection NAME` | JSON observed model: table membership, Engine-reported associations, and explicit unknowns. No row reads. |
-| `app check [QLIKFILE] [--target NAME]` | JSON report with `passed`, `failed`, and `not_verified` checks. Offline by default; `--target` uses [trusted policy](README.md#targets-policy-and-read-only-preflight). |
-| `app export [QLIKFILE] --target NAME --output FILE` | Summary pointing to a private JSON export of visible sheets, objects, and master items (direct PEM; trusted `read` grant). Variable definitions and the bookmark inventory are opt-in. Load script and data rows are not exported. |
+| `app check [QLIKFILE] [--target NAME]` | JSON report with `passed`, `failed`, and `not_verified` checks, plus a static `lineage` section per target. Offline by default; `--target` uses [trusted policy](README.md#targets-policy-and-read-only-preflight). |
+| `app export [QLIKFILE] --target NAME --output FILE` | Summary pointing to a private JSON export of visible sheets, objects, and master items (direct PEM; trusted `read` grant). Variable definitions and the bookmark inventory are opt-in. Load script and data rows are not exported. The summary's `inspectionConflicts` count is non-zero when the app has an ownership/type mismatch that blocks planning. |
 | `app plan [QLIKFILE] --target NAME --output FILE` | Read-only summary and private combined app review. Exit **2** when blocked; otherwise inspect the phase statuses. |
 | `app apply [QLIKFILE] --target NAME --phase PHASE` | Execute one [separately approved phase](README.md#apply-a-combined-plan-one-phase-at-a-time), with an exact review hash and private run directory. |
-| `inspect` (SSO only) | JSON summary pointing to a new directory containing `app.json` and `library.json` |
+| `inspect` (SSO only) | JSON summary pointing to a new directory containing `app.json`, `library.json` and `state.json`, with `inspectionConflicts` counting ownership conflicts that will block app-wide planning |
+| `script lineage FILE` | Offline JSON report of literal tables, inputs, `STORE` outputs, `INCLUDE`s and `SET`/`LET` variables. Exits **2** when an include is missing or cyclic; unresolved variables or `RESIDENT` tables exit **0** unless `--strict`. |
 | `dsl compile` | Compiled JSON by default; `--check` is silent. Since 0.3.4, `--summary` prints a validated inventory and `--output` writes JSON to a new private file. |
 | `dsl plan` / `dsl apply` without `--apply` | JSON plan |
 | Successful live `dsl apply` | A text summary with the recovery directory, not JSON |

@@ -85,3 +85,36 @@ def test_export_fixture_assertions(tmp_path, sheets_only, defect, failed_check):
     )
     assert ("opt_in_metadata_omitted" in checks) is sheets_only
     assert "Private" not in result.stdout and not result.stderr
+
+
+def test_export_refusal_names_the_underlying_reason(tmp_path, monkeypatch):
+    import argparse
+    from types import SimpleNamespace
+
+    import qlix.app_export as app_export
+    from qlix.dsl.runtime import ApplyError
+
+    manifest = SimpleNamespace(
+        targets={"bf": SimpleNamespace(name="bf", connection="work", app="app")}
+    )
+    monkeypatch.setattr(app_export, "load_manifest", lambda _path: manifest)
+    monkeypatch.setattr(app_export, "resolve_target", lambda *_args, **_kwargs: object())
+
+    def refuse(awaitable):
+        awaitable.close()
+        raise ApplyError("Master inventory omits or misclassifies a referenced measure: sheet-1.")
+
+    monkeypatch.setattr(app_export, "run_stoppable", refuse)
+    args = argparse.Namespace(
+        manifest=tmp_path / "Qlikfile.toml",
+        target="bf",
+        output=tmp_path / "export.json",
+        include_variables=False,
+        include_bookmarks=False,
+    )
+    with pytest.raises(ValueError) as caught:
+        app_export.run(args)
+    message = str(caught.value)
+    assert "no export written" in message
+    assert "Master inventory omits or misclassifies a referenced measure: sheet-1." in message
+    assert not (tmp_path / "export.json").exists()

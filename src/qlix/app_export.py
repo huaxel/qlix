@@ -162,7 +162,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
     except ApplyError as exc:
         raise ValueError(
-            "The Engine inventory is incomplete or inconsistent; no export written."
+            f"The Engine inventory is incomplete or inconsistent; no export written: {exc}"
         ) from exc
     except QlikEngineError as exc:
         raise ValueError("The Engine refused the export; no export written.") from exc
@@ -173,4 +173,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         json.dumps(bundle, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     )
     durable_bytes(args.output, payload.encode("utf-8"))
-    return {"appId": str(target.app_id), "output": str(args.output), "scope": bundle["scope"]}
+    return {
+        "appId": str(target.app_id),
+        "output": str(args.output),
+        "scope": bundle["scope"],
+        # An ownership conflict blocks app-wide planning, so surface it here
+        # instead of leaving it buried in the snapshot until a plan is attempted.
+        "inspectionConflicts": len(bundle["snapshot"].get("inspectionConflicts") or []),
+    }

@@ -1220,7 +1220,9 @@ def test_qlikfile_export_is_private_repeatable_and_never_mutates(
         if include_bookmarks:
             args.append("--include-bookmarks")
         assert main(args) == 0
-        assert "Private sheet title" not in capsys.readouterr().out
+        printed = capsys.readouterr().out
+        assert "Private sheet title" not in printed
+        assert json.loads(printed)["inspectionConflicts"] == 0
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert main(args) == 1  # Existing output is refused before opening the app.
     assert opens == ["read", "read"]
@@ -1343,3 +1345,23 @@ async def test_export_refuses_incomplete_or_ambiguous_bookmark_inventory(reply):
 
     with pytest.raises(ApplyError):
         await _bookmark_inventory(SimpleNamespace(rpc=rpc), SimpleNamespace(handle=1))
+
+
+def test_master_visualization_placeholders_are_not_validated_against_app_masters():
+    from qlix.dsl.runtime import ApplyError, _require_library_references
+
+    template = {
+        "qInfo": {"qId": "master-viz", "qType": "masterobject"},
+        "qHyperCubeDef": {
+            "qDimensions": [{"qLibraryId": "d1"}],
+            "qMeasures": [{"qLibraryId": "m17"}],
+        },
+    }
+    _require_library_references({"master-viz": template}, {})
+
+    chart = {
+        "qInfo": {"qId": "chart", "qType": "chart"},
+        "qHyperCubeDef": {"qMeasures": [{"qLibraryId": "gone"}]},
+    }
+    with pytest.raises(ApplyError, match="misclassifies a referenced measure"):
+        _require_library_references({"chart": chart}, {})

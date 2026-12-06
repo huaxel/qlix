@@ -661,3 +661,139 @@ def test_checked_in_example_manifest_passes_offline(capsys):
     assert report["mode"] == "offline"
     assert report["failed"] == []
     assert "targets.smoke.structure" in entry_ids(report["passed"])
+
+
+def test_offline_check_reports_static_lineage_per_target(project, capsys):
+    _root, manifest = project
+    code, out, _err = run_cli(capsys, ["app", "check", str(manifest)])
+    report = json.loads(out)
+    assert code == 0
+    lineage = report["lineage"]["smoke"]
+    assert [table["name"] for table in lineage["tables"]] == ["SmokeData"]
+    ids = {entry["id"] for entry in report["passed"]}
+    assert "targets.smoke.script.lineage" in ids
+
+
+def test_offline_check_fails_when_the_script_includes_a_missing_file(tmp_path, capsys):
+    root = tmp_path / "repo"
+    examples = root / "examples"
+    examples.mkdir(parents=True)
+    (examples / "load.qvs").write_text("INCLUDE [absent.qvs];\n", encoding="utf-8")
+    (examples / "sheet.yaml").write_text(SHEET, encoding="utf-8")
+    manifest = root / "Qlikfile.toml"
+    manifest.write_text(
+        'version = 1\n\n[targets.smoke]\nconnection = "work"\n'
+        'script = "examples/load.qvs"\nsheets = "examples/sheet.yaml"\n',
+        encoding="utf-8",
+    )
+    code, out, _err = run_cli(capsys, ["app", "check", str(manifest)])
+    report = json.loads(out)
+    assert code == 2
+    assert report["status"] == "failed"
+    assert any(entry["id"] == "targets.smoke.script.lineage" for entry in report["failed"])
+
+
+def test_offline_check_accepts_a_dynamic_include(tmp_path, capsys):
+    root = tmp_path / "repo"
+    examples = root / "examples"
+    examples.mkdir(parents=True)
+    (examples / "load.qvs").write_text(
+        "SET vFile = 'a.qvs';\n$(Must_Include=$(vFile));\n", encoding="utf-8"
+    )
+    (examples / "sheet.yaml").write_text(SHEET, encoding="utf-8")
+    manifest = root / "Qlikfile.toml"
+    manifest.write_text(
+        'version = 1\n\n[targets.smoke]\nconnection = "work"\n'
+        'script = "examples/load.qvs"\nsheets = "examples/sheet.yaml"\n',
+        encoding="utf-8",
+    )
+    code, out, _err = run_cli(capsys, ["app", "check", str(manifest)])
+    report = json.loads(out)
+    assert code == 0
+    assert any(entry["id"] == "targets.smoke.script.lineage" for entry in report["passed"])
+
+
+def build_project(root, scripts: dict[str, str], targets: list[str]) -> Path:
+    examples = root / "examples"
+    examples.mkdir(parents=True, exist_ok=True)
+    (examples / "sheet.yaml").write_text(SHEET, encoding="utf-8")
+    for name, text in scripts.items():
+        (examples / f"{name}.qvs").write_text(text, encoding="utf-8")
+    lines = ["version = 1"]
+    for name in targets:
+        lines += [
+            "",
+            f"[targets.{name}]",
+            'connection = "work"',
+            f'script = "examples/{name}.qvs"',
+            'sheets = "examples/sheet.yaml"',
+        ]
+    manifest = root / "Qlikfile.toml"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return manifest
+
+
+def test_offline_check_keeps_exit_zero_for_unresolved_references(tmp_path, capsys):
+    root = tmp_path / "repo"
+    manifest = build_project(
+        root, {"one": "T:\nLOAD '$(vInjected)' as X FROM [lib://a.qvd] (qvd);\n"}, ["one"]
+    )
+    code, out, _err = run_cli(capsys, ["app", "check", str(manifest)])
+    report = json.loads(out)
+    assert code == 0
+    assert report["failed"] == []
+    assert [item["name"] for item in report["lineage"]["one"]["unresolved"]] == ["vInjected"]
+
+
+def test_offline_check_reports_every_target(tmp_path, capsys):
+    root = tmp_path / "repo"
+    manifest = build_project(
+        root,
+        {"one": "A:\nLOAD 1 as X;\n", "two": "B:\nLOAD 2 as Y;\n"},
+        ["one", "two"],
+    )
+    code, out, _err = run_cli(capsys, ["app", "check", str(manifest)])
+    report = json.loads(out)
+    assert code == 0
+    assert sorted(report["lineage"]) == ["one", "two"]
+    assert [table["name"] for table in report["lineage"]["two"]["tables"]] == ["B"]
+
+
+def test_offline_check_always_carries_a_lineage_map(tmp_path, capsys):
+    root = tmp_path / "repo"
+    manifest = build_project(root, {}, ["missing"])
+    code, out, _err = run_cli(capsys, ["app", "check", str(manifest)])
+    report = json.loads(out)
+    assert code == 2
+    assert report["lineage"] == {}
+    assert [entry["id"] for entry in report["failed"]] == ["manifest"]
+
+
+def test_offline_check_reports_one_failure_per_issue_code(tmp_path, capsys):
+    root = tmp_path / "repo"
+    manifest = build_project(
+        root, {"one": "INCLUDE [absent-a.qvs];\nINCLUDE [absent-b.qvs];\n"}, ["one"]
+    )
+    code, out, _err = run_cli(capsys, ["app", "check", str(manifest)])
+    report = json.loads(out)
+    assert code == 2
+    lineage_failures = [
+        entry for entry in report["failed"] if entry["id"] == "targets.one.script.lineage"
+    ]
+    assert len(lineage_failures) == 1
+    assert "missing_include" in lineage_failures[0]["detail"]
+    assert "one.qvs:1" in lineage_failures[0]["detail"]
+    assert "one.qvs:2" in lineage_failures[0]["detail"]
+
+
+def test_offline_check_does_not_read_includes_outside_the_manifest(tmp_path, capsys):
+    root = tmp_path / "repo"
+    outside = tmp_path / "outside.qvs"
+    outside.write_text("SET vOutside = 1;\n", encoding="utf-8")
+    manifest = build_project(root, {"one": "INCLUDE [../../outside.qvs];\n"}, ["one"])
+    code, out, _err = run_cli(capsys, ["app", "check", str(manifest)])
+    report = json.loads(out)
+    assert code == 0
+    includes = report["lineage"]["one"]["includes"]
+    assert [(entry["status"], entry["resolved"]) for entry in includes] == [("external", None)]
+    assert str(outside) not in out
