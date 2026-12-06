@@ -190,6 +190,9 @@ def _parser() -> argparse.ArgumentParser:
             review.add_argument("--base-url", help="required for live apply")
             review.add_argument("--connection", help="reuse an explicitly write-enabled broker")
             review.add_argument("--artifacts-dir", type=Path, help="required for live apply")
+            review.add_argument(
+                "--json", action="store_true", help="print a JSON live success result"
+            )
     fields = operations.add_parser("validate-fields")
     fields.add_argument("spec", type=Path)
     fields.add_argument("inventory", type=Path)
@@ -206,7 +209,14 @@ def _parser() -> argparse.ArgumentParser:
     manifest.add_argument("--output", type=Path, required=True)
 
     app = commands.add_parser(
-        "app", help="check or perform an explicitly authorized operation on a Qlikfile target"
+        "app",
+        help="check or perform an explicitly authorized operation on a Qlikfile target",
+        description=(
+            "Qlikfile workflow: check offline, then add --target for live preflight. "
+            "Use export/adopt to review an existing app (PEM or browser SSO). "
+            "For PEM deployments, use plan --explain and apply one separately approved phase. "
+            "For browser-SSO frontend writes, use inspect and dsl plan/apply with a write-scoped broker."
+        ),
     )
     app_ops = app.add_subparsers(dest="app_op", required=True)
     app_check = app_ops.add_parser(
@@ -261,10 +271,17 @@ def _parser() -> argparse.ArgumentParser:
     app_adopt.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
     app_adopt.add_argument("--target", required=True)
     app_adopt.add_argument("--output", type=Path, required=True, help="new ownership baseline file")
-    app_plan = app_ops.add_parser("plan", help="make one read-only plan for QVS and sheets")
+    app_plan = app_ops.add_parser(
+        "plan", help="make a read-only PEM plan for QVS and sheets; --explain shows next steps"
+    )
     app_plan.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
     app_plan.add_argument("--target", required=True)
     app_plan.add_argument("--output", type=Path, required=True, help="new private review artifact")
+    app_plan.add_argument(
+        "--explain",
+        action="store_true",
+        help="write operator guidance to stderr; JSON is unchanged",
+    )
     app_plan.add_argument(
         "--baseline", type=Path, help="previous verified frontend ownership baseline"
     )

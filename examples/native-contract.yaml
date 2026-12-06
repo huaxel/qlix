@@ -1,0 +1,32 @@
+# Pair with synthetic-smoke.qvs for an authorized disposable live rehearsal.
+version: 1
+app: native_contract
+
+dimensions:
+  step:
+    field: SmokeStep
+    label: Step
+
+measures:
+  total:
+    expression: "Sum(SmokeValue)"
+    label: Synthetic total
+    format: integer
+    field_dependencies: [SmokeValue]
+
+sheets:
+  pilot:
+    title: Native property contract pilot
+    grid: [24, 12]
+    objects:
+      total:
+        type: kpi
+        title: Fixture total
+        measure: total
+        position: [0, 0, 12, 4]
+      rows:
+        type: straight_table
+        title: Fixture rows
+        dimension: step
+        measure: total
+        position: [0, 4, 24, 8]

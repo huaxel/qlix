@@ -42,6 +42,28 @@ const tableSurface = ':is(table, [role="table"], [role="grid"])';
 // One visualization may have a grid wrapping separate Qlik header and body tables.
 export const topLevelTableSelector = `:scope ${tableSurface}:not(:scope ${tableSurface} *)`;
 
+// Native straight-table headers add accessibility instructions to their names.
+// Compare the visible label inside the table, not the full accessible name.
+export function countVisibleMatchingHeaders(el, expected) {
+  let matches = 0;
+  const normalize = text => text.replace(/\s+/gu, " ").trim();
+  for (const header of el.querySelectorAll('thead th:not([scope="row"], [role]), th[scope="col"]:not([role]), [role="columnheader"]')) {
+    if (typeof header.innerText !== "string" || normalize(header.innerText) !== normalize(expected) ||
+        ![...header.getClientRects()].some(rect => rect.width > 0 && rect.height > 0)) continue;
+    let visible = true;
+    for (let node = header; node; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      if (node.getAttribute("aria-hidden") === "true" || style.visibility !== "visible" ||
+          style.display === "none" || Number(style.opacity) === 0) {
+        visible = false;
+        break;
+      }
+    }
+    if (visible) matches++;
+  }
+  return matches;
+}
+
 // This function is serialized into the page by locator.evaluate; keep it self-contained.
 export function countVisibleMatchingRows(el, expected) {
   let matches = 0;
@@ -563,10 +585,9 @@ export async function runUiAcceptance(tab, manifest, { timeoutMs = 10000, disabl
       const table = content(h.id);
       await verify(async () => {
         if (!await table.isVisible() || await table.locator(topLevelTableSelector).count() !== 1) return false;
-        const header = table.getByRole("columnheader", {name: h.text, exact: true});
-        const count = await header.count();
+        const count = await table.evaluate(countVisibleMatchingHeaders, h.text);
         if (count > 1) throw new Error("ambiguous_table_header");
-        return h.visible ? count === 1 && await header.isVisible() : count === 0 || !await header.isVisible();
+        return h.visible ? count === 1 : count === 0;
       });
     }
     for (const [i, row] of (s.tableRows || []).entries()) {

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
+import sys
 from hashlib import sha256
+from pathlib import Path
 from typing import Any
 
 from .app_create import creation_evidence
@@ -21,7 +24,10 @@ from .engine.load_script import get_script
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_OK
 from .manifest import load_manifest
 from .policy import (
+    FRONTEND_APPLY,
     READ,
+    RELOAD,
+    SCRIPT_SAVE,
     ResolvedTarget,
     TargetRequest,
     direct_endpoint,
@@ -123,6 +129,82 @@ async def plan_app(
     return {**report, "planHash": sha256(canonical_json(report).encode("utf-8")).hexdigest()}
 
 
+def explain_plan(
+    report: dict[str, Any], target: ResolvedTarget, manifest: Path, output: Path
+) -> str:
+    """Explain what this review can support; no write, approval or run validation."""
+    phases = report["phases"]
+    lines = [
+        f"Target: {target.name} ({report['target']['appId']}, direct PEM)",
+        f"Endpoint: {report['target']['endpoint']}",
+        f"Review: {output} ({report['status']})",
+        f"Confirm with the combined plan hash: {report['planHash']}",
+        f"Script: {phases['script']}; reload: {phases['reload']}; frontend: {phases['frontend']}",
+    ]
+    if report["frontendReview"] is not None:
+        counts = report["frontendReview"]["plan"]["summary"]
+        lines.append(
+            "Frontend: "
+            + ", ".join(f"{counts[key]} {key}" for key in ("create", "update", "noop", "conflict"))
+        )
+    lines.append(
+        "Not verified by this plan: browser rendering or which script produced the loaded model."
+    )
+    phase = None
+    if report["status"] == "blocked":
+        reason = {
+            "no_reload_marker": "No reload marker; a blank app needs an acknowledged first-reload review.",
+            "missing_fields": f"{len(report['missingFieldLocations'])} field reference location(s) are missing; inspect the review and the loaded model.",
+            "conflicts": "Inspect adoption or ownership drift in the frontend review.",
+        }.get(phases["frontend"], "Inspect the private review.")
+        lines.append(f"Blocked: {reason} No frontend apply suggested.")
+    elif phases["script"] == "changed":
+        phase = "script"
+        lines.append(
+            "Use a new empty private RUN directory; save first, then plan the reload again."
+        )
+    elif phases["reload"] == "first_reload":
+        phase = "reload"
+        lines.append("Use the same private RUN directory as the verified script save.")
+    elif phases["frontend"] == "reviewable":
+        phase = "frontend"
+        lines.append(
+            "For a frontend-only change, use a new empty private RUN directory. "
+            "If deploying a script change, use this phase only after its verified reload in the same RUN directory."
+        )
+    else:
+        lines.append(
+            "No script or frontend change observed. This does not certify reload provenance."
+        )
+    if phases["reload"] == "unverified":
+        lines.append(
+            "If a script phase just ran, review reload separately using that run's verified state."
+        )
+    if phase is not None:
+        capability = {"script": SCRIPT_SAVE, "reload": RELOAD, "frontend": FRONTEND_APPLY}[phase]
+        if capability not in target.capabilities:
+            lines.append(f"No apply command suggested: trusted policy does not grant {capability}.")
+        else:
+            flags = shlex.join(
+                [
+                    "qlix",
+                    "app",
+                    "apply",
+                    "--target",
+                    target.name,
+                    "--phase",
+                    phase,
+                    f"--review-plan={output}",
+                    "--confirm-plan",
+                    report["planHash"],
+                ]
+            )
+            # Keep flags before '--' so a manifest path starting with '-' is still positional.
+            command = f'{flags} --run-dir "$RUN" -- {shlex.quote(str(manifest))}'
+            lines.extend(("After reviewing this exact plan and approving the phase:", command))
+    return "\n".join(lines)
+
+
 def run(args: argparse.Namespace) -> int:
     if args.output.exists() or args.output.is_symlink():
         raise FileExistsError(f"Artifact already exists: {args.output}")
@@ -155,4 +237,6 @@ def run(args: argparse.Namespace) -> int:
             indent=2,
         )
     )
+    if args.explain:
+        print(explain_plan(report, target, args.manifest, args.output), file=sys.stderr)
     return EXIT_CHECK_FAILED if report["status"] == "blocked" else EXIT_OK

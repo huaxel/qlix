@@ -40,7 +40,26 @@ qlix direct --profile work fields "$APP_ID"
 | `script lineage FILE` | Offline JSON report of literal tables, inputs, `STORE` outputs, `INCLUDE`s and `SET`/`LET` variables. Exits **2** when an include is missing or cyclic; unresolved variables or `RESIDENT` tables exit **0** unless `--strict`. |
 | `dsl compile` | Compiled JSON by default; `--check` is silent. Since 0.3.4, `--summary` prints a validated inventory and `--output` writes JSON to a new private file. |
 | `dsl plan` / `dsl apply` without `--apply` | JSON plan |
-| Successful live `dsl apply` | A text summary with the recovery directory, not JSON |
+| Successful live `dsl apply` | Text summary by default; `--json` returns status, app ID, review hash, save result, recovery directory and baseline path. Errors remain on stderr. |
+
+## Find the next deployment step
+
+Start with `qlix app --help` for a Qlikfile project. For a PEM deployment:
+
+```sh
+umask 077
+work=$(mktemp -d)
+qlix app plan Qlikfile.toml --target dev --output "$work/review.json" --explain
+```
+
+`--explain` prints the binding, phase status, change counts, the **combined**
+review hash, and a phase command when the plan and policy support one. It writes
+only to stderr; JSON and exit status stay unchanged. Set `RUN` to the required
+private run directory before using the suggested command. A script deployment
+must keep the same run directory through save, reload, and frontend review.
+The explanation does not inspect that directory or approve a write; a clean
+plan does not prove which script produced the loaded model or that the browser
+rendered the result.
 
 ## Export a frontend for review
 

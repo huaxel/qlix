@@ -218,6 +218,14 @@ qlix dsl apply spec.yaml --app "$APP_ID" --snapshot inspection/app.json \
   --library inspection/library.json --review-plan review.json
 ```
 
+`dsl compile --check examples/native-contract.yaml` checks both the authored YAML
+and a subset of the generated native properties: sheet IDs/types and KPI/native
+straight-table IDs, renderer mapping, dimensions, measures, sort order types,
+and initial fetch window shapes. The compiler runs these checks regardless of
+output mode, including through `app check`. See the
+[contract scope and sources](docs/native-frontend-contract.md); passing is not
+proof of Engine acceptance or browser rendering.
+
 Since 0.3.4, `dsl compile --summary` prints a validated
 sheet and object inventory and `--output PATH` writes JSON to a new private
 file. The parent directory must exist. Existing paths, including source aliases,

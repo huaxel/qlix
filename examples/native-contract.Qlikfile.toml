@@ -1,0 +1,8 @@
+# Offline fixture. For a live rehearsal, use a separately authorized disposable
+# app and a trusted policy outside the checkout. This file grants nothing.
+version = 1
+
+[targets.native-contract]
+connection = "synthetic"
+script = "synthetic-smoke.qvs"
+sheets = "native-contract.yaml"

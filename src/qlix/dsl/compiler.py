@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .native_contract import validate_native_chart, validate_native_sheet
 from .spec import (
     TABLE_OBJECT_TYPES,
     AllFieldLockActionSpec,
@@ -2918,6 +2919,7 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
                 child_props["showTitles"] = True
 
             if obj_spec.type != "filter":
+                validate_native_chart(child_props, sheet_key, obj_key, obj_id, obj_spec.type)
                 sheet_children.append({"id": obj_id, "properties": child_props})
 
         # Nest each container's declared children and drop them from the sheet level:
@@ -3005,6 +3007,7 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
         if layout_options:
             sheet_properties["layoutOptions"] = layout_options
 
+        validate_native_sheet(sheet_properties, sheet_key, sheet_id)
         compiled_sheets.append(
             {
                 "id": sheet_id,
