@@ -213,9 +213,17 @@ def _parser() -> argparse.ArgumentParser:
         "check", help="offline manifest checks, or a read-only live preflight with --target"
     )
     app_check.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
-    app_check.add_argument(
+    check_options = app_check.add_mutually_exclusive_group()
+    check_options.add_argument(
         "--target",
         help="Qlikfile target to preflight live through trusted policy (needs no writes)",
+    )
+    check_options.add_argument(
+        "--qvd-prefix",
+        action="append",
+        default=[],
+        metavar="TARGET.VAR=lib://.../",
+        help="assume a literal directory for one target's QVD lineage (offline, repeatable)",
     )
     app_create = app_ops.add_parser(
         "create", help="create one blank app under a dedicated policy grant"

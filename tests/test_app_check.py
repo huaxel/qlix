@@ -797,3 +797,155 @@ def test_offline_check_does_not_read_includes_outside_the_manifest(tmp_path, cap
     includes = report["lineage"]["one"]["includes"]
     assert [(entry["status"], entry["resolved"]) for entry in includes] == [("external", None)]
     assert str(outside) not in out
+
+
+def test_offline_qvd_lineage_reports_candidates_and_never_resolves_paths(tmp_path, capsys):
+    manifest = build_project(
+        tmp_path,
+        {
+            "producer": (
+                "T:\nLOAD 1 as X;\n"
+                "STORE T INTO [lib://Data/shared.qvd] (qvd);\n"
+                "STORE T INTO [lib://Data/ambiguous.qvd] (qvd);\n"
+                "STORE T INTO [lib://Data/other-connection.qvd] (qvd);\n"
+                "STORE T INTO [lib://Data/self.qvd] (qvd);\n"
+                "LOAD X FROM [lib://Data/self.qvd] (qvd);\n"
+            ),
+            "second": "T:\nLOAD 1 as X;\nSTORE T INTO [lib://Data/ambiguous.qvd] (qvd);\n",
+            "reader": (
+                "LOAD X FROM [lib://Data/shared.qvd] (qvd);\n"
+                "LOAD X FROM [lib://Data/ambiguous.qvd] (qvd);\n"
+                "LOAD X FROM [lib://data/shared.qvd] (qvd);\n"
+                "LOAD X FROM [$(vPath)/shared.qvd] (qvd);\n"
+                "LOAD X FROM [lib://Data/*.qvd] (qvd);\n"
+                "LOAD X FROM [./shared.qvd] (qvd);\n"
+            ),
+            "isolated": "LOAD X FROM [lib://Data/other-connection.qvd] (qvd);\n",
+        },
+        ["reader", "second", "producer", "isolated"],
+    )
+    manifest.write_text(
+        manifest.read_text().replace(
+            '[targets.isolated]\nconnection = "work"', '[targets.isolated]\nconnection = "other"'
+        )
+    )
+    code, out, _err = run_cli(capsys, ["app", "check", str(manifest)])
+    assert code == 0
+    lineage = json.loads(out)["qvdLineage"]
+    assert lineage["incompleteTargets"] == []
+    assert [item["reason"] for item in lineage["excluded"]] == [
+        "dynamic",
+        "wildcard",
+        "not-library-path",
+    ]
+    groups = {(item["connection"], item["path"]): item for item in lineage["groups"]}
+    assert {key: value["status"] for key, value in groups.items()} == {
+        ("work", "lib://Data/shared.qvd"): "cross-target-candidate",
+        ("work", "lib://Data/ambiguous.qvd"): "multiple-producer-targets",
+        ("work", "lib://Data/other-connection.qvd"): "unmatched",
+        ("other", "lib://Data/other-connection.qvd"): "unmatched",
+        ("work", "lib://Data/self.qvd"): "same-target-only",
+        ("work", "lib://data/shared.qvd"): "unmatched",
+    }
+    match = groups["work", "lib://Data/shared.qvd"]
+    assert [(site["target"], site["line"]) for site in match["producers"]] == [("producer", 3)]
+    assert [(site["target"], site["line"]) for site in match["consumers"]] == [("reader", 1)]
+    assert match["consumers"][0]["file"].endswith("reader.qvs")
+
+
+def test_offline_qvd_lineage_excludes_incomplete_script_evidence(tmp_path, capsys):
+    manifest = build_project(
+        tmp_path,
+        {
+            "broken": (
+                "INCLUDE [absent.qvs];\nT:\nLOAD 1 as X;\n"
+                "STORE T INTO [lib://Data/shared.qvd] (qvd);\n"
+            ),
+            "reader": "LOAD X FROM [lib://Data/shared.qvd] (qvd);\n",
+        },
+        ["broken", "reader"],
+    )
+    code, out, _err = run_cli(capsys, ["app", "check", str(manifest)])
+    assert code == 2
+    lineage = json.loads(out)["qvdLineage"]
+    assert lineage["incompleteTargets"] == ["broken"]
+    assert len(lineage["groups"]) == 1
+    assert lineage["groups"][0]["producers"] == []
+    assert lineage["groups"][0]["status"] == "unmatched"
+
+
+def test_qvd_prefix_assumptions_are_scoped_and_preserve_original_references(tmp_path, capsys):
+    manifest = build_project(
+        tmp_path,
+        {
+            "producer": "T:\nLOAD 1 as X;\nSTORE T INTO [$(vMart)ready.qvd] (qvd);\n",
+            "reader": (
+                "LOAD X FROM [$(vMart)ready.qvd] (qvd);\n"
+                "LOAD X FROM [$(vMart)$(vFile).qvd] (qvd);\n"
+                "LOAD X FROM [$(vMart)../ready.qvd] (qvd);\n"
+            ),
+            "other": "LOAD X FROM [$(vMart)ready.qvd] (qvd);\n",
+        },
+        ["producer", "reader", "other"],
+    )
+    args = ["app", "check", str(manifest)]
+    code, out, _err = run_cli(capsys, args)
+    unbound = json.loads(out)
+    assert code == 0
+    assert unbound["qvdLineage"]["groups"] == []
+    code, out, _err = run_cli(
+        capsys,
+        args
+        + [
+            "--qvd-prefix",
+            "reader.vMart=lib://Shared Data/mart/",
+            "--qvd-prefix",
+            "producer.vMart=lib://Shared Data/mart/",
+        ],
+    )
+    assert code == 0
+    bound = json.loads(out)
+    assert {k: v for k, v in bound.items() if k != "qvdLineage"} == {
+        k: v for k, v in unbound.items() if k != "qvdLineage"
+    }
+    report = bound["qvdLineage"]
+    assert [item["target"] for item in report["assumedPrefixes"]] == ["producer", "reader"]
+    (group,) = report["groups"]
+    assert group["status"] == "cross-target-candidate"
+    assert group["path"] == "lib://Shared Data/mart/ready.qvd"
+    assert group["producers"][0]["originalPath"] == "$(vMart)ready.qvd"
+    assert group["consumers"][0]["originalPath"] == "$(vMart)ready.qvd"
+    assert [(item["target"], item["line"]) for item in report["excluded"]] == [
+        ("other", 1),
+        ("reader", 2),
+        ("reader", 3),
+    ]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--qvd-prefix", "unknown.vMart=lib://Shared/"],
+        ["--qvd-prefix", "smoke.vMart=lib://Shared"],
+        ["--qvd-prefix", "smoke.vMart=lib://Shared/*/"],
+        ["--qvd-prefix", "smoke.vMart=lib://Shared/../"],
+        ["--qvd-prefix", "smoke.vMart=lib://Shared/", "--qvd-prefix", "smoke.vMart=lib://Other/"],
+    ],
+)
+def test_qvd_prefix_rejects_invalid_assumptions(project, capsys, options):
+    _, manifest = project
+    code, out, err = run_cli(capsys, ["app", "check", str(manifest), *options])
+    assert code == 1
+    assert not out
+    assert "--qvd-prefix" in err
+
+
+def test_qvd_prefix_is_incompatible_with_live_preflight(tmp_path, capsys):
+    manifest = build_project(tmp_path, {"smoke": QVS}, ["smoke"])
+    code, out, err = run_cli(
+        capsys,
+        ["app", "check", str(manifest), "--target", "smoke", "--qvd-prefix", "smoke.v=lib://Data/"],
+    )
+    assert code == 1
+    assert not out
+    assert "not allowed with argument --target" in err

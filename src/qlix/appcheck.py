@@ -34,6 +34,7 @@ from .engine.load_script import get_script
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_OK
 from .manifest import ManifestError, ManifestTarget, load_manifest
 from .policy import ResolvedTarget, TargetRequest, open_read_only, resolve_target
+from .qvd_lineage import parse_prefixes, summarize_qvds
 from .script_lineage import LineageError, analyze_path
 
 SCHEMA_VERSION = 1
@@ -450,6 +451,7 @@ async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     report["manifest"]["version"] = manifest.version
 
     if args.target is None:
+        prefixes = parse_prefixes(args.qvd_prefix, manifest.targets)
         buckets = Buckets()
         lineages: dict[str, Any] = {}
         for target in manifest.targets.values():
@@ -468,6 +470,7 @@ async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 )
             )
         report["lineage"] = lineages
+        report["qvdLineage"] = summarize_qvds(manifest.targets, lineages, prefixes)
         report.update(buckets.render())
         return report, EXIT_CHECK_FAILED if buckets.failed else EXIT_OK
 

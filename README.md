@@ -247,6 +247,32 @@ sheets = "bi-as-code.yaml"
 
 `qlix app check Qlikfile.toml` validates every target offline and needs no credentials: files must exist inside the Qlikfile directory, the sheet YAML must compile, each tracked digest is reported, and every target's script gets a static lineage section in `lineage.<target>`. That section lists literal tables, QVD/file/SQL inputs, `STORE` outputs and `INCLUDE`s. A missing or cyclic literal include fails the check, because the tracked target cannot load as written, and so does an unterminated string, bracket or block comment, because it hides the rest of the script from analysis. Includes that resolve outside the Qlikfile directory are reported as `external` and are not read. Variables or tables that only the app-level prefix supplies are reported as unresolved references and never fail it. It deliberately does not claim Qlik script syntax, reload, or render acceptance.
 
+The offline report also includes `qvdLineage`: `groups` of QVD `STORE` and
+`FROM` references keyed by exact, case-sensitive `lib://` path and logical
+connection, with the target, file, and line for each reference. A
+`cross-target-candidate` has one producer target and at least one other
+consumer target. `multiple-producer-targets`, `same-target-only`, and `unmatched`
+are informational, not check failures. Dynamic, wildcard, and non-library QVD
+paths are listed in `excluded`; scripts with missing or structurally failed
+lineage are listed in `incompleteTargets` and do not contribute references.
+This does not resolve library aliases, inspect files, evaluate script control
+flow, or establish a safe reload order. `unmatched` means no counterpart was
+found in the analyzed targets, not that a QVD is missing.
+
+For a known path variable you can supply a scenario explicitly:
+
+```sh
+qlix app check Qlikfile.toml \
+  --qvd-prefix 'producer.vMart=lib://Shared Data/marts/' \
+  --qvd-prefix 'consumer.vMart=lib://Shared Data/marts/'
+```
+
+Each assumption applies to one exact target and variable, and expands only a
+single leading `$(variable)` followed by a literal relative path. The report
+records `assumedPrefixes` and the `originalPath` of each expanded reference.
+This does not evaluate QVS assignments or change any other check. It cannot be
+combined with `--target`.
+
 `qlix app check Qlikfile.toml --target smoke` adds a live, read-only preflight. A trusted policy must first resolve the target: transport, endpoint, app UUID scope, and capabilities. The command refuses before connecting when the target is unknown, the requested connection or app is outside its scope, the read operation is not granted or supported, or the policy could be granted by the checkout.
 
 - Policy lives in `$XDG_CONFIG_HOME/qlix/policy.toml`, or at the absolute path in `QLIX_POLICY_FILE` for CI. A policy inside the Qlikfile's directory or Git worktree is refused.
