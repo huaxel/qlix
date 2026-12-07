@@ -17,16 +17,26 @@ async def list_fields(session: EngineSession, doc: Document) -> list[str]:
 
 
 async def list_sheets(session: EngineSession, doc: Document) -> list[dict[str, Any]]:
-    rows = (
-        await session.rpc(
-            doc.handle,
-            "GetObjects",
-            [{"qTypes": ["sheet"], "qIncludeSessionObjects": False}],
-        )
-    ).get("qList") or []
-    return [
-        {"id": row["qInfo"]["qId"], "title": (row.get("qMeta") or {}).get("title")} for row in rows
-    ]
+    reply = await session.rpc(
+        doc.handle,
+        "GetObjects",
+        [{"qTypes": ["sheet"], "qIncludeSessionObjects": False}],
+    )
+    rows = (reply.get("qList") if isinstance(reply, dict) else None) or []
+    if not isinstance(rows, list):
+        raise QlikEngineError("GetObjects did not return a sheet list.")
+    sheets: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows:
+        info = row.get("qInfo") if isinstance(row, dict) else None
+        key = info.get("qId") if isinstance(info, dict) else None
+        if not isinstance(key, str) or not key or key in seen:
+            raise QlikEngineError("GetObjects returned a missing or duplicate sheet ID.")
+        seen.add(key)
+        meta = row.get("qMeta")
+        title = meta.get("title") if isinstance(meta, dict) else None
+        sheets.append({"id": key, "title": _text(title, "Sheet title")})
+    return sheets
 
 
 def _text(value: Any, label: str) -> str | None:
