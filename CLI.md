@@ -1,8 +1,21 @@
 # CLI quick reference
 
-Use `qlix --version` and `qlix COMMAND --help` to check your installed build. This reference describes the source checkout. `qlix` is not Qlik's official `qlik` CLI.
+Run `qlix` with no arguments for the command overview and starting points. Use `qlix --version` and `qlix COMMAND --help` to check your installed build. This reference describes the source checkout. `qlix` is not Qlik's official `qlik` CLI.
 
 ## Choose a connection
+
+Run `qlix setup` once to choose an existing PEM profile or name a browser
+broker for `qlix apps`, `qlix sheets`, and `qlix fields`. For unattended setup,
+use `qlix setup --profile work` or `qlix setup --connection work`. Setup saves
+only that choice locally; it does not connect, sign in, store certificates, or
+change deployment policy. Run it again to change the choice.
+
+An explicit `--connection NAME` overrides setup for those commands. Without
+setup, they use the broker named by `QLIK_CONNECTION` (or `default`) as before.
+With PEM, give `sheets` and `fields` an app UUID or exact `--app-name`; remembered
+apps and QRS still require the broker. A failed connection never triggers a
+fallback to another identity. Other commands, including `qlix use`, and
+explicit `qlix direct` invocations are unchanged.
 
 | Task | Use |
 | --- | --- |

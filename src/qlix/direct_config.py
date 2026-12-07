@@ -28,12 +28,13 @@ def direct_config_path() -> Path:
     return root / "qlix" / "config.toml"
 
 
-def load_direct_profile(name: str, *, path: Path | None = None) -> DirectProfile:
-    path = path if path is not None else direct_config_path()
+def _direct_profiles(path: Path, *, optional: bool = False) -> dict[str, object]:
     try:
         with path.open("rb") as source:
             config = tomllib.load(source)
     except FileNotFoundError as exc:
+        if optional:
+            return {}
         raise ValueError(f"No qlix profile file at {path}.") from exc
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise ValueError(f"Invalid TOML in qlix profile file {path}.") from exc
@@ -41,6 +42,16 @@ def load_direct_profile(name: str, *, path: Path | None = None) -> DirectProfile
     profiles = config.get("direct", {})
     if not isinstance(profiles, dict):
         raise ValueError("The direct section in qlix config must be a TOML table.")
+    return profiles
+
+
+def direct_profile_names() -> list[str]:
+    return sorted(_direct_profiles(direct_config_path(), optional=True))
+
+
+def load_direct_profile(name: str, *, path: Path | None = None) -> DirectProfile:
+    path = path if path is not None else direct_config_path()
+    profiles = _direct_profiles(path)
     if name not in profiles:
         raise ValueError(f"No direct profile {name!r} in {path}.")
     raw = profiles[name]

@@ -27,10 +27,31 @@ from .inventory_cli import (
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="qlix", description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="qlix",
+        description="Inspect Qlik Sense apps and manage QVS and sheet YAML from Git.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Start here:\n"
+            "  qlix setup                       pick the default connection (once)\n"
+            "  qlix app check Qlikfile.toml     check a Qlikfile target offline\n"
+            "  qlix dsl compile SHEET --check   check one sheet YAML offline\n"
+            "  qlix connect --help              browser SSO\n"
+            "  qlix direct --help               PEM metadata\n\n"
+            "Run qlix COMMAND --help for options and examples."
+        ),
+    )
     parser.add_argument("--version", action="version", version=version("qlix"))
-    commands = parser.add_subparsers(dest="op", required=True)
+    commands = parser.add_subparsers(dest="op", metavar="COMMAND", required=True)
     broker.add_commands(commands)
+    setup = commands.add_parser(
+        "setup",
+        help="choose the default connection for read-only inventory",
+        description="Choose an existing PEM profile or name a browser broker. No sign-in or connection is opened.",
+    )
+    setup_choice = setup.add_mutually_exclusive_group()
+    setup_choice.add_argument("--profile", help="existing PEM profile name")
+    setup_choice.add_argument("--connection", help="browser SSO broker name")
     commands.add_parser("skill", help="print this build's bundled agent guide (offline)")
     direct = commands.add_parser(
         "direct",
@@ -57,8 +78,12 @@ def _parser() -> argparse.ArgumentParser:
         command = direct_ops.add_parser(name, help=summary, description=description)
         add_app_selector(command, required=requires_app, allow_name=requires_app)
         add_inventory_options(command, name)
-    for name in ("inspect", "script-hash", "masters"):
-        live = commands.add_parser(name)
+    for name, summary in (
+        ("inspect", "capture a private frontend snapshot through a browser broker"),
+        ("script-hash", "read the live load-script digest through a browser broker"),
+        ("masters", "capture master items through a browser broker"),
+    ):
+        live = commands.add_parser(name, help=summary)
         live.add_argument("--app", type=UUID, required=True)
         live.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
         if name == "inspect":
@@ -524,7 +549,47 @@ async def _model(args: argparse.Namespace) -> Any:
         raise ValueError(str(exc)) from exc
 
 
+def _inventory(args: argparse.Namespace) -> Any:
+    import asyncio
+
+    from .inventory_setup import load_preference
+
+    if args.connection is None:
+        preference = load_preference()
+        if preference is None:
+            args.connection = os.getenv("QLIK_CONNECTION") or "default"
+        else:
+            transport, name = preference
+            if transport == "direct":
+                if args.op == "apps" and args.source == "qrs":
+                    raise ValueError("QRS requires a browser broker; pass --connection NAME.")
+                if args.op != "apps" and selected_app(args) is None and args.app_name is None:
+                    raise ValueError("Supply an app UUID or --app-name with a PEM profile.")
+                return asyncio.run(
+                    _direct(
+                        argparse.Namespace(
+                            **vars(args),
+                            direct_op=args.op,
+                            profile=name,
+                            engine_url=None,
+                            cert_dir=None,
+                            user_directory=None,
+                            user_id=None,
+                            connect_ip=None,
+                        )
+                    )
+                )
+            args.connection = name
+    return broker.run_command(args)
+
+
 def _run(args: argparse.Namespace) -> Any:
+    if args.op == "setup":
+        from .inventory_setup import configure
+
+        return configure(args.profile, args.connection)
+    if args.op in INVENTORY_HELP:
+        return _inventory(args)
     if args.op == "app" and args.app_op == "export":
         from .app_export import run as run_app_export
 
@@ -639,8 +704,12 @@ def _run(args: argparse.Namespace) -> Any:
 
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
+    parser = _parser()
+    if not raw:
+        parser.print_help()
+        return 0
     try:
-        args = _parser().parse_args(raw)
+        args = parser.parse_args(raw)
     except SystemExit as exc:
         # A usage error in the target-aware `app` command must exit 1, never 2:
         # 2 is reserved for a check failure or drift.

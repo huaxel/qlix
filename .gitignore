@@ -8,3 +8,4 @@ build/
 .hypothesis/
 .mypy_cache/
 .ruff_cache/
+.pi/

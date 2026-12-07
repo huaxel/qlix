@@ -12,6 +12,11 @@ APP = UUID("00000000-0000-4000-8000-000000000001")
 OTHER = UUID("00000000-0000-4000-8000-000000000002")
 
 
+@pytest.fixture(autouse=True)
+def isolate_inventory_preference(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+
 @pytest.mark.parametrize("mode", ["broker", "direct"])
 @pytest.mark.parametrize("command", ["sheets", "fields"])
 @pytest.mark.parametrize(

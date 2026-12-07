@@ -1,5 +1,9 @@
 # qlix roadmap
 
+## 0.5.1: first-run CLI ergonomics (released)
+
+Bare `qlix` now prints the overview, and `qlix setup` saves one default connection for the read-only `apps`, `sheets` and `fields` commands. Setup is a local name only: no certificate copying, no grants, no automatic fallback. Extending the saved default to `model`, `inspect`, `masters` and `script-hash`, and a remembered app for PEM `sheets`/`fields`, remain open.
+
 ## 0.5.0: make a Qlik change reviewable and verifiable (released)
 
 Start with [the paired QVS and frontend fixture](examples/native-contract.Qlikfile.toml).

@@ -2,6 +2,12 @@
 
 The goal is to create or update a native Qlik app from Git-tracked **QVS load scripts and sheet YAML**, using one declarative manifest. Add a read-only way for people and agents to discover the data model and its verified business relationships. Keep deployment identities, permission grants, live snapshots, and recovery artifacts outside the authoring repo.
 
+## Released in [0.5.1](https://pypi.org/project/qlix/0.5.1/)
+
+- `qlix` with no arguments prints the command overview instead of failing with a usage error, and lists starting points for offline checks, browser SSO and PEM.
+- `qlix setup` saves one default transport for the read-only `apps`, `sheets` and `fields` commands. It records only an existing PEM profile name or broker name in a private `inventory.json`; it does not connect, sign in, copy certificates, or grant any deployment capability. An explicit `--connection` still wins and a failing connection never falls back to another identity. Other commands, including `qlix use`, are unchanged.
+- The reload runbook now records the live `app apply` evidence for terminal `GetProgress(0)` before save, so `CUTOVER.md` no longer lists that rehearsal as pending.
+
 ## Released in [0.5.0](https://pypi.org/project/qlix/0.5.0/)
 
 - Compile-time checks for selected native QIX properties, and a live disposable
