@@ -56,8 +56,10 @@ def compare(
     for key, want in sorted(_target_index(compile_spec(spec)).items()):
         live = live_index.get(key)
         expected = want["properties"]
-        if want["kind"] == "sheet" and key in unmanaged_ids and live is not None:
-            expected = preserve_unmanaged_cells(expected, live_properties[key], unmanaged_ids[key])
+        if want["kind"] == "sheet" and live is not None:
+            expected = preserve_unmanaged_cells(
+                expected, live_properties[key], unmanaged_ids.get(key, set())
+            )
         if live is None:
             status = "missing"
         elif (live["kind"], live["sheetId"], _parent(live)) != (
@@ -76,8 +78,9 @@ def compare(
 
 
 def _unmanaged_report(spec: FrontendSpec, state: dict[str, Any]) -> list[dict[str, str]]:
-    """Report each declared-unmanaged ID as present or missing in the live app."""
-    live = {**state["objects"], **state["masters"]}
+    """Report IDs as present only when directly parented by their declared sheet."""
+    live = state["objects"]
+    parents = state["parents"]
     rows: list[dict[str, str]] = []
     for sheet_id, ids in sorted(unmanaged_sheet_ids(spec).items()):
         for object_id in sorted(ids):
@@ -85,7 +88,11 @@ def _unmanaged_report(spec: FrontendSpec, state: dict[str, Any]) -> list[dict[st
                 {
                     "id": object_id,
                     "sheetId": sheet_id,
-                    "status": "present" if object_id in live else "missing",
+                    "status": (
+                        "present"
+                        if object_id in live and parents.get(object_id) == sheet_id
+                        else "missing"
+                    ),
                 }
             )
     return rows
@@ -164,12 +171,19 @@ def validate_broker_adoption(
     unmanaged_rows = report["unmanaged"]
     if not isinstance(unmanaged_rows, list):
         raise ValueError(error)
-    for row in unmanaged_rows:
+    expected_unmanaged = sorted(
+        (sheet_id, object_id)
+        for sheet_id, ids in unmanaged_sheet_ids(spec).items()
+        for object_id in ids
+    )
+    if len(unmanaged_rows) != len(expected_unmanaged):
+        raise ValueError(error)
+    for row, (sheet_id, object_id) in zip(unmanaged_rows, expected_unmanaged, strict=True):
         if not (
             isinstance(row, dict)
             and row.keys() == {"id", "sheetId", "status"}
-            and isinstance(row["id"], str)
-            and isinstance(row["sheetId"], str)
+            and row["id"] == object_id
+            and row["sheetId"] == sheet_id
             and row["status"] in ("present", "missing")
         ):
             raise ValueError(error)
