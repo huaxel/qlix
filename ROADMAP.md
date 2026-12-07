@@ -1,6 +1,6 @@
 # qlix roadmap
 
-## 0.5.2: one transport decision everywhere (unreleased)
+## 0.5.2: one transport decision everywhere (released)
 
 The saved default reaches `model` and the broker-only reads, and a PEM default now
 refuses a broker-only command instead of silently using another broker.
