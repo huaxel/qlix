@@ -715,6 +715,7 @@ async def serve(
             "fields",
             "inspect",
             "model",
+            "app_inventory",
             "script_hash",
             "script_plan_basis",
             "check_script",
@@ -829,6 +830,10 @@ async def serve(
                 from qlix.model import read_model
 
                 return await read_model(doc, transport="broker", connection=name)
+            if op == "app_inventory":
+                from qlix.app_inventory import read_inventory
+
+                return await read_inventory(session, doc, transport="broker", connection=name)
             if op in {"script_hash", "script_plan_basis"}:
                 from qlix.engine.load_script import get_script
 
@@ -1170,11 +1175,11 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         a = sub.add_parser(op, help=summary, description=summary)
         a.add_argument(
             "--connection",
-            default=(os.getenv("QLIK_CONNECTION") or "default") if op == "use" else None,
+            default=None,
             help=(
                 "SSO broker name (default: QLIK_CONNECTION or default)"
                 if op == "use"
-                else "SSO broker name (overrides the inventory setup preference)"
+                else "SSO broker name (overrides the saved default connection)"
             ),
         )
         if op == "use":

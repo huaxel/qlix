@@ -1,5 +1,22 @@
 # qlix roadmap
 
+## 0.5.2: one transport decision everywhere (unreleased)
+
+The saved default reaches `model` and the broker-only reads, and a PEM default now
+refuses a broker-only command instead of silently using another broker.
+
+`qlix inventory --app UUID` lists sheets, master dimensions, master measures, and
+variable definitions over QIX alone, so it works with a direct certificate and a
+ready SSO broker. It closes the read gap left by `masters`, which needs QRS, a
+broker, and agreement between QRS and the Engine. Definitions only: no row data,
+no evaluated variable value, and no object properties. Extending the report to
+object or extension usage would need per-object properties plus a maintained
+notion of which visualization types are native, so it stays out until that can be
+stated without guessing.
+
+Extending the saved default to a remembered app for PEM `sheets`/`fields`
+(`qlix use` is still broker-only) remains open.
+
 ## 0.5.1: first-run CLI ergonomics (released)
 
 Bare `qlix` now prints the overview, and `qlix setup` saves one default connection for the read-only `apps`, `sheets` and `fields` commands. Setup is a local name only: no certificate copying, no grants, no automatic fallback. Extending the saved default to `model`, `inspect`, `masters` and `script-hash`, and a remembered app for PEM `sheets`/`fields`, remain open.

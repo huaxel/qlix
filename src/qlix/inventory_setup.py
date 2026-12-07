@@ -1,6 +1,7 @@
-"""One-time local connection preference for read-only inventory."""
+"""One-time local connection preference for read-only Engine access."""
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Literal
@@ -33,11 +34,50 @@ def load_preference() -> tuple[Transport, str] | None:
     raise ValueError("Invalid inventory preference; run qlix setup again.")
 
 
+def broker_name(command: str, explicit: str | None) -> str:
+    """Broker for a broker-only command; refuse instead of switching transport."""
+    if explicit is not None:
+        return explicit
+    preference = load_preference()
+    if preference is None:
+        return os.getenv("QLIK_CONNECTION") or "default"
+    transport, name = preference
+    if transport == "direct":
+        raise ValueError(
+            f"{command} needs a browser broker, but the default connection is PEM profile "
+            f"{name!r}. Pass --connection NAME."
+        )
+    return name
+
+
+def describe() -> dict[str, str]:
+    """Report the connection read-only commands will use, and where it came from."""
+    preference = load_preference()
+    if preference is not None:
+        transport, name = preference
+        source = "setup"
+    elif os.getenv("QLIK_CONNECTION"):
+        transport, name, source = "broker", os.environ["QLIK_CONNECTION"], "environment"
+    else:
+        transport, name, source = "broker", "default", "builtin"
+    return {"source": source, "transport": transport, "name": name, "path": str(_path())}
+
+
+def clear() -> dict[str, object]:
+    """Remove the saved default; clearing an absent default succeeds."""
+    path = _path()
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return {"removed": False, "path": str(path)}
+    return {"removed": True, "path": str(path)}
+
+
 def _prompt() -> tuple[Transport, str]:
     if not sys.stdin.isatty():
         raise ValueError("Run qlix setup in a terminal, or supply --profile or --connection.")
     profiles = direct_profile_names()
-    print("Choose the default connection for apps, sheets, and fields:", file=sys.stderr)
+    print("Choose the default connection for read-only commands:", file=sys.stderr)
     for i, profile in enumerate(profiles, 1):
         print(f"  {i}. PEM profile {profile!r}", file=sys.stderr)
     print("  b. Named browser broker", file=sys.stderr)

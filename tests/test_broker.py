@@ -235,6 +235,8 @@ class EngineSession:
             return {'qReturn': {'qScript': 'LET test = 1;'}}
         if m == 'GetObjects':
             return {'qList': [{'qInfo': {'qId': h}, 'qMeta': None}]}
+        if m == 'GetVariables':
+            return {'qList': [{'qName': 'vFake', 'qDefinition': '1', 'qIsScriptCreated': True}]}
         if m == 'GetTablesAndKeys':
             return {'qtr': [{'qFields': [{'qName': 'demo'}]}]}
         raise AssertionError(m)
@@ -353,6 +355,20 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(model["scope"]["rowData"], "not_read")
                 self.assertEqual([row["name"] for row in model["tables"]], ["Customers", "Orders"])
                 self.assertEqual(model["associations"][0]["tables"], ["Customers", "Orders"])
+                inventory = self._call(env, "inventory", "--app", app)
+                self.assertEqual(inventory["kind"], "qlix.app-inventory")
+                self.assertEqual(inventory["app"], {"id": app})
+                self.assertEqual(inventory["scope"]["transport"], "broker")
+                self.assertEqual(inventory["scope"]["connection"], "work")
+                self.assertEqual(inventory["scope"]["rowData"], "not_read")
+                self.assertEqual(
+                    inventory["counts"],
+                    {"sheets": 1, "dimensions": 0, "measures": 0, "variables": 1},
+                )
+                self.assertEqual(
+                    inventory["variables"],
+                    [{"name": "vFake", "definition": "1", "scriptCreated": True}],
+                )
                 self.assertEqual(
                     self._call(env, "script-hash", "--app", app),
                     {"appId": app, "sha256": hashlib.sha256(b"LET test = 1;").hexdigest()},
