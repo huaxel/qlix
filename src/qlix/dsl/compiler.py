@@ -2149,7 +2149,7 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
                 "qActiveField": 0,
                 "autoSort": _auto_sort(obj_spec, d_key),
                 "cId": d_cid,
-                "othersLabel": obj_spec.others_label or "Autres",
+                **_others_label_property(obj_spec),
             },
         }
         if obj_spec.show_all_values:
@@ -2165,7 +2165,7 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
                 if obj_spec.others_label_expression:
                     dimension_obj["qOtherLabel"] = {"qExpr": obj_spec.others_label_expression}
                 else:
-                    dimension_obj["qOtherLabel"] = {"qv": obj_spec.others_label or "Autres"}
+                    dimension_obj["qOtherLabel"] = {"qv": obj_spec.others_label}
         dim_objs.append(dimension_obj)
 
     _sort_dimension_by_measure(dim_objs[0], obj_spec, ctx.measure_expression_map)
@@ -2224,7 +2224,6 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
     child_props: dict[str, Any] = {
         "qInfo": {"qId": ctx.obj_id, "qType": ctx.vis_type},
         "qMetaDef": {},
-        "script": "",
         "search": {"sorting": "auto"},
         "showTitles": ctx.show_titles,
         "title": ctx.title,
@@ -2565,7 +2564,9 @@ def _compile_filter_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[st
         "subtitle": ctx.subtitle,
         "footnote": ctx.footnote,
         "visualization": "filterpane",
-        "version": obj_spec.renderer_version or "1.39.8",
+        # Qlik keeps this only when the app has one; a default here made every
+        # filter that lacks it unreproducible.
+        **({"version": obj_spec.renderer_version} if obj_spec.renderer_version else {}),
         # Qlik's own filter pane keeps this empty; the title is already on the object.
         "qChildListDef": {"qData": {}},
     }
