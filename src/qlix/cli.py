@@ -301,6 +301,28 @@ def _parser() -> argparse.ArgumentParser:
         metavar="TARGET.VAR=lib://.../",
         help="assume a literal directory for one target's QVD lineage (offline, repeatable)",
     )
+    app_scaffold_sheet = app_ops.add_parser(
+        "scaffold-sheet",
+        help="scaffold one live sheet from an export as an adoptable specification",
+        description=(
+            "Read a local 'qlix app export' artifact and write sheet YAML that pins the "
+            "live sheet ID and declares every live object unmanaged, so the specification "
+            "adopts immediately and nothing is described that qlix cannot express. "
+            "Offline: no connection, credential, Engine call, or app write."
+        ),
+        epilog=(
+            "Promote an object by moving its ID from 'unmanaged' into 'objects' with its "
+            "real type and position, then run 'qlix app adopt' again."
+        ),
+    )
+    app_scaffold_sheet.add_argument("export", type=Path, metavar="EXPORT_JSON")
+    app_scaffold_sheet.add_argument("--app", required=True, help="logical app name for the spec")
+    choose = app_scaffold_sheet.add_mutually_exclusive_group(required=True)
+    choose.add_argument("--sheet", help="live sheet ID or exact title")
+    choose.add_argument("--all", action="store_true", help="scaffold every visible sheet")
+    app_scaffold_sheet.add_argument(
+        "--output", type=Path, required=True, help="new private YAML file"
+    )
     app_create = app_ops.add_parser(
         "create", help="create one blank app under a dedicated policy grant"
     )
@@ -860,6 +882,14 @@ def main(argv: list[str] | None = None) -> int:
             from .appcheck import run as run_app_check
 
             return run_app_check(args)
+        if args.op == "app" and args.app_op == "scaffold-sheet":
+            from .app_sheet_scaffold import run as run_app_scaffold_sheet
+
+            try:
+                return run_app_scaffold_sheet(args)
+            except (OSError, ValueError) as exc:
+                print(json.dumps({"error": str(exc)}), file=sys.stderr)
+                return 1
         if args.op == "app" and args.app_op == "adopt":
             from .app_adopt import run as run_app_adopt
 

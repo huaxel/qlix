@@ -1,0 +1,435 @@
+# Adopting an app qlix did not create
+
+**Status: implemented; adopted one live sheet, never wrote to the app.** Identity
+pinning, library references, and unmanaged declarations are implemented and
+covered by tests. A read-only adoption of one real production sheet passed and
+replans as a no-op; no apply ran. Extension pass-through stays a non-goal. The
+`listbox` object type is separate and already implemented (see
+[what is not blocked](#what-is-not-blocked)).
+
+The evidencing case is the live app **Koios HR V1**
+(`d349c90d-7950-4634-b457-11fa364523d8`), captured read-only with 0.5.1:
+42 sheets, 1 044 objects, 203 master items, 243 model fields.
+
+## What actually blocks adoption
+
+| Observation | Count | Consequence today |
+| --- | --- | --- |
+| Bindings that point at an **existing** app library GUID (`qLibraryId`) | **833 of 1 229** (196 dimensions, 260 measures, 377 list objects) | A spec always emits its own synthetic master ID (`<app>__dim__<key>`), so every adopted object reports `differs` |
+| Objects of types the compiler cannot emit | 546 (409 `listbox`, 129 `qlik-button-for-navigation`, 8 others) | `listbox` is now a supported type; the rest are extension or edge types |
+| Sheets fully expressible as they stand | 2 of 42 | Adoption is per-object opt-in, so this bounds ambition rather than blocking it |
+
+Two blockers hide behind those counts, and they run in order:
+
+1. **Identity.** Every ID is derived from the specification key
+   (`<app>__sheet__<key>`, `<sheet>__obj__<key>`), so an adopted sheet or object
+   could never carry the live app's ID. Object keys are logical identifiers and
+   cannot be UUIDs, so no amount of YAML rewriting fixes this. A spec now pins
+   identity with `id:` (see [Decision 0](#decision-0--pin-an-existing-sheet-or-object-id)).
+2. **Library references.** The compiler always creates the masters it declares,
+   so a reference to an existing library item was impossible (see
+   [Decision A](#decision-a--reference-an-existing-library-item-by-id)).
+
+Chart types never were the blocker: they apply to objects whose type the
+compiler already supports.
+
+## Decision 0 — pin an existing sheet or object ID
+
+**Implemented.** A sheet or object may declare the ID it already has:
+
+```yaml
+sheets:
+  overview:
+    id: 2d1e9f7b-65d7-4ad7-997b-764a52427ae7
+    objects:
+      headcount:
+        id: 8d91d5e0-8482-4ccb-92cd-54b8bde7b714
+```
+
+Semantics: an omitted `id` keeps the derived ID, so existing specifications
+compile byte-identically; a pinned ID must be 3-64 letters or digits, or a UUID;
+`__` is refused because qlix reserves it for derived IDs; a sheet or object ID
+declared twice is refused. Pinned IDs flow through sheet cells, container
+nesting, navigation targets, sheet links, and a container's default tab.
+
+This is what makes adoption possible at all: without it, `app adopt` compares
+derived IDs against live GUIDs and every object reports `missing`.
+
+## Decision A — reference an existing library item by ID
+
+A spec entry may name a master item that already exists in the target app:
+
+```yaml
+dimensions:
+  date:
+    library_id: 56effa03-32d0-4b35-b306-f447270a46b4
+    # Declared mirror of the live definition, used for offline truth and drift:
+    field: Date
+    label: "Date"
+```
+
+**Implemented offline**, with the semantics in the table below; the declared
+mirror is required, a drifted mirror is a conflict, and a reference never
+becomes owned. A referenced item is not emitted, so no apply path can write it.
+
+Options considered:
+
+| Option | Behaviour | Verdict |
+| --- | --- | --- |
+| A1 status quo | Specs own every master; adopting an existing app means recreating its masters under synthetic IDs | Rejected: changes live object identity, and adopted charts would reference the new masters, not the ones the app uses |
+| A2 reference only | `library_id` is compile-only; no expression in the spec | Rejected alone: nothing in the repository states what the referenced master computes, so audits and review inspect an opaque GUID |
+| A3 reference plus declared mirror | `library_id` plus the definition qlix would have written for that item | **Recommended** |
+
+Proposed semantics for A3:
+
+| Phase | Behaviour |
+| --- | --- |
+| compile | Omit the master from `masterDimensions`/`masterMeasures`; emit `qLibraryId` = the declared ID in every referencing object. The declared mirror is not written anywhere. |
+| plan | Read the live master. A mirror that differs from live is a **conflict**, not a silent pass. A `library_id` that is absent live is a conflict. |
+| apply | Never create, update, or delete a referenced master — it is not in the payload at all. The live apply re-checks the mirror through the plan it recomputes, so drift refuses before any write. |
+| baseline | Record referenced IDs in a separate `references` list. The list is a review record, not proof of anything on its own: the structural guarantee is that a referenced item is never emitted, so no write path can reach it. A baseline whose list disagrees with its own spec is refused. |
+| audits | `dsl compile` and `field_audit` read the declared mirror; a mirror that drifts from live is caught at plan time, not silently trusted. |
+
+Invariants this must preserve: a checkout cannot grant itself write access to a
+library item (trusted policy still decides), reference and ownership stay
+distinguishable in every artifact, and no path exists where qlix overwrites a
+master it did not create.
+
+Open questions for the operator:
+
+1. Is a mirror **required** for A3, or may a spec declare only `library_id` and
+   accept that the object is unaudited? (Recommendation: required.)
+2. Should a declared mirror that drifts block adoption with exit `2` (drift),
+   or only `plan` conflicts until an operator re-reviews? (Recommendation:
+   conflict, exit `2`.)
+3. Does a referenced master ever become owned, for example after qlix creates
+   it in a different target? (Recommendation: never implicitly; ownership is
+   only ever an explicit, reviewed baseline.)
+
+## Decision B — declare an object you do not manage
+
+**Implemented.** Sheets may name objects they do not manage:
+
+Extension objects are 135 of the 546 unmappable ones, and navigation buttons sit
+on nearly every sheet. They cannot be compiled (see
+[the non-goal](#non-goal-extension-objects-as-opaque-json)), but their presence
+must be *reviewable*, otherwise a reviewer cannot tell "129 nav buttons, already
+reviewed" from "three objects appeared since the last review".
+
+Spec shape, a sibling of `objects` that never compiles:
+
+```yaml
+sheets:
+  overview:
+    unmanaged:
+      - id: 275b468f-5967-4824-9235-ffb81f15b020
+        type: qlik-button-for-navigation
+        note: "Qlik Dashboard bundle nav button"
+```
+
+Implemented semantics:
+
+| Phase | Behaviour |
+| --- | --- |
+| compile | Emits nothing for a declared unmanaged object: no properties, no cell, no ID in the payload. Adding keys cannot make it writable. |
+| adopt | Each declared ID must exist live; a missing one blocks adoption. Live cells of declared-unmanaged objects are preserved verbatim, in their live order, so the sheet matches without describing them. |
+| plan | The live sheet may keep declared-unmanaged children and their descendants; an **undeclared** live child still conflicts (`unmanagedChildren`). Cells stay in live order so arrays do not churn. |
+| apply | Unchanged: no delete path, undeclared siblings preserved. Declarations never cause a write. |
+
+Nested children follow their parent: declaring a filter pane unmanaged also
+covers its listbox children, which are not addressable cells and cannot be
+declared separately. Duplicate IDs, and IDs that are both declared and
+unmanaged, are refused.
+
+Open questions that remain:
+
+1. Should export offer to generate these entries, so an operator starts from the
+   truth rather than transcribing IDs?
+2. Should a `type` mismatch between declaration and live be a conflict, or only
+   informational? (Today `type` is accepted for review but not enforced.)
+
+## Non-goal: extension objects as opaque JSON
+
+Extension objects are JSON, and qlix could copy them byte-for-byte. It should
+not, for three reasons that are independent of any format question:
+
+1. **The schema is the vendor's.** `VizlibSankeyChart` carries 108 top-level
+   keys of styling; `qlik-button-for-navigation` carries 16 `props` keys plus
+   bundle metadata (version `2.0.9`, `deprecated: 2020-04-30`,
+   `dependencies.qlik-sense: ">=5.5.x"`). A pass-through type would validate
+   nothing — no required keys, no ranges, no dangling sheet targets — so
+   `dsl compile` could not tell a working object from a broken one.
+2. **It collapses verification.** `apply` compares *desired* against *observed*.
+   If desired is a copy of observed, drift detection, arity rules, and dangling
+   reference checks all degenerate, and live changes arrive as edits to the
+   repository. That is a snapshot, and `qlix app export` already produces one
+   that is read-only and cannot be mistaken for intent.
+3. **Deployment dependency is invisible.** Extension properties render only if
+   the bundle is installed and enabled on that deployment. qlix has no QRS
+   extension inventory ("administrative QRS lifecycle commands are not
+   implemented"), so it cannot verify installation, and a copied blob could
+   produce a dead object qlix cannot detect.
+
+This matches the existing release scope, which already excludes "arbitrary
+JSON-to-DSL conversion".
+
+## What is not blocked
+
+The `listbox` object type (`feat/dsl-listbox-object`) compiles a standalone
+listbox as a root sheet object, bound to one declared dimension, with search and
+per-dimension display options. It is independent of the decisions above: it
+unlocks authoring new listboxes immediately and takes effect for adoption once
+Decision A exists.
+
+## Live evidence (read-only)
+
+The production sheet **`nhFXTP` "Budget Dev"** from Koios HR V1 was adopted with
+its note tile (`nqrYYk`) declared and its four other objects declared unmanaged:
+
+- `qlix app adopt` → `adoptable`: sheet `matches`, object `matches`, baseline
+  written to a private artifact.
+- `qlix app plan --baseline` → `no_changes_observed`: script `noop`, frontend
+  `noop`, zero creates, updates, or conflicts.
+- Before declared-unmanaged support, the same sheet reported `differs`, then
+  `conflict` on "children not declared by desired spec" — the two blockers this
+  decision removes.
+
+A second read-only adoption targeted the pivot `LJsnQp` on the same sheet, with
+one inline dimension, two referenced library dimensions, an inline measure and
+four declared-unmanaged siblings. Live result:
+
+| Entity | Status |
+| --- | --- |
+| sheet `nhFXTP` | `matches` |
+| pivot `LJsnQp` | `matches` after declaring the sort criterion; plan `no_changes_observed` |
+
+That is the end-to-end check for pinned IDs, library references and mirrors,
+inline members, unmanaged cells, and `cId`-neutral comparison together on a
+complex object. No apply ran: this establishes that identity, references, and
+preservation line up on a real app; it does not establish a write.
+
+## Measured parity: one live pivot
+
+The Budget Dev pivot `LJsnQp` (three dimensions — one inline, two library
+references — and one inline measure) was compiled from a spec and compared with
+the live object. The comparison drove five emitter fixes:
+
+| Fix | Was | Qlik's own object |
+| --- | --- | --- |
+| `qInterColumnSortOrder` | dimensions + 1 | dimension positions only |
+| Pivot page size | `100 × col_count` | `50 × 50` |
+| Default sort criterion | numeric **and** ascii | numeric + load order |
+| `othersLabel` | always emitted as "Autres" | only where an author set one |
+| Pivot measure sort | measure ignored in criteria | first dimension sorts by an expression |
+
+Two capabilities were needed at the spec level and added: **inline dimensions
+and measures** (`inline: true`), because a live object's non-library members
+carry no `qLibraryId` at all, and **measure-less tables**, because Qlik renders a
+dimension-only table.
+
+After those fixes, `cId` aside, the pivot differs in **one leaf**:
+
+```
+qDimensions[0].qDef.qSortCriterias[0].qExpression.qv
+  qlix: the measure's declared expression
+  live: "Sum(Amount)"
+```
+
+Qlik stores the sort criterion's expression as its own literal, and this app's
+object still carries an older, simpler expression there. Admitting a declared
+sort expression (or editing the live one) closes it; nothing else in the object
+differs. That leaf is now **closed** by declaring it: `pivot_sort_criterion` writes one
+dimension's criterion verbatim, expression string included. Nothing evaluates or
+simplifies the expression, and the guards on `sort_by_first_measure` are
+untouched — the declaration says "this is what the live object stores", which is
+exactly what adoption needs and exactly what an authored object would not want.
+
+With it, the live pivot reports **`matches`** and its plan is
+**`no_changes_observed`**.
+
+### The `cId` policy
+
+`cId` is a client cell ID the Engine assigns per object; qlix always generated
+its own deterministic value, so an adopted object could never match. It is
+excluded from comparison (`matches_declared`, `_changes`, `_owned_differences`,
+the adoption report, and the final apply verification) and **preserved on
+merge**: a no-op plan stays a no-op, a real update keeps the Engine's value, and
+a created object still gets qlix's deterministic one.
+
+The apply path needed its own fix for both features: final verification
+recompiles the specification, so it now expects the preserved cells and the
+declared-unmanaged children rather than the bare compiled target. A regression
+test applies a specification that carries an unmanaged live object and a foreign
+`cId`, and asserts both survive.
+
+## Third live object: a filter pane and its listbox
+
+The `listbox` type and the filter pane were the one pair never compared with a
+real object. The Budget Dev filter `JpPQm` (one inline `DNI` dimension, one child
+listbox `a7cbb6ba…`) showed four differences, all mechanical:
+
+| Difference | Was | Qlik's own object |
+| --- | --- | --- |
+| filter `version` | fixed `1.39.8` | the app's renderer version, e.g. `0.19.2` |
+| `qChildListDef` | `{"qData": {"title": "/title"}}` | `{"qData": {}}` |
+| child listbox ID | derived from the parent | an app-assigned ID |
+| child `qInitialDataFetch` | `100 × 1` | `[]` (the client fetches) |
+
+The first and third are now declarable (`renderer_version`, `listbox_ids`); the
+other two follow Qlik's own shape. A fifth obstacle was not a property at all:
+the sheet's derived `bounds` differed from the live value in the sixteenth
+digit (`4.3478260869565215` vs `4.347826086956522`), because Qlik and qlix
+compute `100 / 23` by different routes. Comparison now tolerates float
+round-trip noise (relative `1e-12`) and still compares integers exactly, so a
+real layout change is unaffected.
+
+Result: filter `JpPQm`, its child listbox and the sheet all report `matches`,
+and the plan is `no_changes_observed`.
+
+## Fourth live object: a dimension-only table
+
+The Budget Dev table `jXNA` (two inline dimensions, no measure) needed three more
+"stop inventing a default" fixes, plus one spec relaxation:
+
+| Difference | Was | Qlik's own object |
+| --- | --- | --- |
+| `filter` | emitted as `null` | absent |
+| `totals.label` | `"Total"` | the client's locale label (`"Totaux"`) |
+| `qInitialDataFetch` | `100 × col_count` | `[]` |
+| inline dimension `label` | required non-empty | `[""]`, meaning "use the field name" |
+
+An **inline** dimension may now carry an empty label; an owning master still
+requires one, because it becomes the master item's title. Live result: table
+`jXNA` and the sheet both `matches`, plan `no_changes_observed`.
+
+## One production sheet, fully managed
+
+Combining the four single-object trials into one specification for the same live
+sheet produced the first complete result: **every manageable entity matches**.
+
+| Entity | Kind | Status |
+| --- | --- | --- |
+| `nhFXTP` | sheet | `matches` |
+| `JpPQm` | filter pane | `matches` |
+| `a7cbb6ba…` | its child listbox | `matches` |
+| `LJsnQp` | pivot (inline + 2 referenced dimensions, declared criterion) | `matches` |
+| `jXNA` | dimension-only table | `matches` |
+| `nqrYYk` | text tile | `matches` |
+| `qrzt` | pivot (4 dimensions, declared criteria, custom format) | `matches` |
+
+The baseline records the two referenced masters (`TJxJJCp`, `7ebb4ae8…`) under
+`references`, and the plan is `no_changes_observed`. No write ran.
+
+### The last object, and what it forced
+
+That pivot's four dimensions carry sort criteria Qlik **copied from the master
+items** they reference: two are `{qExpression: {}, qSortByLoadOrder: 1}` and two
+are `{qExpression: {}, qSortByAscii: 1, qSortByLoadOrder: 1, qSortByNumeric: 1}`.
+The same referenced master yields different criteria in a different pivot, so
+this is per-object state, not something qlix can derive. Three capabilities were
+missing and are now added:
+
+| Capability | Why the live object needed it |
+| --- | --- |
+| `pivot_sort_criterion` `mode:` (`auto`, `numeric`, `ascii`, `frequency`, `load_order`) | No DSL sort mode states "numeric **and** ascii together", which is what Qlik copies |
+| inline measure with an empty `label`, emitted only when set | Qlik's measure carries no `qLabel` |
+| `number_format:` declared verbatim | The live measure used `#.##0,00` with `.` thousands; qlix presets use a space |
+
+With those, **all five objects on the sheet are managed**, the specification
+declares nothing unmanaged, and the plan is still `no_changes_observed`.
+
+## Independent review
+
+The change set was reviewed read-only by a second model before landing. Two
+blockers were confirmed in the code and fixed, not argued away:
+
+1. **Apply could never verify a specification that used `unmanaged`.** Final
+   verification recompiles the spec, so a sheet with preserved cells and live
+   children failed with "Final target properties differ" *after* Engine
+   mutations. Verification now expects the preserved cells and the
+   declared-unmanaged descendants. Covered by a regression test that applies a
+   spec with an unmanaged object and a foreign `cId` and asserts both survive.
+2. **The `cId` policy was inconsistent**: the plan ignored it, verification
+   enforced it, and a merge would have rewritten the Engine's value invisibly.
+   Comparison now ignores it everywhere and a merge keeps the live value.
+
+Review findings also closed: a reference mirror no longer invents a
+description or tags (a foreign master has its author's, not qlix's defaults); a
+plan without a library inventory says so in `limitations`; a descending default
+sort keeps its text tie-breaker; `othersLabel` follows one rule across object
+types; `show_details` is refused where it is not emitted; a declared pivot
+criterion cannot be mixed with a measure sort; inline members may not carry
+master-only fields; a broker adoption reply must state its `unmanaged` outcome;
+and `app scaffold-sheet` refuses a non-regular export file.
+
+One finding was accepted as documented rather than changed: a nested child of a
+declared-unmanaged object is implied. That is the point — a filter pane's
+listbox is not addressable — but it does mean a *new* child under an unmanaged
+parent is not reviewed. The scaffold's `type` field is likewise recorded, not
+enforced.
+
+## Landing rehearsal against the released 0.5.2
+
+The change set was replayed onto `v0.5.2` (`2bd28e5`) in a throwaway checkout,
+the way it would land:
+
+| Result | Detail |
+| --- | --- |
+| Code conflicts | none — `cli.py`, `app_adopt.py`, the three DSL modules and both test files applied cleanly |
+| Only conflict | `BACKLOG.md`, where both sides add a section; resolved by keeping the 0.5.2 release notes and the unreleased entries |
+| Suite on the release | **723 passed**, 6 subtests (669 from 0.5.2 plus 54 here) |
+| Checks | `ruff check`, `ruff format --check`, `mypy src` (57 files), 65 node tests, `uv build`, `scripts/check-wheel-skill.sh` all pass |
+
+So this branch is rebase-ready: the dirty work is a working-tree change, and the
+only manual step when landing is the backlog section. The released `qlix
+inventory` command reads app structure like `app scaffold-sheet` does, but they
+answer different questions — inventory reports masters/variables for a human,
+the scaffold writes sheet YAML for adoption — so nothing here duplicates it.
+
+## Still open after this slice
+
+- **Chart promotion** for the remaining 604 cells: the scaffold covers them as
+  unmanaged, and converting a chart is the `app scaffold` work described in the
+  reconciliation note. Two objects (a note tile and a pivot) are under management
+  so far, plus all 42 sheets as preserved-unmanaged.
+- **A live write rehearsal** on a disposable app, not this one.
+- **Export-generated unmanaged entries** — delivered as `qlix app scaffold-sheet`:
+  from a saved export it pins each live sheet ID and declares every cell unmanaged,
+  offline. On Koios HR V1 it scaffolded all 42 sheets (605 top-level cells); the app
+  then adopted read-only with 42/42 sheets matching and a no-op plan. See
+  [scaffold reconciliation](scaffold-reconciliation.md) for how it relates to the
+  `app scaffold` work on the other branch.
+
+## Evidence
+
+Capture and hashes: `~/koios-hr-v1/README.md`. Counts above derive from the
+private export (`.private/frontend.json`): 1 229 hypercube/list-object bindings,
+of which 833 resolve to an entry in the app's master library; object types
+enumerated per sheet.
+
+Reproduce the binding counts from that export:
+
+```sh
+python3 - <<'PY'
+import json, collections
+d = json.load(open(".private/frontend.json"))
+masters = set(d["library"]["masters"])
+seen = collections.Counter()
+def walk(node):
+    p = node["properties"]
+    cube = p.get("qHyperCubeDef") or {}
+    for key in ("qDimensions", "qMeasures"):
+        for entry in cube.get(key) or []:
+            ref = entry.get("qLibraryId") or ""
+            seen["library" if ref in masters else "inline"] += 1
+    ref = (p.get("qListObjectDef") or {}).get("qLibraryId") or ""
+    if p.get("qListObjectDef"):
+        seen["library" if ref in masters else "inline"] += 1
+    for key in ("visualizations", "children"):
+        for child in node.get(key) or []:
+            walk(child)
+for sheet in d["snapshot"]["sheets"]:
+    walk(sheet)
+print(seen)
+PY
+```

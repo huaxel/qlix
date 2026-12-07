@@ -73,6 +73,18 @@ UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 
+# Qlik app library items carry either a UUID or a short base62 generic ID.
+LIBRARY_ID_RE = re.compile(r"^[A-Za-z0-9]{3,64}$")
+INLINE_DOC = (
+    "Keep this definition inside each referencing object instead of creating a master "
+    "item. Required to adopt an object whose dimension or measure is not a library item."
+)
+LIBRARY_ID_DOC = (
+    "Reference an existing app library item by ID instead of creating one. Every "
+    "referencing object compiles with this ID, the item is never written, and the "
+    "declared definition is a mirror checked against live during planning."
+)
+
 
 class UniqueKeySafeLoader(yaml.SafeLoader):
     """YAML SafeLoader that strictly rejects duplicate keys in mappings."""
@@ -246,6 +258,51 @@ class PivotStyleSpec(StrictBaseModel):
         return self
 
 
+class NumberFormatSpec(StrictBaseModel):
+    """A Qlik number format declared verbatim, for formats qlix has no preset for."""
+
+    qType: Literal["F", "D", "T", "I", "R", "M"] | None = None
+    qnDec: int | None = Field(default=None, ge=-1, le=15)
+    qUseThou: int | None = Field(default=None, ge=0, le=1)
+    qFmt: str | None = Field(default=None, max_length=64)
+    qDec: str | None = Field(default=None, max_length=8)
+    qThou: str | None = Field(default=None, max_length=8)
+
+    def emit(self) -> dict[str, Any]:
+        return {key: value for key, value in self.model_dump().items() if value is not None}
+
+
+class PivotSortCriterionSpec(StrictBaseModel):
+    """A pivot dimension's sort criterion, declared exactly as the live app stores it.
+
+    Qlik keeps the criterion's expression as its own string, which may differ from the
+    measure it ranks (an older expression survives many edits). Declaring it verbatim
+    is the only faithful way to manage such an object; nothing here evaluates or
+    simplifies the expression.
+    """
+
+    expression: str | None = Field(default=None, min_length=1)
+    mode: Literal["auto", "numeric", "ascii", "frequency", "load_order"] | None = None
+    direction: Literal["asc", "desc"] = "desc"
+
+    @field_validator("expression")
+    @classmethod
+    def validate_expression(cls, value: str | None) -> str | None:
+        if value is not None and (value != value.strip() or not value.strip()):
+            raise ValidationError(
+                "A pivot sort criterion expression must be non-blank and trimmed."
+            )
+        return value
+
+    @model_validator(mode="after")
+    def validate_form(self) -> PivotSortCriterionSpec:
+        if (self.expression is None) == (self.mode is None):
+            raise ValidationError(
+                "A pivot sort criterion declares exactly one of 'expression' or 'mode'."
+            )
+        return self
+
+
 class PivotOptionsSpec(StrictBaseModel):
     """Native pivot totals, ordering and presentation options."""
 
@@ -308,6 +365,29 @@ class DrillDownLevelSpec(StrictBaseModel):
         return value
 
 
+PINNED_ID_DOC = (
+    "Pin the Qlik object or sheet ID instead of deriving one from the specification "
+    "key. Required to manage a sheet or object that qlix did not create."
+)
+
+
+def validate_pinned_id(value: str | None) -> str | None:
+    """Accept a Qlik generic ID for an existing sheet or object."""
+    if value is None:
+        return None
+    # The accepted ID shapes exclude '_', so the reserved '__' prefix cannot appear.
+    return validate_library_id(value)
+
+
+def validate_library_id(value: str | None) -> str | None:
+    """Accept a Qlik library item ID: a UUID or a short base62 generic ID."""
+    if value is None:
+        return None
+    if UUID_RE.fullmatch(value) is None and LIBRARY_ID_RE.fullmatch(value) is None:
+        raise ValidationError("Qlik object and library IDs are 3-64 letters or digits, or a UUID.")
+    return value
+
+
 class DimensionSpec(StrictBaseModel):
     """Specification for a field-backed, calculated, drill-down, or cyclic dimension."""
 
@@ -315,11 +395,15 @@ class DimensionSpec(StrictBaseModel):
     expression: str | None = Field(default=None, min_length=2)
     drill_down: list[DrillDownLevelSpec] | None = Field(default=None, min_length=2, max_length=10)
     cyclic: list[DrillDownLevelSpec] | None = Field(default=None, min_length=2, max_length=1000)
-    label: str = Field(min_length=1)
+    # An inline member may carry Qlik's empty label, which means "use the field name".
+    # An owning master needs one: it becomes the master item's title.
+    label: str = Field(default="")
     label_expression: str | None = Field(default=None, min_length=1)
     color: HexColor | None = None
     description: str | None = Field(default=None, max_length=4000)
     tags: MasterTags | None = None
+    library_id: str | None = Field(default=None, description=LIBRARY_ID_DOC)
+    inline: bool | None = Field(default=None, strict=True, description=INLINE_DOC)
     semantic_role: Literal["period", "geography", "category", "entity"] | None = None
     sort: DimensionSortMode = "expression"
     sort_direction: SortDirection = "asc"
@@ -342,6 +426,32 @@ class DimensionSpec(StrictBaseModel):
         if value is not None and value.startswith("="):
             raise ValidationError("Use 'expression' for calculated dimensions, not 'field'.")
         return value
+
+    @field_validator("library_id")
+    @classmethod
+    def validate_library_id(cls, value: str | None) -> str | None:
+        return validate_library_id(value)
+
+    @model_validator(mode="after")
+    def validate_label(self) -> DimensionSpec:
+        if not self.inline and not self.label:
+            raise ValidationError(
+                "A dimension needs a label: it becomes the master item's title. "
+                "Only an inline dimension may leave it empty."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_master_form(self) -> DimensionSpec:
+        if self.library_id is not None and self.inline:
+            raise ValidationError("Declare 'library_id' or 'inline', not both.")
+        if self.inline and any(
+            value is not None for value in (self.color, self.description, self.tags)
+        ):
+            raise ValidationError(
+                "An inline dimension has no master item: drop 'color', 'description' and 'tags'."
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_definition(self) -> DimensionSpec:
@@ -426,13 +536,23 @@ class MeasureSpec(StrictBaseModel):
     """Specification for a master measure."""
 
     expression: str = Field(min_length=1)
-    label: str = Field(min_length=1)
+    # An inline member may carry Qlik's empty label; an owning master needs one.
+    label: str = Field(default="")
     label_expression: str | None = Field(default=None, min_length=1)
     color: HexColor | None = None
     description: str | None = Field(default=None, max_length=4000)
     tags: MasterTags | None = None
     format: MeasureFormat
     unit: str | None = Field(default=None, min_length=1, max_length=64)
+    library_id: str | None = Field(default=None, description=LIBRARY_ID_DOC)
+    inline: bool | None = Field(default=None, strict=True, description=INLINE_DOC)
+    number_format: NumberFormatSpec | None = Field(
+        default=None,
+        description=(
+            "Declare the object-level number format verbatim instead of deriving it "
+            "from 'format'. Needed only for a live measure with a custom format."
+        ),
+    )
     grain: str | None = Field(default=None, min_length=1, max_length=128)
     period_scope: PeriodScope = "annual"
     field_dependencies: list[FieldDependency] | None = Field(
@@ -446,6 +566,32 @@ class MeasureSpec(StrictBaseModel):
         if value is not None and (value != value.strip() or not value.strip()):
             raise ValidationError("Measure semantic contract values must be non-empty and trimmed.")
         return value
+
+    @field_validator("library_id")
+    @classmethod
+    def validate_library_id(cls, value: str | None) -> str | None:
+        return validate_library_id(value)
+
+    @model_validator(mode="after")
+    def validate_label(self) -> MeasureSpec:
+        if not self.inline and not self.label:
+            raise ValidationError(
+                "A measure needs a label: it becomes the master item's title. "
+                "Only an inline measure may leave it empty."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_master_form(self) -> MeasureSpec:
+        if self.library_id is not None and self.inline:
+            raise ValidationError("Declare 'library_id' or 'inline', not both.")
+        if self.inline and any(
+            value is not None for value in (self.color, self.description, self.tags)
+        ):
+            raise ValidationError(
+                "An inline measure has no master item: drop 'color', 'description' and 'tags'."
+            )
+        return self
 
     @model_serializer(mode="wrap")
     def serialize_measure(self, handler: Any) -> dict[str, Any]:
@@ -487,6 +633,7 @@ ChartType = Literal[
     "straight_table",
     "pivot",
     "filter",
+    "listbox",
     "date_picker",
     "map",
     "scatter",
@@ -1706,6 +1853,14 @@ _OBJECT_TYPE_FIELDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ("combo",),
     ),
     (("markdown",), ("text",)),
+    (("show_details",), (*TABLE_OBJECT_TYPES, "pivot")),
+    (
+        ("dimension_auto_sort",),
+        ("table", "straight_table", "pivot", "filter", "listbox"),
+    ),
+    (("pivot_sort_criterion",), ("pivot",)),
+    (("renderer_version",), ("filter", "container", "layout_container")),
+    (("listbox_ids",), ("filter",)),
     (("layout_items",), ("layout_container",)),
     (
         (
@@ -1717,7 +1872,7 @@ _OBJECT_TYPE_FIELDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ),
         ("kpi",),
     ),
-    (("search_enabled", "wildcard_search", "listbox_options"), ("filter",)),
+    (("search_enabled", "wildcard_search", "listbox_options"), ("filter", "listbox")),
     (("show_labels",), ("bar", "treemap")),
     (
         ("navigation", "enable_condition", "button_label", "button_actions"),
@@ -2040,16 +2195,16 @@ _TYPE_FIELD_GUARDS: tuple[tuple[str, Callable[[ObjectSpec], bool]], ...] = (
         ),
     ),
     (
-        "'search_enabled' is supported only on filter objects.",
-        lambda spec: spec.search_enabled is not None and spec.type != "filter",
+        "'search_enabled' is supported only on filter and listbox objects.",
+        lambda spec: spec.search_enabled is not None and spec.type not in ("filter", "listbox"),
     ),
     (
-        "'wildcard_search' is supported only on filter objects.",
-        lambda spec: spec.wildcard_search is not None and spec.type != "filter",
+        "'wildcard_search' is supported only on filter and listbox objects.",
+        lambda spec: spec.wildcard_search is not None and spec.type not in ("filter", "listbox"),
     ),
     (
-        "'listbox_options' is supported only on filter objects.",
-        lambda spec: spec.listbox_options is not None and spec.type != "filter",
+        "'listbox_options' is supported only on filter and listbox objects.",
+        lambda spec: spec.listbox_options is not None and spec.type not in ("filter", "listbox"),
     ),
     (
         "'show_all_values' requires a chart, pivot, or table dimension.",
@@ -2210,7 +2365,7 @@ _AXIS_AND_CHART_FIELD_GUARDS: tuple[tuple[str, Callable[[ObjectSpec], bool]], ..
     ),
     (
         "'calculation_condition' requires a hypercube visualization.",
-        lambda spec: spec.calculation_condition is not None and spec.type == "filter",
+        lambda spec: spec.calculation_condition is not None and spec.type in ("filter", "listbox"),
     ),
     (
         "'show_condition' requires a chart type that compiles a visualization.",
@@ -2222,7 +2377,7 @@ _AXIS_AND_CHART_FIELD_GUARDS: tuple[tuple[str, Callable[[ObjectSpec], bool]], ..
     ),
     (
         "'period_role' applies only to objects with measures.",
-        lambda spec: spec.period_role is not None and spec.type == "filter",
+        lambda spec: spec.period_role is not None and spec.type in ("filter", "listbox"),
     ),
     (
         "'period_dimension' applies only to trend objects.",
@@ -2704,6 +2859,44 @@ class ObjectSpec(StrictBaseModel):
     """Specification for a visualization object placed on a sheet."""
 
     type: ChartType
+    id: str | None = Field(default=None, description=PINNED_ID_DOC)
+    show_details: bool | None = Field(
+        default=None,
+        strict=True,
+        description="Qlik 'show details' affordance; emitted only when declared.",
+    )
+    renderer_version: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=32,
+        description=(
+            "Renderer version the live object carries (for example a filter pane's "
+            "'0.19.2'). Declare it to manage an object whose renderer version differs "
+            "from qlix's default."
+        ),
+    )
+    listbox_ids: dict[str, str] | None = Field(
+        default=None,
+        description=(
+            "Live child listbox IDs for a filter pane, keyed by dimension key. A "
+            "Qlik-built filter names its children with app-assigned IDs."
+        ),
+    )
+    pivot_sort_criterion: dict[str, PivotSortCriterionSpec] | None = Field(
+        default=None,
+        description=(
+            "Per-dimension pivot sort criterion declared verbatim, keyed by dimension "
+            "key. Use when the live object ranks a dimension by an expression the "
+            "measures do not reproduce."
+        ),
+    )
+    dimension_auto_sort: dict[str, bool] | None = Field(
+        default=None,
+        description=(
+            "Per-dimension 'autoSort' flag for this object's cube entries, keyed by "
+            "dimension key. Qlik keeps a manually sorted dimension at false."
+        ),
+    )
     title: str | None = None
     title_expression: str | None = Field(default=None, min_length=2)
     subtitle: str | None = None
@@ -2935,6 +3128,11 @@ class ObjectSpec(StrictBaseModel):
         description="Sheet cell [col, row, width, height]; a contained chart omits it.",
     )
 
+    @field_validator("id")
+    @classmethod
+    def validate_pinned_id(cls, value: str | None) -> str | None:
+        return validate_pinned_id(value)
+
     @field_validator(
         "title_expression",
         "subtitle_expression",
@@ -2943,8 +3141,10 @@ class ObjectSpec(StrictBaseModel):
     )
     @classmethod
     def validate_text_expressions(cls, value: str | None) -> str | None:
-        if value is not None and not value.startswith("="):
-            raise ValidationError("Visualization text expressions must start with '='.")
+        # Qlik apps differ on whether a stored qExpr keeps a leading '='; an adopted
+        # object must declare the live form, so both are accepted and emitted verbatim.
+        if value is not None and (not value.strip() or value != value.strip()):
+            raise ValidationError("Visualization text expressions must be non-blank and trimmed.")
         return value
 
     @field_validator("position")
@@ -3020,6 +3220,45 @@ class ObjectSpec(StrictBaseModel):
             if key not in self.resolved_dimensions():
                 raise ValidationError(
                     f"Listbox options key '{key}' is not a dimension declared on this object."
+                )
+
+    @field_validator("listbox_ids")
+    @classmethod
+    def validate_listbox_ids(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        for object_id in (value or {}).values():
+            validate_pinned_id(object_id)
+        return value
+
+    def _validate_listbox_ids(self) -> None:
+        """Every listbox_ids key must be one of this filter's own dimensions."""
+        for key in self.listbox_ids or {}:
+            if key not in self.resolved_dimensions():
+                raise ValidationError(f"listbox_ids key '{key}' is not a dimension on this object.")
+
+    def _validate_pivot_sort_criterion(self) -> None:
+        """Check declared pivot sort criteria against the object's own dimensions."""
+        for key in self.pivot_sort_criterion or {}:
+            if key not in self.resolved_dimensions():
+                raise ValidationError(
+                    f"pivot_sort_criterion key '{key}' is not a dimension on this object."
+                )
+        if (
+            self.pivot_sort_criterion
+            and self.pivot is not None
+            and self.pivot.sort_by_first_measure is not None
+        ):
+            # Both write the first dimension's qSortCriterias; mixing them would emit a
+            # cube whose declared criterion and measure sort disagree.
+            raise ValidationError(
+                "'pivot_sort_criterion' cannot be combined with 'pivot.sort_by_first_measure'."
+            )
+
+    def _validate_dimension_auto_sort(self) -> None:
+        """Every dimension_auto_sort key must be one of this object's own dimensions."""
+        for key in self.dimension_auto_sort or {}:
+            if key not in self.resolved_dimensions():
+                raise ValidationError(
+                    f"dimension_auto_sort key '{key}' is not a dimension on this object."
                 )
 
     def _validate_text_object(self) -> None:
@@ -3463,8 +3702,8 @@ class ObjectSpec(StrictBaseModel):
         elif self.type in TABLE_OBJECT_TYPES:
             if len(dims) < 1:
                 raise ArityError("Table requires at least 1 dimension.")
-            if len(meas) < 1:
-                raise ArityError("Table requires at least 1 measure.")
+            # Qlik renders a dimension-only table; requiring a measure here refused a
+            # live app's row listing for no reason the Engine shares.
         elif self.type == "pivot":
             if len(meas) < 1:
                 raise ArityError("Pivot requires at least 1 measure.")
@@ -3510,6 +3749,11 @@ class ObjectSpec(StrictBaseModel):
             raise DanglingReferenceError(
                 f"Object sort measure '{self.sort_by_measure}' must also be one of its measures."
             )
+        elif self.type == "listbox":
+            if len(dims) != 1:
+                raise ArityError(f"Listbox accepts exactly 1 dimension, found {len(dims)}: {dims}")
+            if len(meas) > 0:
+                raise ArityError(f"Listbox does not accept measures, found {len(meas)}: {meas}")
         elif self.type == "filter":
             if len(dims) < 1:
                 raise ArityError("Filter requires at least 1 dimension.")
@@ -3632,6 +3876,9 @@ class ObjectSpec(StrictBaseModel):
         )
         self._validate_variable_input(variable_fields)
         self._validate_listbox_options()
+        self._validate_dimension_auto_sort()
+        self._validate_pivot_sort_criterion()
+        self._validate_listbox_ids()
         self._validate_kpi_link()
         self._validate_bar_label_grouping()
         self._validate_text_object()
@@ -3773,10 +4020,29 @@ class SheetRowSpec(StrictBaseModel):
     spans: list[Annotated[StrictInt, Field(gt=0)]] = Field(default_factory=list, min_length=1)
 
 
+class UnmanagedObjectSpec(StrictBaseModel):
+    """An object on a managed sheet that qlix must preserve but never describes.
+
+    The declaration carries identity only: no properties, no cell, no rendering. It
+    exists so review can distinguish a known foreign object (extension, vendor widget)
+    from one that appeared after the last review.
+    """
+
+    id: str = Field(min_length=1)
+    type: str | None = Field(default=None, min_length=1)
+    note: str | None = Field(default=None, max_length=400)
+
+    @field_validator("id")
+    @classmethod
+    def validate_unmanaged_id(cls, value: str) -> str:
+        return validate_pinned_id(value) or ""
+
+
 class SheetSpec(StrictBaseModel):
     """Specification for a dashboard sheet."""
 
     title: str = Field(min_length=1)
+    id: str | None = Field(default=None, description=PINNED_ID_DOC)
     title_expression: str | None = Field(default=None, min_length=2)
     description_expression: str | None = Field(default=None, min_length=2)
     show_condition: str | None = Field(default=None, min_length=2, pattern=r"^=")
@@ -3791,6 +4057,7 @@ class SheetSpec(StrictBaseModel):
     order: int | None = Field(default=None, ge=0)
     grid: list[int] | tuple[int, int]
     objects: dict[str, ObjectSpec]
+    unmanaged: list[UnmanagedObjectSpec] = Field(default_factory=list, max_length=1000)
     rows: list[SheetRowSpec] = Field(default_factory=list, min_length=1, exclude=True)
     variable_dependencies: VariableDependencies | None = None
     scope_object: str | None = None
@@ -3807,6 +4074,26 @@ class SheetSpec(StrictBaseModel):
             if getattr(self, key) is None:
                 value.pop(key, None)
         return value
+
+    @field_validator("id")
+    @classmethod
+    def validate_pinned_id(cls, value: str | None) -> str | None:
+        return validate_pinned_id(value)
+
+    @model_validator(mode="after")
+    def validate_unmanaged_declarations(self) -> SheetSpec:
+        seen: set[str] = set()
+        for entry in self.unmanaged:
+            if entry.id in seen:
+                raise ValidationError(f"Unmanaged object {entry.id!r} is declared twice.")
+            seen.add(entry.id)
+        declared = {obj.id for obj in self.objects.values() if obj.id is not None}
+        overlap = seen & declared
+        if overlap:
+            raise ValidationError(
+                "These IDs are both declared and unmanaged: " + ", ".join(sorted(overlap))
+            )
+        return self
 
     @field_validator("grid")
     @classmethod
@@ -3995,6 +4282,27 @@ class FrontendSpec(StrictBaseModel):
             if len(sheet_orders) != len(set(sheet_orders)):
                 raise ValidationError("Sheet 'order' values must be unique.")
         return sheet_entries
+
+    def _validate_pinned_ids(self, sheet_entries: list[tuple[str, SheetSpec]]) -> None:
+        """Reject a pinned sheet or object ID that is declared twice."""
+        seen: dict[str, str] = {}
+        for sheet_key, sheet in sheet_entries:
+            if sheet.id is not None:
+                if sheet.id in seen:
+                    raise ValidationError(
+                        f"Pinned ID {sheet.id!r} is declared twice: "
+                        f"{seen[sheet.id]} and sheets.{sheet_key}."
+                    )
+                seen[sheet.id] = f"sheets.{sheet_key}"
+            for obj_key, obj in sheet.resolved_objects():
+                if obj.id is None:
+                    continue
+                location = f"sheets.{sheet_key}.objects.{obj_key}"
+                if obj.id in seen:
+                    raise ValidationError(
+                        f"Pinned ID {obj.id!r} is declared twice: {seen[obj.id]} and {location}."
+                    )
+                seen[obj.id] = location
 
     def _validate_selection_policy(self) -> None:
         """Check the selection policy against the declared dimensions and sheets."""
@@ -4307,6 +4615,7 @@ class FrontendSpec(StrictBaseModel):
     @model_validator(mode="after")
     def validate_references_and_geometry(self) -> FrontendSpec:
         sheet_entries = self._validate_keys_and_sheet_order()
+        self._validate_pinned_ids(sheet_entries)
         self._validate_selection_policy()
         self._validate_measure_period_scopes()
         self._validate_variable_controls(sheet_entries)

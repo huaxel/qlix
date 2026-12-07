@@ -11,7 +11,7 @@ import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
 
-from qlix.dsl.planner import _same_property_value, plan_frontend
+from qlix.dsl.planner import _same_property_value, ownership_baseline, plan_frontend
 from qlix.dsl.runtime import (
     ApplyError,
     PreflightError,
@@ -1432,3 +1432,73 @@ def test_master_visualization_placeholders_are_not_validated_against_app_masters
     }
     with pytest.raises(ApplyError, match="misclassifies a referenced measure"):
         _require_library_references({"chart": chart}, {})
+
+
+def _spec_with_unmanaged(unmanaged_ids):
+    return parse_spec(
+        {
+            "version": 1,
+            "app": "sample",
+            "dimensions": {},
+            "measures": {
+                "count": {"expression": "Sum(Count)", "label": "Nombre", "format": "integer"}
+            },
+            "sheets": {
+                "overview": {
+                    "title": "Vue",
+                    "grid": [24, 12],
+                    "objects": {
+                        "count": {"type": "kpi", "measure": "count", "position": [0, 0, 6, 3]}
+                    },
+                    "unmanaged": [{"id": object_id, "type": "kpi"} for object_id in unmanaged_ids],
+                }
+            },
+        }
+    )
+
+
+def test_apply_preserves_declared_unmanaged_objects_and_foreign_cell_ids():
+    doc = FakeDocument()
+    # Start from a managed app: this creates the sheet and its one KPI.
+    run_apply(doc, saved_inputs(doc, _spec_with_unmanaged([]), None))
+
+    sheet_id = "sample__sheet__overview"
+    kpi_id = "sample__sheet__overview__obj__count"
+    # A live object qlix does not manage, and a client cell ID the Engine assigned.
+    doc.props["foreignKpi"] = {
+        "qInfo": {"qId": "foreignKpi", "qType": "kpi"},
+        "qMetaDef": {},
+        "showTitles": False,
+        "title": "",
+        "subtitle": "",
+        "footnote": "",
+        "visualization": "kpi",
+        "qHyperCubeDef": {"qDimensions": [], "qMeasures": []},
+    }
+    doc.parents["foreignKpi"] = sheet_id
+    doc.props[sheet_id]["cells"].append(
+        {
+            "name": "foreignKpi",
+            "type": "kpi",
+            "col": 6,
+            "row": 0,
+            "colspan": 6,
+            "rowspan": 3,
+            "bounds": {"x": 25.0, "y": 0.0, "width": 25.0, "height": 25.0},
+        }
+    )
+    doc.props[kpi_id]["qHyperCubeDef"]["qMeasures"][0]["qDef"]["cId"] = "FOREIGN1"
+
+    spec = _spec_with_unmanaged(["foreignKpi"])
+    # Adoption records the sheet as it now stands, foreign object included.
+    observed = {key: doc.props[key] for key in (sheet_id, kpi_id, "sample__meas__count")}
+    baseline = ownership_baseline(spec, APP, observed)
+    inputs = saved_inputs(doc, spec, baseline)
+    assert inputs[3]["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+
+    result = run_apply(doc, inputs, baseline=baseline)
+    assert result["status"] == "verified"
+    assert "foreignKpi" in doc.props
+    assert any(cell["name"] == "foreignKpi" for cell in doc.props[sheet_id]["cells"])
+    # The Engine's client cell ID is never rewritten by an apply qlix did not need.
+    assert doc.props[kpi_id]["qHyperCubeDef"]["qMeasures"][0]["qDef"]["cId"] == "FOREIGN1"

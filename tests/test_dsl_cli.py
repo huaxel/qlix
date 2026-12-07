@@ -268,3 +268,83 @@ def test_plan_exits_two_on_conflicts_and_still_prints_the_plan(tmp_path, capsys)
     (tmp_path / "library.json").write_text(json.dumps(library), encoding="utf-8")
     assert main([*args, "--library", str(tmp_path / "library.json")]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "reviewable"
+
+
+def _listbox_spec(**object_overrides):
+    obj = {
+        "type": "listbox",
+        "dimension": "region",
+        "title": "Region",
+        "position": [0, 0, 6, 6],
+        **object_overrides,
+    }
+    return {
+        "version": 1,
+        "app": "lb",
+        "dimensions": {
+            "region": {"field": "Region", "label": "Region"},
+            "unit": {"field": "Unit", "label": "Unit"},
+        },
+        "measures": {"total": {"expression": "Sum(Amount)", "label": "Total", "format": "integer"}},
+        "sheets": {
+            "main": {"title": "Main", "grid": [24, 12], "objects": {"lb": obj}},
+        },
+    }
+
+
+def test_listbox_compiles_as_a_root_sheet_object():
+    from qlix.dsl.compiler import compile_spec
+    from qlix.dsl.spec import parse_spec
+
+    compiled = compile_spec(parse_spec(_listbox_spec()))
+    sheet = compiled["sheets"][0]
+    assert sheet["properties"]["cells"][0]["type"] == "listbox"
+    child = sheet["children"][0]
+    assert child["properties"]["qInfo"]["qType"] == "listbox"
+    assert child["properties"]["visualization"] == "listbox"
+    definition = child["properties"]["qListObjectDef"]
+    assert definition["qLibraryId"] == "lb__dim__region"
+    assert definition["qDef"]["qFieldDefs"] == ["Region"]
+    assert definition["qDef"]["qSortCriterias"][0]["qSortByState"] == 1
+    # A listbox carries its own cell, unlike a filter pane's nested children.
+    assert "children" not in child
+
+
+def test_listbox_carries_search_and_listbox_options():
+    from qlix.dsl.compiler import compile_spec
+    from qlix.dsl.spec import parse_spec
+
+    spec = _listbox_spec(
+        search_enabled=True,
+        listbox_options={"region": {"frequency": "count", "layout": "grid"}},
+    )
+    child = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"]
+    assert child["searchEnabled"] is True
+    assert child["layoutOptions"] == {"dataLayout": "grid"}
+    definition = child["qListObjectDef"]
+    assert definition["frequencyEnabled"] is True
+    assert definition["qFrequencyMode"] == "V"
+
+
+def test_listbox_rejects_extra_dimensions_and_measures():
+    from qlix.dsl.spec import ArityError, parse_spec
+
+    with pytest.raises(ArityError, match="exactly 1 dimension"):
+        parse_spec(_listbox_spec(dimension=None, dimensions=["region", "unit"]))
+    with pytest.raises(ArityError, match="does not accept measures"):
+        parse_spec(_listbox_spec(measures=["total"]))
+
+
+def test_search_settings_stay_off_non_listbox_objects():
+    from qlix.dsl.spec import ValidationError, parse_spec
+
+    spec = _listbox_spec()
+    spec["sheets"]["main"]["objects"]["lb"] = {
+        "type": "table",
+        "dimension": "region",
+        "measure": "total",
+        "position": [0, 0, 6, 6],
+        "search_enabled": True,
+    }
+    with pytest.raises(ValidationError, match="search_enabled"):
+        parse_spec(spec)

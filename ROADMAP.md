@@ -78,6 +78,22 @@ cutover is complete; its reload and browser acceptance work is separate.
 
 See the [SSO read design](docs/sso-app-commands.md) for boundaries and tests.
 
+## Adopting an app qlix did not create (proposed)
+
+Adopting an existing production app is blocked by object identity, not by chart
+types. Both decisions and their open questions are in
+[adoption decisions](docs/adoption-decisions.md).
+
+| Milestone | Outcome | Acceptance |
+| --- | --- | --- |
+| QLX-12 Library references (implemented offline) | A spec entry names an existing master by `library_id` plus a declared mirror of its definition; referencing objects compile with that ID and the master is never written. | Done: compile omits the master and emits the declared ID, a drifted or missing mirror is a plan conflict in `referenceConflicts`, and the baseline lists references separately with tampering refused. Remaining: per-object property reconciliation and a live rehearsal. |
+| QLX-14 Scaffold adoption mode (partially delivered) | Extend `app scaffold` (branch `review/040-onboarding-followup`) with `--adopt`: pin live IDs, reference existing library items with mirrors, inline non-library members, declare unsupported objects unmanaged. | Delivered in this branch as `app scaffold-sheet` (pins sheet IDs, declares cells unmanaged; Koios 42/42 sheets adopt read-only with a no-op plan). Remaining: object-level conversion with pinned IDs, `library_id` mirrors and inline members, reconciled with `app scaffold`. [Plan](docs/scaffold-reconciliation.md). |
+| QLX-13 Unmanaged declarations (implemented) | A sheet declares objects it does not manage, by ID and type, without expressing their properties. | Done: compile emits nothing, adopt preserves live cells in live order and requires every declaration to exist, a nested child follows its parent, and an undeclared live child still conflicts. Live read-only evidence on sheet `nhFXTP`: adopt `adoptable`, plan `no_changes_observed`. Remaining: write rehearsal, export-generated entries. |
+
+Neither implies arbitrary JSON-to-DSL conversion, and extension objects stay
+out of the compiler; the [non-goal](docs/adoption-decisions.md#non-goal-extension-objects-as-opaque-json)
+records why.
+
 ## Parallel and conditional
 
 - **Offline QVD impact:** direct downstream candidates from unambiguous groups

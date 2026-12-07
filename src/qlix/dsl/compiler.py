@@ -144,7 +144,12 @@ def _label_expression_property(key: str, expression: str | None) -> dict[str, st
 
 
 def _string_expression(expression: str | None, fallback: str) -> str | dict[str, Any]:
-    """Compile a literal or Qlik string expression for a visualization text property."""
+    """Compile a literal or Qlik string expression for a visualization text property.
+
+    The expression is emitted exactly as declared: Qlik apps differ on whether the
+    stored ``qExpr`` keeps a leading ``=`` (a qlix-created object keeps it, a
+    hand-built one usually does not), so an adopted object declares the live form.
+    """
     if expression is None:
         return fallback
     return {"qStringExpression": {"qExpr": expression}}
@@ -243,15 +248,18 @@ def _dimension_sort_criteria(spec: DimensionSpec) -> list[dict[str, Any]]:
                 "qExpression": {},
             }
         ]
-    # default "expression" mode: Qlik auto-sort driven by sort_direction.
-    return [
-        {
-            "qSortByNumeric": direction,
-            "qSortByAscii": direction,
-            "qSortByLoadOrder": 1,
-            "qExpression": {},
-        }
-    ]
+    # Default auto-sort. Qlik's own objects write numeric plus load order for the
+    # ascending case and rely on its built-in text fallback, so an explicit ascending
+    # qSortByAscii only made adopted dimensions differ from the live definition. A
+    # declared descending order still needs it, otherwise text sorts stay ascending.
+    criterion: dict[str, Any] = {
+        "qSortByNumeric": direction,
+        "qSortByLoadOrder": 1,
+        "qExpression": {},
+    }
+    if direction < 0:
+        criterion["qSortByAscii"] = direction
+    return [criterion]
 
 
 def _apply_axis_range(axis: dict[str, Any], minimum: float | None, maximum: float | None) -> None:
@@ -341,6 +349,9 @@ class _ObjectContext:
     sheet_cells: list[dict[str, Any]]
     sheet_id: str
     sheet_spec: SheetSpec
+    sheet_ids: dict[str, str]
+    object_ids: dict[tuple[str, str], str]
+    sheet_key: str
 
 
 _FIELD_SELECTION_ACTIONS = {
@@ -396,10 +407,11 @@ def _button_action(action: Any) -> dict[str, Any]:
 
 
 def _button_navigation(
-    app: str, navigation: SheetNavigationSpec | RelativeSheetNavigationSpec | None
+    sheet_ids: dict[str, str],
+    navigation: SheetNavigationSpec | RelativeSheetNavigationSpec | None,
 ) -> dict[str, str]:
     if isinstance(navigation, SheetNavigationSpec):
-        return {"action": "goToSheet", "sheet": f"{app}__sheet__{navigation.sheet}", "chartId": ""}
+        return {"action": "goToSheet", "sheet": sheet_ids[navigation.sheet], "chartId": ""}
     if navigation is None:
         return {"action": "none"}
     return {
@@ -436,7 +448,7 @@ def _compile_button_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[st
             for idx, action in enumerate(obj_spec.button_actions or [])
         ],
         "runtimeExpressionEvaluation": False,
-        "navigation": _button_navigation(ctx.app, obj_spec.navigation),
+        "navigation": _button_navigation(ctx.sheet_ids, obj_spec.navigation),
         "style": {"label": obj_spec.button_label, "showLabel": True},
     }
     return child_props
@@ -928,7 +940,7 @@ def _compile_gauge_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
                 {
                     "qLibraryId": ctx.meas_id_map[meas_key],
                     "qDef": {
-                        "qLabel": m_spec.label,
+                        **_measure_label(m_spec),
                         **_label_expression_property("qLabelExpression", m_spec.label_expression),
                         "qDef": ctx.measure_expression_map[meas_key],
                         "qGrouping": "N",
@@ -1001,7 +1013,7 @@ def _compile_kpi_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str, 
         **(
             {
                 "useLink": True,
-                "sheetLink": f"{ctx.app}__sheet__{obj_spec.kpi_link_sheet}",
+                "sheetLink": ctx.sheet_ids[obj_spec.kpi_link_sheet],
                 **(
                     {"openUrlInNewTab": obj_spec.kpi_link_new_tab}
                     if obj_spec.kpi_link_new_tab is not None
@@ -1018,7 +1030,7 @@ def _compile_kpi_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str, 
                 {
                     "qLibraryId": ctx.meas_id_map[meas_key],
                     "qDef": {
-                        "qLabel": m_spec.label,
+                        **_measure_label(m_spec),
                         **_label_expression_property("qLabelExpression", m_spec.label_expression),
                         "qDef": ctx.measure_expression_map[meas_key],
                         "qGrouping": "N",
@@ -1115,7 +1127,7 @@ def _compile_container_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict
             }
             for tab in tabs
         ],
-        "defaultTab": f"{ctx.sheet_id}__obj__{obj_spec.default_tab or tabs[0].object}",
+        "defaultTab": ctx.object_ids[(ctx.sheet_key, obj_spec.default_tab or tabs[0].object)],
     }
 
 
@@ -1311,7 +1323,7 @@ def _compile_bullet_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[st
                     "qActiveField": 0,
                     "autoSort": True,
                     "cId": _cid(f"{ctx.obj_id}:dim:{index}"),
-                    "othersLabel": "Autres",
+                    **_others_label_property(obj_spec),
                 },
             }
         )
@@ -1387,7 +1399,7 @@ def _compile_waterfall_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict
             {
                 "qLibraryId": ctx.meas_id_map[meas_key],
                 "qDef": {
-                    "qLabel": m_spec.label,
+                    **_measure_label(m_spec),
                     **_label_expression_property("qLabelExpression", m_spec.label_expression),
                     "qDef": ctx.measure_expression_map[meas_key],
                     "qGrouping": "N",
@@ -1624,7 +1636,7 @@ def _compile_axis_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str,
                 "qActiveField": 0,
                 "autoSort": True,
                 "cId": _cid(f"{ctx.obj_id}:dim:{idx}"),
-                "othersLabel": "Autres",
+                **_others_label_property(obj_spec),
             },
         }
         if obj_spec.show_all_values:
@@ -1641,7 +1653,7 @@ def _compile_axis_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str,
             {
                 "qLibraryId": ctx.meas_id_map[m_key],
                 "qDef": {
-                    "qLabel": m_spec.label,
+                    **_measure_label(m_spec),
                     **_label_expression_property("qLabelExpression", m_spec.label_expression),
                     "qDef": ctx.measure_expression_map[m_key],
                     "qGrouping": "N",
@@ -1794,7 +1806,7 @@ def _compile_combo_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
             "qActiveField": 0,
             "autoSort": True,
             "cId": _cid(f"{ctx.obj_id}:dim:0"),
-            "othersLabel": "Autres",
+            **_others_label_property(obj_spec),
         },
     }
     if obj_spec.show_all_values:
@@ -1807,7 +1819,7 @@ def _compile_combo_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
             {
                 "qLibraryId": ctx.meas_id_map[series.measure],
                 "qDef": {
-                    "qLabel": m_spec.label,
+                    **_measure_label(m_spec),
                     **_label_expression_property("qLabelExpression", m_spec.label_expression),
                     "qDef": ctx.measure_expression_map[series.measure],
                     "qGrouping": "N",
@@ -1887,9 +1899,15 @@ def _compile_pivot_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
                 "qSortCriterias": _dimension_sort_criteria(d_spec),
                 "qNumberPresentations": [],
                 "qActiveField": 0,
-                "autoSort": True,
+                "autoSort": _auto_sort(obj_spec, d_key),
                 "cId": d_cid,
-                "othersLabel": "Autres",
+                # Qlik writes this label only where the author set one; emitting a
+                # default made an adopted pivot differ on a cosmetic key.
+                **(
+                    {"othersLabel": obj_spec.others_label}
+                    if obj_spec.others_label is not None
+                    else {}
+                ),
             },
         }
         if obj_spec.show_all_values:
@@ -1898,6 +1916,24 @@ def _compile_pivot_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
 
     _sort_dimension_by_measure(dim_objs[0], obj_spec, ctx.measure_expression_map)
 
+    if (
+        obj_spec.type == "pivot"
+        and obj_spec.pivot is not None
+        and obj_spec.pivot.sort_by_first_measure is not None
+        and obj_spec.resolved_measures()
+    ):
+        # Qlik stores a measure sort on the first pivot dimension as an expression
+        # criterion; nothing else about the dimension changes.
+        first_measure = obj_spec.resolved_measures()[0]
+        direction = -1 if obj_spec.pivot.sort_by_first_measure == "desc" else 1
+        dim_objs[0]["qDef"]["qSortCriterias"] = [
+            {
+                "qExpression": {"qv": ctx.measure_expression_map[first_measure]},
+                "qSortByExpression": direction,
+                "qSortByLoadOrder": 1,
+            }
+        ]
+
     meas_objs = []
     for idx, m_key in enumerate(obj_spec.resolved_measures()):
         m_spec = ctx.spec_copy.measures[m_key]
@@ -1905,7 +1941,7 @@ def _compile_pivot_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
         measure_obj: dict[str, Any] = {
             "qLibraryId": ctx.meas_id_map[m_key],
             "qDef": {
-                "qLabel": m_spec.label,
+                **_measure_label(m_spec),
                 **_label_expression_property("qLabelExpression", m_spec.label_expression),
                 "qDef": ctx.measure_expression_map[m_key],
                 "qGrouping": "N",
@@ -1926,7 +1962,6 @@ def _compile_pivot_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
             ]
         meas_objs.append(measure_obj)
 
-    col_count = len(dim_objs) + len(meas_objs)
     dimension_order = [
         *(obj_spec.row_dimensions or []),
         *(
@@ -1946,7 +1981,17 @@ def _compile_pivot_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
         # a pivot by the first measure, including one-measure pivots.
         sort_order.append(-1)
     else:
-        sort_order.extend(range(len(dim_objs), col_count))
+        # Qlik lists only dimension positions in a pivot's qInterColumnSortOrder: a
+        # single measure adds none, and a measure sort adds the -1 pseudo-dimension
+        # handled above. Emitting the measure column here made every pivot differ
+        # from the Engine's own object.
+        pass
+    if obj_spec.pivot_sort_criterion:
+        # Declared, not derived: Qlik copies a criterion from the master item it
+        # references, so the same master yields different criteria in another pivot.
+        indexes = {key: index for index, key in enumerate(obj_spec.resolved_dimensions())}
+        for key, criterion in obj_spec.pivot_sort_criterion.items():
+            dim_objs[indexes[key]]["qDef"]["qSortCriterias"] = [_declared_criterion(criterion)]
     child_props: dict[str, Any] = {
         "qInfo": {"qId": ctx.obj_id, "qType": "pivot-table"},
         "qMetaDef": {},
@@ -1955,7 +2000,7 @@ def _compile_pivot_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
         "subtitle": ctx.subtitle,
         "footnote": ctx.footnote,
         "disableNavMenu": False,
-        "showDetails": True,
+        "showDetails": _show_details(obj_spec),
         "visualization": "pivot-table",
         "qHyperCubeDef": {
             "qDimensions": dim_objs,
@@ -1970,7 +2015,8 @@ def _compile_pivot_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
             ),
             **({"qSuppressMissing": True} if obj_spec.suppress_missing else {}),
             **({"qSuppressZero": True} if obj_spec.suppress_zero_values else {}),
-            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 100, "qWidth": col_count}],
+            # Qlik requests a square 50x50 pivot page regardless of column count.
+            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 50, "qWidth": 50}],
         },
     }
     if obj_spec.pivot is not None:
@@ -2065,7 +2111,8 @@ def _apply_native_straight_table(child_props: dict[str, Any], obj_spec: ObjectSp
         "scrolling",
         "multiline",
     ):
-        child_props.pop(name)
+        # A native table does not carry every legacy key; drop what is present.
+        child_props.pop(name, None)
 
 
 def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str, Any]:
@@ -2100,7 +2147,7 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
                 "qSortCriterias": dim_criteria,
                 "qNumberPresentations": [],
                 "qActiveField": 0,
-                "autoSort": True,
+                "autoSort": _auto_sort(obj_spec, d_key),
                 "cId": d_cid,
                 "othersLabel": obj_spec.others_label or "Autres",
             },
@@ -2132,7 +2179,7 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
             {
                 "qLibraryId": ctx.meas_id_map[m_key],
                 "qDef": {
-                    "qLabel": m_spec.label,
+                    **_measure_label(m_spec),
                     **_label_expression_property("qLabelExpression", m_spec.label_expression),
                     "qDef": ctx.measure_expression_map[m_key],
                     "qGrouping": "N",
@@ -2178,14 +2225,13 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
         "qInfo": {"qId": ctx.obj_id, "qType": ctx.vis_type},
         "qMetaDef": {},
         "script": "",
-        "filter": None,
         "search": {"sorting": "auto"},
         "showTitles": ctx.show_titles,
         "title": ctx.title,
         "subtitle": ctx.subtitle,
         "footnote": ctx.footnote,
         "disableNavMenu": False,
-        "showDetails": True,
+        "showDetails": _show_details(obj_spec),
         "showDetailsExpression": False,
         "visualization": ctx.vis_type,
         **(
@@ -2200,9 +2246,15 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
                 if obj_spec.table_totals_position in (None, "none")
                 else obj_spec.table_totals_position
             ),
-            "label": obj_spec.table_totals_label_expression
-            or obj_spec.table_totals_label
-            or "Total",
+            # Qlik keeps the client's locale label when an author sets none, so a
+            # default here made an adopted table differ on a cosmetic key.
+            **(
+                {"label": obj_spec.table_totals_label_expression}
+                if obj_spec.table_totals_label_expression
+                else {"label": obj_spec.table_totals_label}
+                if obj_spec.table_totals_label
+                else {}
+            ),
         },
         "scrolling": {
             "horizontal": (
@@ -2257,7 +2309,8 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
                     "qDynamicScript": [],
                 }
             },
-            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 100, "qWidth": col_count}],
+            # Qlik's own tables carry no fetch window; the client asks for rows.
+            "qInitialDataFetch": [],
         },
     }
     if obj_spec.type == "straight_table":
@@ -2283,7 +2336,7 @@ def _compile_scatter_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[s
                     "qActiveField": 0,
                     "autoSort": True,
                     "cId": d_cid,
-                    "othersLabel": "Autres",
+                    **_others_label_property(obj_spec),
                 },
             }
         )
@@ -2296,7 +2349,7 @@ def _compile_scatter_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[s
             {
                 "qLibraryId": ctx.meas_id_map[m_key],
                 "qDef": {
-                    "qLabel": m_spec.label,
+                    **_measure_label(m_spec),
                     "qDef": ctx.measure_expression_map[m_key],
                     "qGrouping": "N",
                     "autoSort": True,
@@ -2379,6 +2432,60 @@ def _compile_scatter_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[s
 _FREQUENCY_MODES = {"none": "N", "count": "V", "percent": "P"}
 
 
+def _declared_criterion(criterion: Any) -> dict[str, Any]:
+    """Build one verbatim sort criterion from a declared expression or mode."""
+    direction = -1 if criterion.direction == "desc" else 1
+    if criterion.expression is not None:
+        return {
+            "qExpression": {"qv": criterion.expression},
+            "qSortByExpression": direction,
+            "qSortByLoadOrder": 1,
+        }
+    mode = criterion.mode
+    if mode == "load_order":
+        return {"qExpression": {}, "qSortByLoadOrder": 1}
+    keys = {
+        "auto": ("qSortByNumeric", "qSortByAscii"),
+        "numeric": ("qSortByNumeric",),
+        "ascii": ("qSortByAscii",),
+        "frequency": ("qSortByFrequency",),
+    }[mode]
+    criterion_properties: dict[str, Any] = {"qExpression": {}}
+    for name in keys:
+        criterion_properties[name] = direction
+    criterion_properties["qSortByLoadOrder"] = 1
+    return criterion_properties
+
+
+def _measure_label(spec: Any) -> dict[str, Any]:
+    """Emit a measure label only when one is declared.
+
+    Qlik omits ``qLabel`` on a measure whose author set none; emitting an empty one
+    made an adopted object differ.
+    """
+    return {"qLabel": spec.label} if spec.label else {}
+
+
+def _others_label_property(obj_spec: ObjectSpec) -> dict[str, Any]:
+    """Emit the 'others' label only when the specification declares one.
+
+    Qlik writes this key where an author set it and omits it otherwise, so a default
+    here made every adopted dimension differ on a cosmetic key.
+    """
+    label = obj_spec.others_label
+    return {"othersLabel": label} if label is not None else {}
+
+
+def _auto_sort(obj_spec: ObjectSpec, dimension_key: str) -> bool:
+    """Resolve the cube entry's autoSort flag; Qlik's default is true."""
+    return (obj_spec.dimension_auto_sort or {}).get(dimension_key, True)
+
+
+def _show_details(obj_spec: ObjectSpec) -> bool:
+    """Resolve the show-details affordance; qlix's default is true."""
+    return True if obj_spec.show_details is None else obj_spec.show_details
+
+
 def _listbox_option_properties(
     overrides: ListboxOptionsSpec | None,
     search_enabled: bool | None,
@@ -2453,13 +2560,14 @@ def _compile_filter_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[st
         "subtitle": ctx.subtitle,
         "footnote": ctx.footnote,
         "visualization": "filterpane",
-        "version": "1.39.8",
-        "qChildListDef": {"qData": {"title": "/title"}},
+        "version": obj_spec.renderer_version or "1.39.8",
+        # Qlik's own filter pane keeps this empty; the title is already on the object.
+        "qChildListDef": {"qData": {}},
     }
     nested_children = []
     for d_key in obj_spec.resolved_dimensions():
         d_spec = ctx.spec_copy.dimensions[d_key]
-        child_id = f"{ctx.obj_id}__field__{d_key}"
+        child_id = (obj_spec.listbox_ids or {}).get(d_key) or f"{ctx.obj_id}__field__{d_key}"
         d_cid = _cid(f"{child_id}:dim:0")
         # Listboxes sort selected values first, then apply the
         # dimension's declared sort mode.
@@ -2485,10 +2593,11 @@ def _compile_filter_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[st
                     "qFieldLabels": d_spec.q_field_labels,
                     **_label_expression_property("qLabelExpression", d_spec.label_expression),
                     "qSortCriterias": listbox_criteria,
-                    "autoSort": True,
+                    "autoSort": _auto_sort(obj_spec, d_key),
                     "cId": d_cid,
                 },
-                "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 100, "qWidth": 1}],
+                # Qlik's own filter children carry no fetch window: the client asks.
+                "qInitialDataFetch": [],
             },
         }
         nested_children.append({"id": child_id, "properties": listbox_props})
@@ -2501,6 +2610,66 @@ def _compile_filter_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[st
         }
     )
     return child_props
+
+
+def _compile_listbox_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str, Any]:
+    """Compile a standalone listbox bound to one of the sheet's dimensions.
+
+    A live listbox is a root sheet object, not a filter-pane child: it carries its
+    own ``qListObjectDef``, cell, and position. The field definition mirrors the
+    filter pane's child listbox so a generated object and an authored one differ
+    only in what the specification actually controls.
+    """
+    d_key = obj_spec.resolved_dimensions()[0]
+    d_spec = ctx.spec_copy.dimensions[d_key]
+    child_id = ctx.obj_id
+    listbox_criteria = _dimension_sort_criteria(d_spec)
+    # Selected values sort first, then the dimension's declared sort mode.
+    listbox_criteria[0]["qSortByState"] = 1
+    overrides = (obj_spec.listbox_options or {}).get(d_key)
+    return {
+        "qInfo": {"qId": child_id, "qType": "listbox"},
+        "qMetaDef": {},
+        "showTitles": ctx.show_titles,
+        "title": ctx.title,
+        "subtitle": ctx.subtitle,
+        "footnote": ctx.footnote,
+        "visualization": "listbox",
+        **_listbox_option_properties(overrides, obj_spec.search_enabled, obj_spec.wildcard_search),
+        "qListObjectDef": {
+            "qLibraryId": ctx.dim_id_map[d_key],
+            "qShowAlternatives": True,
+            **_listbox_frequency_properties(overrides),
+            "qDef": {
+                "qGrouping": d_spec.grouping,
+                "qFieldDefs": d_spec.q_field_defs,
+                "qFieldLabels": d_spec.q_field_labels,
+                **_label_expression_property("qLabelExpression", d_spec.label_expression),
+                "qSortCriterias": listbox_criteria,
+                "autoSort": _auto_sort(obj_spec, d_key),
+                "cId": _cid(f"{child_id}:dim:0"),
+            },
+            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 100, "qWidth": 1}],
+        },
+    }
+
+
+def _apply_measure_formats(
+    child_props: dict[str, Any], obj_spec: ObjectSpec, spec: FrontendSpec
+) -> None:
+    """Write declared verbatim number formats onto the object's measure entries.
+
+    Index-aligned with ``resolved_measures()``, so it works for every object type
+    without threading the format through each compiler.
+    """
+    entries = (child_props.get("qHyperCubeDef") or {}).get("qMeasures")
+    if not isinstance(entries, list):
+        return
+    for index, meas_key in enumerate(obj_spec.resolved_measures()):
+        declared = spec.measures[meas_key].number_format
+        if declared is None or index >= len(entries):
+            continue
+        entries[index]["qDef"]["qNumFormat"] = declared.emit()
 
 
 def _apply_table_columns(child_props: dict[str, Any], obj_spec: ObjectSpec) -> None:
@@ -2631,6 +2800,146 @@ def _apply_table_columns(child_props: dict[str, Any], obj_spec: ObjectSpec) -> N
         ]
 
 
+def _mirror_meta(spec: Any, master_id: str) -> dict[str, Any]:
+    """Build qMetaDef extras without inventing values for a referenced item.
+
+    An owning master defaults its description to its own ID and its tags to an empty
+    list, which is what qlix writes when it creates one. A *referenced* foreign master
+    has an author-written description or none, so a mirror may only claim what the
+    specification actually declares; otherwise every reference would conflict.
+    """
+    referenced = getattr(spec, "library_id", None) is not None
+    if referenced:
+        meta: dict[str, Any] = {}
+        if spec.description is not None:
+            meta["description"] = spec.description
+        if spec.tags is not None:
+            meta["tags"] = spec.tags
+        return meta
+    return {
+        "description": spec.description if spec.description is not None else master_id,
+        "tags": spec.tags or [],
+    }
+
+
+def _compiled_dimension(dim_id: str, dim_spec: Any) -> dict[str, Any]:
+    """Build one master-dimension payload; the same shape is used for mirror checks."""
+    return {
+        "qInfo": {"qId": dim_id, "qType": "dimension"},
+        "qDim": {
+            "qGrouping": dim_spec.grouping,
+            "qFieldDefs": dim_spec.q_field_defs,
+            "qFieldLabels": dim_spec.q_field_labels,
+            **_master_base_color(dim_spec.color),
+            **_label_expression_property("qLabelExpression", dim_spec.label_expression),
+        },
+        "qMetaDef": {
+            "title": dim_spec.label,
+            **_mirror_meta(dim_spec, dim_id),
+        },
+    }
+
+
+def _compiled_measure(
+    meas_id: str, meas_spec: Any, expression: str, num_format: dict[str, Any]
+) -> dict[str, Any]:
+    """Build one master-measure payload; the same shape is used for mirror checks."""
+    return {
+        "qInfo": {"qId": meas_id, "qType": "measure"},
+        "qMeasure": {
+            **_measure_label(meas_spec),
+            **_label_expression_property("qLabelExpression", meas_spec.label_expression),
+            "qDef": expression,
+            **_master_base_color(meas_spec.color),
+            "qGrouping": "N",
+            "qExpressions": [],
+            "qActiveExpression": 0,
+            "qNumFormat": num_format,
+        },
+        "qMetaDef": {
+            "title": meas_spec.label,
+            **_mirror_meta(meas_spec, meas_id),
+        },
+    }
+
+
+def reference_mirrors(spec: FrontendSpec) -> dict[str, dict[str, dict[str, Any]]]:
+    """Compile the declared mirrors of referenced library items, keyed by kind and ID.
+
+    The mirror is what the spec claims the existing item computes. Planning compares
+    it against the live library item; nothing here is ever emitted or written.
+    """
+    validated = parse_spec(spec.model_dump())
+    expression_map = {
+        key: _measure_expression(m, validated) for key, m in validated.measures.items()
+    }
+    mirrors: dict[str, dict[str, dict[str, Any]]] = {"dimension": {}, "measure": {}}
+    for dim_spec in sorted(validated.dimensions.values(), key=lambda item: item.label):
+        if dim_spec.library_id is None:
+            continue
+        # Skip declared dimensions the compiler would not create for another reason.
+        mirrors["dimension"][dim_spec.library_id] = _compiled_dimension(
+            dim_spec.library_id, dim_spec
+        )
+    for key, meas_spec in sorted(validated.measures.items()):
+        if meas_spec.library_id is None:
+            continue
+        mirrors["measure"][meas_spec.library_id] = _compiled_measure(
+            meas_spec.library_id,
+            meas_spec,
+            expression_map[key],
+            _format_for(meas_spec.format),
+        )
+    return mirrors
+
+
+def _drop_empty_library_ids(sheets: list[dict[str, Any]]) -> None:
+    """Remove ``qLibraryId`` placeholders that mark an inline definition.
+
+    The object compilers always emit a library reference; an inline dimension or
+    measure has none, so the empty placeholder is dropped rather than written.
+    """
+    stack: list[Any] = list(sheets)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("qLibraryId") == "":
+                del node["qLibraryId"]
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+
+
+def _blank_reference_mirrors(
+    sheets: list[dict[str, Any]], dimension_ids: set[str], measure_ids: set[str]
+) -> None:
+    """Drop mirror-derived definitions from entries that reference an existing item.
+
+    A live referencing entry carries only plumbing in ``qDef``: the library ID supplies
+    the expression or field list. Emitting the declared mirror there would make the
+    object claim a definition it does not own.
+    """
+    if not dimension_ids and not measure_ids:
+        return
+    stack: list[Any] = list(sheets)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            reference = node.get("qLibraryId")
+            if isinstance(reference, str) and reference in dimension_ids | measure_ids:
+                definition = node.get("qDef")
+                if isinstance(definition, dict):
+                    if reference in dimension_ids:
+                        definition["qFieldDefs"] = []
+                        definition["qFieldLabels"] = []
+                    else:
+                        definition.pop("qDef", None)
+                    definition.pop("qLabelExpression", None)
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+
+
 def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
     """Compile a validated FrontendSpec into a deterministic Qlik properties payload."""
     # Ensure inputs are not mutated
@@ -2643,76 +2952,66 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
     # 1. Compile master dimensions (sorted deterministically by logical key)
     compiled_dimensions: list[dict[str, Any]] = []
     dim_id_map: dict[str, str] = {}
+    # Referenced library items are never emitted: only owning specs create masters.
+    reference_dim_ids: set[str] = set()
     for dim_key in sorted(spec_copy.dimensions.keys()):
         dim_spec = spec_copy.dimensions[dim_key]
+        if dim_spec.library_id is not None:
+            dim_id_map[dim_key] = dim_spec.library_id
+            reference_dim_ids.add(dim_spec.library_id)
+            continue
+        if dim_spec.inline:
+            # An inline definition lives in the object, not in the app library.
+            dim_id_map[dim_key] = ""
+            continue
         dim_id = f"{app}__dim__{dim_key}"
         dim_id_map[dim_key] = dim_id
-        compiled_dimensions.append(
-            {
-                "qInfo": {"qId": dim_id, "qType": "dimension"},
-                "qDim": {
-                    "qGrouping": dim_spec.grouping,
-                    "qFieldDefs": dim_spec.q_field_defs,
-                    "qFieldLabels": dim_spec.q_field_labels,
-                    **_master_base_color(dim_spec.color),
-                    **_label_expression_property("qLabelExpression", dim_spec.label_expression),
-                },
-                "qMetaDef": {
-                    "title": dim_spec.label,
-                    "description": (
-                        dim_spec.description if dim_spec.description is not None else dim_id
-                    ),
-                    "tags": dim_spec.tags or [],
-                },
-            }
-        )
+        compiled_dimensions.append(_compiled_dimension(dim_id, dim_spec))
 
     # 2. Compile master measures (sorted deterministically by logical key)
     compiled_measures: list[dict[str, Any]] = []
     meas_id_map: dict[str, str] = {}
     meas_format_map: dict[str, dict[str, Any]] = {}
+    reference_meas_ids: set[str] = set()
     for meas_key in sorted(spec_copy.measures.keys()):
         meas_spec = spec_copy.measures[meas_key]
+        num_format = _format_for(meas_spec.format)
+        if meas_spec.number_format is not None:
+            num_format = meas_spec.number_format.emit()
+        meas_format_map[meas_key] = num_format
+        if meas_spec.library_id is not None:
+            meas_id_map[meas_key] = meas_spec.library_id
+            reference_meas_ids.add(meas_spec.library_id)
+            continue
+        if meas_spec.inline:
+            meas_id_map[meas_key] = ""
+            continue
         meas_id = f"{app}__meas__{meas_key}"
         meas_id_map[meas_key] = meas_id
-        num_format = _format_for(meas_spec.format)
-        meas_format_map[meas_key] = num_format
         compiled_measures.append(
-            {
-                "qInfo": {"qId": meas_id, "qType": "measure"},
-                "qMeasure": {
-                    "qLabel": meas_spec.label,
-                    **_label_expression_property("qLabelExpression", meas_spec.label_expression),
-                    "qDef": measure_expression_map[meas_key],
-                    **_master_base_color(meas_spec.color),
-                    "qGrouping": "N",
-                    "qExpressions": [],
-                    "qActiveExpression": 0,
-                    "qNumFormat": num_format,
-                },
-                "qMetaDef": {
-                    "title": meas_spec.label,
-                    "description": (
-                        meas_spec.description if meas_spec.description is not None else meas_id
-                    ),
-                    "tags": meas_spec.tags or [],
-                },
-            }
+            _compiled_measure(meas_id, meas_spec, measure_expression_map[meas_key], num_format)
         )
 
     # 3. Compile sheets and child visualizations
     compiled_sheets: list[dict[str, Any]] = []
     sheets = spec_copy.resolved_sheets()
 
+    sheet_ids = {key: (spec.id or f"{app}__sheet__{key}") for key, spec in sheets}
+    object_ids = {
+        (key, obj_key): (obj_spec.id or f"{sheet_ids[key]}__obj__{obj_key}")
+        for key, spec in sheets
+        for obj_key, obj_spec in spec.resolved_objects()
+    }
+
     for sheet_key, sheet_spec in sheets:
-        sheet_id = f"{app}__sheet__{sheet_key}"
+        sheet_id = sheet_ids[sheet_key]
         grid_cols, grid_rows = sheet_spec.grid[0], sheet_spec.grid[1]
         sheet_cells: list[dict[str, Any]] = []
         sheet_children: list[dict[str, Any]] = []
         container_parents = sheet_spec.container_parents()
 
         for obj_key, obj_spec in sheet_spec.resolved_objects():
-            obj_id = f"{sheet_id}__obj__{obj_key}"
+            obj_id = object_ids[(sheet_key, obj_key)]
 
             # Map chart type to Qlik visualization type
             vis_type = {
@@ -2733,6 +3032,7 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
                 "straight_table": "sn-table",
                 "pivot": "pivot-table",
                 "filter": "filterpane",
+                "listbox": "listbox",
                 "scatter": "scatterplot",
                 "variable_input": "qlik-variable-input",
                 "date_picker": "qlik-date-picker",
@@ -2802,6 +3102,9 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
                 sheet_cells=sheet_cells,
                 sheet_id=sheet_id,
                 sheet_spec=sheet_spec,
+                sheet_ids=sheet_ids,
+                object_ids=object_ids,
+                sheet_key=sheet_key,
             )
             if obj_spec.type == "button":
                 child_props = _compile_button_object(ctx, obj_spec)
@@ -2835,6 +3138,8 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
                 child_props = _compile_scatter_object(ctx, obj_spec)
             elif obj_spec.type == "filter":
                 child_props = _compile_filter_object(ctx, obj_spec)
+            elif obj_spec.type == "listbox":
+                child_props = _compile_listbox_object(ctx, obj_spec)
             elif obj_spec.type == "text":
                 child_props = _compile_text_object(ctx, obj_spec)
             elif obj_spec.type == "container":
@@ -2911,6 +3216,7 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
                     secondary["show"] = obj_spec.secondary_axis_display
             _apply_reference_lines(child_props, obj_spec, obj_id)
             _apply_table_columns(child_props, obj_spec)
+            _apply_measure_formats(child_props, obj_spec, spec_copy)
 
             if spec_copy.selection_policy is not None and sheet_spec.scope_object == obj_key:
                 child_props["subtitle"] = {
@@ -2928,14 +3234,14 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
         for container_key, container in sheet_spec.resolved_objects():
             if container.type not in ("container", "layout_container"):
                 continue
-            container_id = f"{sheet_id}__obj__{container_key}"
+            container_id = object_ids[(sheet_key, container_key)]
             nested: list[dict[str, Any]] = []
             for tab in container.tabs or []:
-                chart = by_id[f"{sheet_id}__obj__{tab.object}"]
+                chart = by_id[object_ids[(sheet_key, tab.object)]]
                 chart["properties"]["containerChildId"] = _cid(f"{container_id}:tab:{tab.object}")
                 nested.append(chart)
             for item in container.layout_items or []:
-                child = by_id[f"{sheet_id}__obj__{item.object}"]
+                child = by_id[object_ids[(sheet_key, item.object)]]
                 child_ref_id = _cid(f"{container_id}:layout:{item.object}")
                 child["properties"]["childRefId"] = child_ref_id
                 nested.append(child)
@@ -2961,7 +3267,7 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
                     }
                 )
             by_id[container_id]["children"] = nested
-        contained_ids = {f"{sheet_id}__obj__{key}" for key in container_parents}
+        contained_ids = {object_ids[(sheet_key, key)] for key in container_parents}
         sheet_children = [child for child in sheet_children if child["id"] not in contained_ids]
 
         sheet_meta: dict[str, Any] = {
@@ -3017,6 +3323,8 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
             }
         )
 
+    _blank_reference_mirrors(compiled_sheets, reference_dim_ids, reference_meas_ids)
+    _drop_empty_library_ids(compiled_sheets)
     return {
         "schemaVersion": "1",
         "app": app,

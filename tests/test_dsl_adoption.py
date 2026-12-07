@@ -1,0 +1,999 @@
+"""Adoption of an app qlix did not create: pinned IDs and library references."""
+
+import pytest
+
+from qlix.dsl.compiler import compile_spec, reference_mirrors
+from qlix.dsl.planner import (
+    ownership_baseline,
+    plan_frontend,
+    preserve_unmanaged_cells,
+    reference_conflicts,
+)
+from qlix.dsl.spec import ValidationError, parse_spec
+
+APP = "koios_hr"
+LIVE_APP = "00000000-0000-0000-0000-000000000001"
+SHEET_ID = "2d1e9f7b-65d7-4ad7-997b-764a52427ae7"
+TABLE_ID = "8d91d5e0-8482-4ccb-92cd-54b8bde7b714"
+DIM_ID = "AwFdxy"
+MEAS_ID = "pGYRJM"
+
+
+def _spec(**object_extra):
+    objects = {
+        "t": {
+            "id": TABLE_ID,
+            "type": "filter",
+            "dimensions": ["region"],
+            "position": [0, 0, 6, 4],
+            **object_extra.pop("table", {}),
+        }
+    }
+    objects.update(object_extra.pop("objects", {}))
+    return {
+        "version": 1,
+        "app": APP,
+        "dimensions": {
+            "region": {"field": "Region", "label": "Region", "library_id": DIM_ID},
+        },
+        "measures": {
+            "total": {
+                "expression": "Sum(Amount)",
+                "label": "Total",
+                "format": "integer",
+                "library_id": MEAS_ID,
+            }
+        },
+        "sheets": {"main": {"title": "Main", "grid": [24, 12], "objects": objects}},
+    }
+
+
+def _with_pinned_sheet(spec, sheet_id=SHEET_ID):
+    spec["sheets"]["main"]["id"] = sheet_id
+    return spec
+
+
+def _live_library(dim_fields=("Region",)):
+    """A hand-written foreign master, not a copy of what qlix would emit.
+
+    It carries the author-written description and no tags, which is how a master built
+    in the Qlik client looks: the mirror must not depend on qlix's own defaults.
+    """
+    return {
+        "appId": LIVE_APP,
+        "masterLibraryComplete": True,
+        "masters": {
+            DIM_ID: {
+                "id": DIM_ID,
+                "type": "dimension",
+                "properties": {
+                    "qInfo": {"qId": DIM_ID, "qType": "dimension"},
+                    "qDim": {
+                        "qGrouping": "N",
+                        "qFieldDefs": list(dim_fields),
+                        "qFieldLabels": ["Region"],
+                    },
+                    "qMetaDef": {"title": "Region", "description": ""},
+                },
+            },
+            MEAS_ID: {
+                "id": MEAS_ID,
+                "type": "measure",
+                "properties": {
+                    "qInfo": {"qId": MEAS_ID, "qType": "measure"},
+                    "qMeasure": {
+                        "qLabel": "Total",
+                        "qDef": "Sum(Amount)",
+                        "qGrouping": "N",
+                        "qExpressions": [],
+                        "qActiveExpression": 0,
+                        "qNumFormat": {
+                            "qType": "F",
+                            "qnDec": 0,
+                            "qUseThou": 0,
+                            "qFmt": "# ##0",
+                            "qDec": ",",
+                            "qThou": " ",
+                        },
+                    },
+                    "qMetaDef": {"title": "Total", "description": ""},
+                },
+            },
+        },
+    }
+
+
+def test_pinned_ids_compile_for_sheets_objects_and_cells():
+    compiled = compile_spec(parse_spec(_with_pinned_sheet(_spec())))
+    sheet = compiled["sheets"][0]
+    assert sheet["id"] == SHEET_ID
+    assert sheet["children"][0]["id"] == TABLE_ID
+    assert sheet["properties"]["cells"][0]["name"] == TABLE_ID
+
+
+def test_unpinned_objects_keep_derived_ids_next_to_pinned_ones():
+    spec = _with_pinned_sheet(
+        _spec(objects={"k": {"type": "kpi", "measure": "total", "position": [6, 0, 6, 4]}})
+    )
+    compiled = compile_spec(parse_spec(spec))
+    ids = [child["id"] for child in compiled["sheets"][0]["children"]]
+    assert TABLE_ID in ids
+    assert f"{SHEET_ID}__obj__k" in ids
+
+
+def test_duplicate_pinned_id_is_refused():
+    spec = _spec(objects={"k": {"id": TABLE_ID, "type": "kpi", "measure": "total"}})
+    spec["sheets"]["main"]["objects"]["k"]["position"] = [6, 0, 6, 4]
+    with pytest.raises(ValidationError, match="declared twice"):
+        parse_spec(_with_pinned_sheet(spec))
+
+
+def test_malformed_pinned_ids_are_refused():
+    # The accepted ID shapes exclude '_', so a reserved-looking ID is simply invalid.
+    for bad in ("main__sheet__x", "not an id", "ab"):
+        spec = _with_pinned_sheet(_spec(), sheet_id=bad)
+        with pytest.raises(ValidationError, match="Qlik object and library IDs"):
+            parse_spec(spec)
+
+
+def test_referenced_masters_are_never_emitted():
+    compiled = compile_spec(parse_spec(_with_pinned_sheet(_spec())))
+    assert compiled["masterDimensions"] == []
+    assert compiled["masterMeasures"] == []
+    filter_object = compiled["sheets"][0]["children"][0]
+    assert filter_object["properties"]["qInfo"]["qType"] == "filterpane"
+    listbox = filter_object["children"][0]["properties"]
+    assert listbox["qInfo"]["qType"] == "listbox"
+    assert listbox["qListObjectDef"]["qLibraryId"] == DIM_ID
+    assert listbox["qListObjectDef"]["qDef"]["qFieldDefs"] == []
+
+
+def test_referenced_measure_carries_no_inline_expression():
+    spec = _with_pinned_sheet(
+        _spec(objects={"k": {"type": "kpi", "measure": "total", "position": [6, 0, 6, 4]}})
+    )
+    compiled = compile_spec(parse_spec(spec))
+    kpi = next(
+        child
+        for child in compiled["sheets"][0]["children"]
+        if child["properties"]["qInfo"]["qType"] == "kpi"
+    )
+    measure = kpi["properties"]["qHyperCubeDef"]["qMeasures"][0]
+    assert measure["qLibraryId"] == MEAS_ID
+    assert "qDef" not in measure["qDef"]
+
+
+def test_mirrors_describe_what_the_spec_claims():
+    mirrors = reference_mirrors(parse_spec(_with_pinned_sheet(_spec())))
+    assert mirrors["dimension"][DIM_ID]["qDim"]["qFieldDefs"] == ["Region"]
+    assert mirrors["measure"][MEAS_ID]["qMeasure"]["qDef"] == "Sum(Amount)"
+
+
+def test_matching_mirror_reports_no_conflict():
+    spec = parse_spec(_with_pinned_sheet(_spec()))
+    assert reference_conflicts(spec, _live_library()) == []
+
+
+def test_drifted_mirror_is_a_conflict():
+    spec = parse_spec(_with_pinned_sheet(_spec()))
+    conflicts = reference_conflicts(spec, _live_library(dim_fields=["Other"]))
+    assert [(item["id"], item["kind"]) for item in conflicts] == [(DIM_ID, "dimension")]
+    assert "differs" in conflicts[0]["reason"]
+
+
+def test_missing_reference_and_kind_mismatch_are_conflicts():
+    spec = parse_spec(_with_pinned_sheet(_spec()))
+    library = _live_library()
+    del library["masters"][MEAS_ID]
+    library["masters"][DIM_ID]["type"] = "measure"
+    reasons = {item["id"]: item["reason"] for item in reference_conflicts(spec, library)}
+    assert "missing from the live library" in reasons[MEAS_ID]
+    assert "declared as" in reasons[DIM_ID]
+
+
+def test_incomplete_library_cannot_establish_a_missing_reference():
+    spec = parse_spec(_with_pinned_sheet(_spec()))
+    library = _live_library()
+    library["masterLibraryComplete"] = False
+    with pytest.raises(Exception, match="complete enumeration"):
+        reference_conflicts(spec, library)
+
+
+def test_baseline_records_references_without_owning_them():
+    spec = parse_spec(_with_pinned_sheet(_spec()))
+    baseline = ownership_baseline(spec, LIVE_APP)
+    assert baseline["references"] == [
+        {"id": DIM_ID, "kind": "dimension"},
+        {"id": MEAS_ID, "kind": "measure"},
+    ]
+    compiled = compile_spec(spec)
+    owned = {
+        item["qInfo"]["qId"]
+        for item in [*compiled["masterDimensions"], *compiled["masterMeasures"]]
+    }
+    assert DIM_ID not in owned and MEAS_ID not in owned
+
+
+def test_plan_reports_reference_conflicts_and_blocks_review():
+    spec = parse_spec(_with_pinned_sheet(_spec()))
+    snapshot = {
+        "appId": LIVE_APP,
+        "sheets": [
+            {
+                "id": SHEET_ID,
+                "properties": {
+                    "qInfo": {"qId": SHEET_ID, "qType": "sheet"},
+                    "qMetaDef": {"title": "Main"},
+                    "cells": [{"name": TABLE_ID, "type": "filterpane"}],
+                },
+                "visualizations": [
+                    {
+                        "id": TABLE_ID,
+                        "properties": {
+                            "qInfo": {"qId": TABLE_ID, "qType": "filterpane"},
+                            "qMetaDef": {},
+                            "visualization": "filterpane",
+                        },
+                        "children": [],
+                    }
+                ],
+            }
+        ],
+        "objects": [],
+        "libraryObjects": [],
+    }
+    plan = plan_frontend(
+        spec,
+        snapshot,
+        app_id=LIVE_APP,
+        library_snapshot=_live_library(dim_fields=["Other"]),
+    )
+    assert plan["status"] == "conflicts"
+    assert [item["id"] for item in plan["referenceConflicts"]] == [DIM_ID]
+
+
+SHEET = "nhFXTP"
+NOTE = "nqrYYk"
+FILTER = "JpPQm"
+NESTED = "a7cbb6ba-2546-4605-a095-086eaa098aa2"
+PIVOT = "LJsnQp"
+
+
+def _sheet_spec(unmanaged=(("JpPQm", "filterpane"), ("LJsnQp", "pivot-table")), note="sum(Amount)"):
+    return {
+        "version": 1,
+        "app": APP,
+        "dimensions": {},
+        "measures": {},
+        "sheets": {
+            "budget": {
+                "id": SHEET,
+                "title": "Budget",
+                "grid": [24, 23],
+                "objects": {
+                    "note": {
+                        "id": NOTE,
+                        "type": "text",
+                        "markdown": note,
+                        "position": [14, 10, 10, 6],
+                    }
+                },
+                "unmanaged": [{"id": i, "type": t} for i, t in unmanaged],
+            }
+        },
+    }
+
+
+def _live_sheet_state(note_markdown="sum(Amount)"):
+    def cell(name, kind, col, row, colspan, rowspan):
+        return {
+            "name": name,
+            "type": kind,
+            "col": col,
+            "row": row,
+            "colspan": colspan,
+            "rowspan": rowspan,
+            "bounds": {"x": 0, "y": 0, "width": 100, "height": 100},
+        }
+
+    def object_properties(object_id, kind):
+        return {"qInfo": {"qId": object_id, "qType": kind}, "qMetaDef": {}}
+
+    return {
+        "objects": {
+            SHEET: {
+                "qInfo": {"qId": SHEET, "qType": "sheet"},
+                "qMetaDef": {"title": "Budget", "description": ""},
+                "columns": 24,
+                "rows": 23,
+                "cells": [
+                    cell(FILTER, "filterpane", 0, 0, 12, 1),
+                    cell(PIVOT, "pivot-table", 0, 16, 24, 7),
+                    {
+                        "name": NOTE,
+                        "type": "text-image",
+                        "col": 14,
+                        "row": 10,
+                        "colspan": 10,
+                        "rowspan": 6,
+                        "bounds": {
+                            "x": 14 / 24 * 100,
+                            "y": 10 / 23 * 100,
+                            "width": 10 / 24 * 100,
+                            "height": 6 / 23 * 100,
+                        },
+                    },
+                ],
+                "qChildListDef": {"qData": {"title": "/title"}},
+            },
+            NOTE: {
+                **object_properties(NOTE, "text-image"),
+                "showTitles": False,
+                "title": "",
+                "subtitle": "",
+                "footnote": "",
+                "visualization": "text-image",
+                "markdown": note_markdown,
+            },
+            FILTER: {**object_properties(FILTER, "filterpane"), "visualization": "filterpane"},
+            NESTED: {**object_properties(NESTED, "listbox"), "visualization": "listbox"},
+            PIVOT: {**object_properties(PIVOT, "pivot-table"), "visualization": "pivot-table"},
+        },
+        "masters": {},
+    }
+
+
+def _snapshot_for(state, app=LIVE_APP):
+    sheet_properties = state["objects"][SHEET]
+    return {
+        "appId": app,
+        "sheets": [
+            {
+                "id": SHEET,
+                "properties": sheet_properties,
+                "visualizations": [
+                    {
+                        "id": FILTER,
+                        "properties": {
+                            **state["objects"][FILTER],
+                            "qMetaDef": {},
+                        },
+                        "children": [
+                            {
+                                "id": NESTED,
+                                "properties": {**state["objects"][NESTED], "qMetaDef": {}},
+                                "children": [],
+                            }
+                        ],
+                    },
+                    {
+                        "id": PIVOT,
+                        "properties": {**state["objects"][PIVOT], "qMetaDef": {}},
+                        "children": [],
+                    },
+                    {
+                        "id": NOTE,
+                        "properties": {**state["objects"][NOTE], "qMetaDef": {}},
+                        "children": [],
+                    },
+                ],
+            }
+        ],
+        "objects": [],
+        "libraryObjects": [],
+    }
+
+
+def test_preserved_cells_keep_live_order():
+    spec = parse_spec(_sheet_spec())
+    compiled = compile_spec(spec)["sheets"][0]["properties"]
+    live = _live_sheet_state()["objects"][SHEET]
+    preserved = preserve_unmanaged_cells(compiled, live, {FILTER, PIVOT})
+    assert [cell["name"] for cell in preserved["cells"]] == [FILTER, PIVOT, NOTE]
+
+
+def _plan_with_unmanaged(unmanaged):
+    from qlix.dsl.planner import _plan_entities, _snapshot_index, _target_index
+
+    spec = parse_spec(_sheet_spec())
+    snapshot = _snapshot_for(_live_sheet_state())
+    actual, complete = _snapshot_index(snapshot, None, LIVE_APP)
+    desired = _target_index(compile_spec(spec))
+    observed = ownership_baseline(spec, LIVE_APP, matched_adoption_properties(spec))[
+        "observedProperties"
+    ]
+    previous = {key: {**entity, "properties": observed[key]} for key, entity in desired.items()}
+    from qlix.dsl.planner import _apply_unmanaged_cells, unmanaged_sheet_ids
+
+    # Mirror the real entry point: declared-unmanaged cells are preserved in `desired`
+    # before entities are planned.
+    _apply_unmanaged_cells(desired, actual, unmanaged_sheet_ids(spec))
+    entities = _plan_entities(desired, previous, actual, complete, unmanaged)
+    return {item["kind"]: item for item in entities}
+
+
+def test_declared_unmanaged_children_do_not_conflict():
+    # Only the two cells are declared; the filter pane's nested listbox is implied.
+    spec = parse_spec(_sheet_spec())
+    plan = plan_frontend(
+        spec,
+        _snapshot_for(_live_sheet_state()),
+        app_id=LIVE_APP,
+        baseline=_adopted_baseline(spec),
+    )
+    sheet = next(item for item in plan["entities"] if item["kind"] == "sheet")
+    assert sheet["action"] == "noop"
+    assert sheet.get("unmanagedChildren") is None
+    assert plan["status"] == "reviewable"
+
+
+def test_nested_child_of_an_unmanaged_parent_is_implied():
+    from qlix.dsl.planner import _snapshot_index, _unmanaged_closure
+
+    actual, _ = _snapshot_index(_snapshot_for(_live_sheet_state()), None, LIVE_APP)
+    # The nested listbox is not declared, only its parent filter pane is.
+    assert NESTED not in {FILTER, PIVOT}
+    assert NESTED in _unmanaged_closure(actual, {FILTER})
+
+
+def test_undeclared_live_child_still_conflicts():
+    # Adopt with both cells declared, then plan a spec that forgets PIVOT: the live
+    # object is no longer accounted for and must conflict.
+    adopted = _adopted_baseline(parse_spec(_sheet_spec()))
+    spec = parse_spec(_sheet_spec(unmanaged=(("JpPQm", "filterpane"),)))
+    snapshot = _snapshot_for(_live_sheet_state())
+    plan = plan_frontend(spec, snapshot, app_id=LIVE_APP, baseline=adopted)
+    sheet = next(item for item in plan["entities"] if item["kind"] == "sheet")
+    assert sheet["action"] == "conflict"
+    assert sheet["unmanagedChildren"] == [PIVOT]
+
+
+def _adopted_baseline(spec):
+    """A baseline as adoption would write it, for the given spec."""
+    return ownership_baseline(spec, LIVE_APP, matched_adoption_properties(spec))
+
+
+def matched_adoption_properties(spec):
+    """Live properties for the declared IDs, as adoption matched them."""
+    live = _live_sheet_state()["objects"]
+    declared = compile_spec(spec)
+    ids = {sheet["id"] for sheet in declared["sheets"]} | {
+        child["id"] for sheet in declared["sheets"] for child in sheet["children"]
+    }
+    return {key: live[key] for key in ids}
+
+
+def test_adoption_records_preserved_cells_in_the_baseline():
+    spec = parse_spec(_sheet_spec())
+    baseline = ownership_baseline(spec, LIVE_APP, matched_adoption_properties(spec))
+    assert [cell["name"] for cell in baseline["observedProperties"][SHEET]["cells"]] == [
+        FILTER,
+        PIVOT,
+        NOTE,
+    ]
+
+
+def test_unmanaged_report_marks_a_missing_declaration():
+    from qlix.app_adopt import _unmanaged_report
+
+    spec = parse_spec(_sheet_spec(unmanaged=(("JpPQm", "filterpane"), ("nope", None))))
+    report = {row["id"]: row["status"] for row in _unmanaged_report(spec, _live_sheet_state())}
+    assert report["JpPQm"] == "present"
+    assert report["nope"] == "missing"
+
+
+def test_unmanaged_ids_must_be_unique_and_disjoint():
+    spec = _sheet_spec(unmanaged=(("JpPQm", None), ("JpPQm", None)))
+    with pytest.raises(ValidationError, match="declared twice"):
+        parse_spec(spec)
+    spec = _sheet_spec(unmanaged=((NOTE, None),))
+    with pytest.raises(ValidationError, match="both declared and unmanaged"):
+        parse_spec(spec)
+
+
+def test_inline_members_create_no_masters_and_no_library_id():
+    spec = parse_spec(
+        {
+            "version": 1,
+            "app": APP,
+            "dimensions": {
+                "kind": {
+                    "expression": "=Wage_Type_$(n.Lang)",
+                    "label": "Pay type",
+                    "inline": True,
+                    "field_dependencies": [],
+                },
+                "period": {"field": "YearMonth", "label": "Month"},
+            },
+            "measures": {
+                "amount": {
+                    "expression": "Sum(Amount)",
+                    "label": "Amount",
+                    "format": "decimal",
+                    "inline": True,
+                }
+            },
+            "sheets": {
+                "main": {
+                    "title": "Main",
+                    "grid": [24, 12],
+                    "objects": {
+                        "p": {
+                            "type": "pivot",
+                            "row_dimensions": ["kind"],
+                            "column_dimensions": ["period"],
+                            "measure": "amount",
+                            "position": [0, 0, 12, 6],
+                        }
+                    },
+                }
+            },
+        }
+    )
+    compiled = compile_spec(spec)
+    # Only the inline members are masterless; `period` is an ordinary owning spec.
+    assert [item["qInfo"]["qId"] for item in compiled["masterDimensions"]] == [
+        f"{APP}__dim__period"
+    ]
+    assert compiled["masterMeasures"] == []
+    cube = compiled["sheets"][0]["children"][0]["properties"]["qHyperCubeDef"]
+    inline_dimension, owning_dimension = cube["qDimensions"]
+    assert "qLibraryId" not in inline_dimension
+    assert owning_dimension["qLibraryId"] == f"{APP}__dim__period"
+    assert "qLibraryId" not in cube["qMeasures"][0]
+    assert cube["qMeasures"][0]["qDef"]["qDef"] == "Sum(Amount)"
+
+
+def test_inline_and_library_id_are_mutually_exclusive():
+    spec = _spec()
+    spec["dimensions"]["region"]["inline"] = True
+    with pytest.raises(ValidationError, match="not both"):
+        parse_spec(spec)
+
+
+def test_dimension_only_table_compiles():
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": {"d": {"field": "DNI", "label": "DNI"}},
+        "measures": {},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "rows": {"type": "table", "dimension": "d", "position": [0, 0, 24, 12]}
+                },
+            }
+        },
+    }
+    cube = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"]["qHyperCubeDef"]
+    assert len(cube["qDimensions"]) == 1
+    assert cube["qMeasures"] == []
+    assert cube["qInterColumnSortOrder"] == [0]
+
+
+def test_pivot_matches_qlik_sort_order_and_page_size():
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": {
+            "a": {"field": "A", "label": "A"},
+            "b": {"field": "B", "label": "B"},
+            "c": {"field": "C", "label": "C"},
+        },
+        "measures": {"m": {"expression": "Sum(X)", "label": "M", "format": "decimal"}},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "p": {
+                        "type": "pivot",
+                        "row_dimensions": ["a"],
+                        "column_dimensions": ["b", "c"],
+                        "measure": "m",
+                        "position": [0, 0, 24, 12],
+                    }
+                },
+            }
+        },
+    }
+    cube = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"]["qHyperCubeDef"]
+    assert cube["qInterColumnSortOrder"] == [0, 1, 2]
+    assert cube["qInitialDataFetch"] == [{"qTop": 0, "qLeft": 0, "qHeight": 50, "qWidth": 50}]
+
+
+def test_pivot_measure_sort_writes_an_expression_criterion():
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": {
+            "a": {"field": "A", "label": "A"},
+            "b": {"field": "B", "label": "B"},
+        },
+        "measures": {"m": {"expression": "Sum(X)", "label": "M", "format": "decimal"}},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "p": {
+                        "type": "pivot",
+                        "row_dimensions": ["a", "b"],
+                        "measure": "m",
+                        "pivot": {
+                            "sort_by_first_measure": "desc",
+                            "total_dimensions": ["a"],
+                        },
+                        "position": [0, 0, 24, 12],
+                    }
+                },
+            }
+        },
+    }
+    cube = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"]["qHyperCubeDef"]
+    criterion = cube["qDimensions"][0]["qDef"]["qSortCriterias"][0]
+    assert criterion == {
+        "qExpression": {"qv": "Sum(X)"},
+        "qSortByExpression": -1,
+        "qSortByLoadOrder": 1,
+    }
+
+
+def _pivot_spec(criterion):
+    return {
+        "version": 1,
+        "app": APP,
+        "dimensions": {
+            "pay": {"expression": "=Wage_Type", "label": "Pay", "field_dependencies": []},
+            "period": {"field": "YearMonth", "label": "Month"},
+        },
+        "measures": {"m": {"expression": "Sum(X)", "label": "M", "format": "decimal"}},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "p": {
+                        "type": "pivot",
+                        "row_dimensions": ["pay"],
+                        "column_dimensions": ["period"],
+                        "measure": "m",
+                        "position": [0, 0, 24, 12],
+                        "pivot_sort_criterion": criterion,
+                    }
+                },
+            }
+        },
+    }
+
+
+def test_declared_pivot_sort_criterion_is_emitted_verbatim():
+    cube = compile_spec(
+        parse_spec(_pivot_spec({"pay": {"expression": "Sum(Amount)", "direction": "desc"}}))
+    )["sheets"][0]["children"][0]["properties"]["qHyperCubeDef"]
+    assert cube["qDimensions"][0]["qDef"]["qSortCriterias"] == [
+        {"qExpression": {"qv": "Sum(Amount)"}, "qSortByExpression": -1, "qSortByLoadOrder": 1}
+    ]
+
+
+def test_declared_pivot_sort_criterion_is_validated():
+    with pytest.raises(ValidationError, match="not a dimension"):
+        parse_spec(_pivot_spec({"absent": {"expression": "Sum(X)"}}))
+    with pytest.raises(ValidationError, match="non-blank"):
+        parse_spec(_pivot_spec({"pay": {"expression": "  "}}))
+    spec = _pivot_spec({"pay": {"expression": "Sum(X)"}})
+    spec["sheets"]["main"]["objects"]["p"] = {
+        "type": "table",
+        "dimension": "period",
+        "measure": "m",
+        "position": [0, 0, 24, 12],
+        "pivot_sort_criterion": {"period": {"expression": "Sum(X)"}},
+    }
+    with pytest.raises(ValidationError, match="pivot_sort_criterion"):
+        parse_spec(spec)
+
+
+def test_a_reference_mirror_does_not_invent_a_description_or_tags():
+    """A foreign master carries its author's description; the mirror must not claim one."""
+    mirror = reference_mirrors(parse_spec(_spec()))["dimension"][DIM_ID]
+    assert mirror["qMetaDef"] == {"title": "Region"}
+    # Declaring them opts into the check.
+    spec = _spec()
+    spec["dimensions"]["region"]["description"] = "Author text"
+    spec["dimensions"]["region"]["tags"] = ["geo"]
+    declared = reference_mirrors(parse_spec(spec))["dimension"][DIM_ID]
+    assert declared["qMetaDef"] == {
+        "title": "Region",
+        "description": "Author text",
+        "tags": ["geo"],
+    }
+
+
+def test_plan_states_when_references_were_not_compared():
+    spec = parse_spec(_with_pinned_sheet(_spec()))
+    snapshot = {"appId": LIVE_APP, "sheets": [], "objects": [], "libraryObjects": []}
+    plan = plan_frontend(spec, snapshot, app_id=LIVE_APP)
+    assert any("Referenced library items were not compared" in item for item in plan["limitations"])
+
+
+def test_inline_members_may_not_carry_master_only_fields():
+    for field in ("description", "tags", "color"):
+        spec = _spec()
+        spec["dimensions"]["region"]["inline"] = True
+        spec["dimensions"]["region"].pop("library_id")
+        spec["dimensions"]["region"][field] = {
+            "color": "#123456",
+            "description": "text",
+            "tags": ["geo"],
+        }[field]
+        with pytest.raises(ValidationError, match="inline dimension has no master"):
+            parse_spec(spec)
+
+
+def test_declared_pivot_criterion_cannot_be_mixed_with_a_measure_sort():
+    spec = _pivot_spec({"pay": {"expression": "Sum(X)"}})
+    spec["sheets"]["main"]["objects"]["p"]["pivot"] = {"sort_by_first_measure": "desc"}
+    with pytest.raises(ValidationError, match="cannot be combined"):
+        parse_spec(spec)
+
+
+def test_show_details_and_auto_sort_are_emitted_only_when_declared():
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": {"d": {"field": "F", "label": "D"}},
+        "measures": {"m": {"expression": "Sum(X)", "label": "M", "format": "integer"}},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "plain": {
+                        "type": "table",
+                        "dimension": "d",
+                        "measure": "m",
+                        "position": [0, 0, 12, 6],
+                    },
+                    "tuned": {
+                        "type": "table",
+                        "dimension": "d",
+                        "measure": "m",
+                        "position": [12, 0, 12, 6],
+                        "show_details": False,
+                        "dimension_auto_sort": {"d": False},
+                    },
+                },
+            }
+        },
+    }
+    children = {
+        child["properties"]["title"] or child["id"]: child["properties"]
+        for child in compile_spec(parse_spec(spec))["sheets"][0]["children"]
+    }
+    plain, tuned = children.values()
+    assert plain["showDetails"] is True
+    assert plain["qHyperCubeDef"]["qDimensions"][0]["qDef"]["autoSort"] is True
+    assert tuned["showDetails"] is False
+    assert tuned["qHyperCubeDef"]["qDimensions"][0]["qDef"]["autoSort"] is False
+
+
+def test_descending_default_sort_keeps_the_text_tiebreaker():
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": {"d": {"field": "F", "label": "D", "sort_direction": "desc"}},
+        "measures": {"m": {"expression": "Sum(X)", "label": "M", "format": "integer"}},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "t": {
+                        "type": "table",
+                        "dimension": "d",
+                        "measure": "m",
+                        "position": [0, 0, 24, 12],
+                    }
+                },
+            }
+        },
+    }
+    criterion = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"][
+        "qHyperCubeDef"
+    ]["qDimensions"][0]["qDef"]["qSortCriterias"][0]
+    assert criterion["qSortByNumeric"] == -1
+    assert criterion["qSortByAscii"] == -1
+
+
+def test_filter_pane_matches_a_qlik_built_object():
+    """A Qlik-built filter carries its own renderer version, child ID and empty data."""
+    spec = parse_spec(
+        {
+            "version": 1,
+            "app": APP,
+            "dimensions": {"dni": {"field": "DNI", "label": "DNI", "inline": True}},
+            "measures": {},
+            "sheets": {
+                "main": {
+                    "id": SHEET,
+                    "title": "Main",
+                    "grid": [24, 23],
+                    "objects": {
+                        "dnifilter": {
+                            "id": FILTER,
+                            "type": "filter",
+                            "dimensions": ["dni"],
+                            "renderer_version": "0.19.2",
+                            "listbox_ids": {"dni": NESTED},
+                            "position": [0, 0, 12, 1],
+                        }
+                    },
+                }
+            },
+        }
+    )
+    compiled = compile_spec(spec)["sheets"][0]["children"][0]
+    assert compiled["properties"]["version"] == "0.19.2"
+    assert compiled["properties"]["qChildListDef"] == {"qData": {}}
+    child = compiled["children"][0]
+    assert child["id"] == NESTED
+    assert child["properties"]["qListObjectDef"]["qInitialDataFetch"] == []
+
+
+def test_filter_child_ids_are_validated():
+    spec = _spec()
+    spec["sheets"]["main"]["objects"] = {
+        "f": {
+            "type": "filter",
+            "dimensions": ["region"],
+            "listbox_ids": {"absent": NESTED},
+            "position": [0, 0, 12, 4],
+        }
+    }
+    with pytest.raises(ValidationError, match="listbox_ids key"):
+        parse_spec(spec)
+
+
+def test_float_round_trip_noise_is_not_a_difference():
+    from qlix.dsl.planner import numbers_equivalent
+
+    assert numbers_equivalent(1 / 23 * 100, 100 / 23)
+    assert not numbers_equivalent(1.0, 1.001)
+    assert numbers_equivalent(3, 3)
+    assert not numbers_equivalent(3, 4)
+
+
+def test_table_matches_a_qlik_built_table_with_empty_labels():
+    """A Qlik table keeps an empty dimension label, no filter key and a locale total."""
+    spec = parse_spec(
+        {
+            "version": 1,
+            "app": APP,
+            "dimensions": {
+                "num": {"field": "Wage_Type_NUM", "label": "", "inline": True},
+            },
+            "measures": {},
+            "sheets": {
+                "main": {
+                    "title": "Main",
+                    "grid": [24, 23],
+                    "objects": {
+                        "t": {
+                            "type": "table",
+                            "dimension": "num",
+                            "show_titles": True,
+                            "position": [0, 0, 14, 6],
+                        }
+                    },
+                }
+            },
+        }
+    )
+    compiled = compile_spec(spec)["sheets"][0]["children"][0]["properties"]
+    assert "filter" not in compiled
+    assert compiled["totals"] == {"show": True, "position": "noTotals"}
+    assert compiled["qHyperCubeDef"]["qInitialDataFetch"] == []
+    assert compiled["qHyperCubeDef"]["qDimensions"][0]["qDef"]["qFieldLabels"] == [""]
+    assert compiled["showTitles"] is True
+
+
+def test_an_owning_dimension_still_requires_a_label():
+    spec = _spec()
+    spec["dimensions"]["region"]["label"] = ""
+    spec["dimensions"]["region"].pop("library_id")
+    with pytest.raises(ValidationError, match="needs a label"):
+        parse_spec(spec)
+
+
+def _budget_pivot_spec(criterion, *, label="", number_format=None):
+    measure = {
+        "expression": "sum(Amount)",
+        "label": label,
+        "inline": True,
+        "format": "decimal",
+    }
+    if number_format is not None:
+        measure["number_format"] = number_format
+    return {
+        "version": 1,
+        "app": APP,
+        "dimensions": {
+            "budget_num": {
+                "expression": "=Wage_Type_NUM",
+                "label": "",
+                "inline": True,
+                "field_dependencies": [],
+            },
+            "year": {"library_id": "TJxJJCp", "label": "Year", "field": "Year"},
+        },
+        "measures": {"amount": measure},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 23],
+                "objects": {
+                    "p": {
+                        "type": "pivot",
+                        "row_dimensions": ["budget_num"],
+                        "column_dimensions": ["year"],
+                        "measure": "amount",
+                        "pivot_sort_criterion": criterion,
+                        "position": [0, 0, 24, 12],
+                    }
+                },
+            }
+        },
+    }
+
+
+def test_pivot_sort_criterion_modes_match_qlik_shapes():
+    cube = compile_spec(
+        parse_spec(
+            _budget_pivot_spec(
+                {"budget_num": {"mode": "load_order"}, "year": {"mode": "auto", "direction": "asc"}}
+            )
+        )
+    )["sheets"][0]["children"][0]["properties"]["qHyperCubeDef"]
+    assert cube["qDimensions"][0]["qDef"]["qSortCriterias"] == [
+        {"qExpression": {}, "qSortByLoadOrder": 1}
+    ]
+    # Qlik's own dimension copies numeric and ascii together, which no DSL sort mode
+    # expresses on its own.
+    assert cube["qDimensions"][1]["qDef"]["qSortCriterias"] == [
+        {"qExpression": {}, "qSortByNumeric": 1, "qSortByAscii": 1, "qSortByLoadOrder": 1}
+    ]
+
+
+def test_a_criterion_declares_exactly_one_form():
+    with pytest.raises(ValidationError, match="exactly one of"):
+        parse_spec(_budget_pivot_spec({"budget_num": {}, "year": {"mode": "auto"}}))
+    with pytest.raises(ValidationError, match="exactly one of"):
+        parse_spec(
+            _budget_pivot_spec(
+                {"budget_num": {"mode": "auto", "expression": "Sum(X)"}, "year": {"mode": "auto"}}
+            )
+        )
+
+
+def test_inline_measures_may_be_unlabelled_and_carry_a_verbatim_format():
+    cube = compile_spec(
+        parse_spec(
+            _budget_pivot_spec(
+                {"budget_num": {"mode": "load_order"}},
+                number_format={"qType": "F", "qnDec": 2, "qFmt": "#.##0,00", "qThou": "."},
+            )
+        )
+    )["sheets"][0]["children"][0]["properties"]["qHyperCubeDef"]
+    measure = cube["qMeasures"][0]["qDef"]
+    assert "qLabel" not in measure
+    assert measure["qNumFormat"] == {"qType": "F", "qnDec": 2, "qFmt": "#.##0,00", "qThou": "."}
+
+
+def test_an_owning_measure_still_requires_a_label():
+    spec = _spec()
+    spec["measures"]["total"]["label"] = ""
+    spec["measures"]["total"].pop("library_id")
+    with pytest.raises(ValidationError, match="needs a label"):
+        parse_spec(spec)
