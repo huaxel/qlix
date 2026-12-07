@@ -20,6 +20,8 @@ from .planner import (
     matches_declared,
     ownership_baseline,
     plan_frontend,
+    preserve_unmanaged_cells,
+    unmanaged_sheet_ids,
 )
 from .spec import FrontendSpec, parse_spec
 
@@ -812,23 +814,59 @@ async def _apply_scheduled_entity(
     return new_state
 
 
+def _unmanaged_descendants(state: dict[str, Any], roots: set[str]) -> set[str]:
+    """Extend declared-unmanaged IDs with their live descendants.
+
+    The Engine state carries the parent map, so a nested child of an unmanaged object
+    (a filter pane's listbox) is expected without being declared separately.
+    """
+    closure = set(roots)
+    changed = True
+    while changed:
+        changed = False
+        for key, parent in state["parents"].items():
+            if key not in closure and parent in closure:
+                closure.add(key)
+                changed = True
+    return closure
+
+
 async def _require_final_target(
     doc: EngineDocument,
     state: dict[str, Any],
     declared: dict[str, Any],
     entities: list[dict[str, Any]],
+    spec: FrontendSpec,
 ) -> None:
-    """Refuse a final target whose child graph or properties differ from the plan."""
+    """Refuse a final target whose child graph or properties differ from the plan.
+
+    A sheet that declares unmanaged objects legitimately keeps live children and cells
+    the specification never describes. Those are expected exactly where the spec says
+    so; anything else is still refused.
+    """
+    live = {**state["objects"], **state["masters"]}
+    unmanaged = unmanaged_sheet_ids(spec)
     for key, entity in declared.items():
         if entity["kind"] in {"sheet", "object"}:
-            children = sorted(
+            expected_children = {
                 k
                 for k, e in declared.items()
                 if e["kind"] == "object" and e.get("parentId", e["sheetId"]) == key
+            }
+            allowed_unmanaged = (
+                _unmanaged_descendants(state, unmanaged.get(key, set()))
+                if entity["kind"] == "sheet"
+                else set()
             )
-            if state["children"][key] != children:
+            live_children = set(state["children"][key])
+            unexpected = live_children - expected_children - allowed_unmanaged
+            if unexpected or not expected_children <= live_children:
                 raise ApplyError(f"Final target child graph differs: {key}.")
-    live = {**state["objects"], **state["masters"]}
+            if key in unmanaged and entity["kind"] == "sheet":
+                # Preserved cells are part of the expected target, not a difference.
+                declared[key]["properties"] = preserve_unmanaged_cells(
+                    declared[key]["properties"], live[key], unmanaged[key]
+                )
     for entity in entities:
         if not matches_declared(declared[entity["id"]]["properties"], live[entity["id"]]):
             raise ApplyError(f"Final target properties differ: {entity['id']}.")
@@ -937,7 +975,7 @@ async def apply_frontend(
                 doc, entity, final_sheet, state, indexed, record, checkpoint
             )
         declared = _target_index(compile_spec(spec))
-        await _require_final_target(doc, state, declared, entities)
+        await _require_final_target(doc, state, declared, entities, spec)
         record["status"] = "pending-save"
         record["saveAttempted"] = bool(record["attempts"])
         checkpoint(copy.deepcopy(record))

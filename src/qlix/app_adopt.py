@@ -23,6 +23,9 @@ from .dsl.planner import (
     canonical_json,
     matches_declared,
     ownership_baseline,
+    preserve_unmanaged_cells,
+    unmanaged_sheet_ids,
+    without_generated_ids,
 )
 from .dsl.runtime import ApplyError, EngineDocument, capture_live, inspection_documents
 from .dsl.spec import FrontendSpec, ValidationError, parse_spec
@@ -47,10 +50,14 @@ def compare(
     snapshot, library = inspection_documents(state, app_id)
     live_index, _ = _snapshot_index(snapshot, library, app_id)
     live_properties = {**state["objects"], **state["masters"]}
+    unmanaged_ids = unmanaged_sheet_ids(spec)
     rows: list[dict[str, str]] = []
     matched: dict[str, dict[str, Any]] = {}
     for key, want in sorted(_target_index(compile_spec(spec)).items()):
         live = live_index.get(key)
+        expected = want["properties"]
+        if want["kind"] == "sheet" and key in unmanaged_ids and live is not None:
+            expected = preserve_unmanaged_cells(expected, live_properties[key], unmanaged_ids[key])
         if live is None:
             status = "missing"
         elif (live["kind"], live["sheetId"], _parent(live)) != (
@@ -59,7 +66,7 @@ def compare(
             _parent(want),
         ):
             status = "different_parent"
-        elif not matches_declared(want["properties"], live_properties[key]):
+        elif not matches_declared(without_generated_ids(expected), live_properties[key]):
             status = "differs"
         else:
             status = "matches"
@@ -68,14 +75,33 @@ def compare(
     return rows, matched
 
 
+def _unmanaged_report(spec: FrontendSpec, state: dict[str, Any]) -> list[dict[str, str]]:
+    """Report each declared-unmanaged ID as present or missing in the live app."""
+    live = {**state["objects"], **state["masters"]}
+    rows: list[dict[str, str]] = []
+    for sheet_id, ids in sorted(unmanaged_sheet_ids(spec).items()):
+        for object_id in sorted(ids):
+            rows.append(
+                {
+                    "id": object_id,
+                    "sheetId": sheet_id,
+                    "status": "present" if object_id in live else "missing",
+                }
+            )
+    return rows
+
+
 def _adoption_report(spec: FrontendSpec, state: dict[str, Any], app: str) -> dict[str, Any]:
     rows, matched = compare(spec, state, app)
+    unmanaged = _unmanaged_report(spec, state)
+    adoptable = len(matched) == len(rows) and all(row["status"] == "present" for row in unmanaged)
     report: dict[str, Any] = {
         "kind": "qlix/app-adoption",
         "schemaVersion": 1,
         "appId": app,
         "objects": rows,
-        "status": "adoptable" if len(matched) == len(rows) else "blocked",
+        "unmanaged": unmanaged,
+        "status": "adoptable" if adoptable else "blocked",
     }
     if report["status"] == "adoptable":
         report["baseline"] = ownership_baseline(spec, app, matched)
@@ -133,8 +159,24 @@ def validate_broker_adoption(
             and row["status"] in ("matches", "differs", "different_parent", "missing")
         ):
             raise ValueError(error)
-    adoptable = all(row["status"] == "matches" for row in rows)
-    keys = {"kind", "schemaVersion", "appId", "objects", "status"}
+    if "unmanaged" not in report:
+        raise ValueError(error)
+    unmanaged_rows = report["unmanaged"]
+    if not isinstance(unmanaged_rows, list):
+        raise ValueError(error)
+    for row in unmanaged_rows:
+        if not (
+            isinstance(row, dict)
+            and row.keys() == {"id", "sheetId", "status"}
+            and isinstance(row["id"], str)
+            and isinstance(row["sheetId"], str)
+            and row["status"] in ("present", "missing")
+        ):
+            raise ValueError(error)
+    adoptable = all(row["status"] == "matches" for row in rows) and all(
+        row["status"] == "present" for row in unmanaged_rows
+    )
+    keys = {"kind", "schemaVersion", "appId", "objects", "unmanaged", "status"}
     if adoptable:
         keys.add("baseline")
     if report.keys() != keys or report["status"] != ("adoptable" if adoptable else "blocked"):

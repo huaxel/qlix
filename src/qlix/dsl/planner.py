@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .compiler import compile_spec
+from .compiler import compile_spec, reference_mirrors
 from .spec import FrontendSpec, QlikSpecError, parse_spec
 
 
@@ -81,12 +81,54 @@ def _bind(value: dict[str, Any], app_id: str, label: str) -> None:
         raise PlanningError(f"{label} belongs to a different app (expected {app_id}).")
 
 
+GENERATED_OBJECT_KEYS = frozenset({"cId"})
+
+
+def without_generated_ids(value: Any) -> Any:
+    """Return a copy with client-generated identity fields removed.
+
+    ``cId`` is a client cell ID the Engine assigns per object. qlix generates its own
+    deterministic value, so it can never equal the live one on an object qlix did not
+    create. It is not a semantic property: ownership compares everything else, and a
+    merge leaves the live value in place.
+    """
+    if isinstance(value, dict):
+        return {
+            key: without_generated_ids(item)
+            for key, item in value.items()
+            if key not in GENERATED_OBJECT_KEYS
+        }
+    if isinstance(value, list):
+        return [without_generated_ids(item) for item in value]
+    return copy.deepcopy(value)
+
+
+#: Floats round-trip through JSON and the browser, so bit equality is not a contract.
+#: Integral values still compare exactly; anything larger than this is a real change.
+FLOAT_TOLERANCE = 1e-12
+
+
+def numbers_equivalent(left: Any, right: Any) -> bool:
+    """Compare two numbers allowing only float round-trip noise."""
+    if type(left) not in (int, float) or type(right) not in (int, float):
+        return False
+    if isinstance(left, float) and isinstance(right, float) and not left.is_integer():
+        scale = max(abs(left), abs(right), 1.0)
+        return abs(left - right) <= FLOAT_TOLERANCE * scale
+    return left == right
+
+
 def matches_declared(expected: Any, actual: Any) -> bool:
-    """Allow additive Engine dictionary defaults, never changed values/list membership."""
+    """Allow additive Engine dictionary defaults, never changed values/list membership.
+
+    Client-generated identity keys (``cId``) are ignored: qlix cannot reproduce the
+    value the Engine assigned, and the policy is that it is never owned.
+    """
     if isinstance(expected, dict):
         return isinstance(actual, dict) and all(
             key in actual and matches_declared(value, actual[key])
             for key, value in expected.items()
+            if key not in GENERATED_OBJECT_KEYS
         )
     if isinstance(expected, list):
         return (
@@ -98,7 +140,7 @@ def matches_declared(expected: Any, actual: Any) -> bool:
         )
     if type(expected) in (int, float) and type(actual) in (int, float):
         canonical_json(actual)  # no NaN/Infinity equivalence
-        return expected == actual
+        return numbers_equivalent(expected, actual)
     return canonical_json(expected) == canonical_json(actual)
 
 
@@ -159,21 +201,36 @@ def ownership_baseline(
     """
     app_id = _identifier(app_id, "app_id")
     validated = parse_spec(spec.model_dump())
-    result: dict[str, Any] = {"schemaVersion": 1, "appId": app_id, "spec": validated.model_dump()}
+    result: dict[str, Any] = {
+        "schemaVersion": 1,
+        "appId": app_id,
+        "spec": validated.model_dump(),
+        # Referenced library items are never owned, created, or written. Recording them
+        # separately lets a later plan prove apply never touched them.
+        "references": [
+            {"id": item_id, "kind": kind}
+            for kind, items in reference_mirrors(validated).items()
+            for item_id in sorted(items)
+        ],
+    }
     if observed_properties is not None:
         canonical_json(observed_properties)
         declared = _target_index(compile_spec(validated))
         if set(observed_properties) != set(declared):
             raise PlanningError("Observed baseline IDs differ from specification IDs.")
         projected = {}
+        unmanaged = unmanaged_sheet_ids(validated)
         for key, entity in declared.items():
             actual = observed_properties[key]
-            if not matches_declared(entity["properties"], actual) and not (
+            expected = entity["properties"]
+            if entity["kind"] == "sheet" and key in unmanaged:
+                expected = preserve_unmanaged_cells(expected, actual, unmanaged[key])
+            if not matches_declared(without_generated_ids(expected), actual) and not (
                 entity["kind"] == "object"
                 and _matches_stacked_mode_migration(entity["properties"], actual)
             ):
                 raise PlanningError(f"Observed properties do not match declared target for {key}.")
-            projected[key] = _project_owned(entity["properties"], actual)
+            projected[key] = _project_owned(expected, actual)
         result["observedProperties"] = projected
     return result
 
@@ -380,15 +437,17 @@ def _same_property_value(left: Any, right: Any) -> bool:
     fingerprints or reviewed-document comparisons.
     """
     if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(
-            _same_property_value(value, right[key]) for key, value in left.items()
+        comparable = {key: value for key, value in left.items() if key not in GENERATED_OBJECT_KEYS}
+        return comparable.keys() == (set(right) - GENERATED_OBJECT_KEYS) and all(
+            _same_property_value(value, right[key]) for key, value in comparable.items()
         )
     if isinstance(left, list) and isinstance(right, list):
         return len(left) == len(right) and all(
             _same_property_value(a, b) for a, b in zip(left, right, strict=True)
         )
     if type(left) in (int, float) and type(right) in (int, float):
-        return left == right  # Exact comparison, without rounding or coercing integers.
+        # Integers stay exact; floats tolerate JSON/browser round-trip noise only.
+        return numbers_equivalent(left, right)
     return canonical_json(left) == canonical_json(right)
 
 
@@ -398,7 +457,7 @@ def _owned_differences(
     """Compare baseline-owned dictionary leaves; arrays are atomic, missing != null."""
     if isinstance(expected, dict) and isinstance(actual, dict) and present:
         differences: list[dict[str, Any]] = []
-        for key in sorted(expected):
+        for key in sorted(set(expected) - GENERATED_OBJECT_KEYS):
             differences.extend(
                 _owned_differences(
                     expected[key], actual.get(key), key in actual, _pointer(path, key)
@@ -419,6 +478,9 @@ def _merge_target(
         conflicts: list[dict[str, Any]] = []
         old = previous if pp and isinstance(previous, dict) else {}
         for key in sorted(desired):
+            if key in GENERATED_OBJECT_KEYS and key in merged:
+                # Keep the Engine's own value: qlix does not own client cell IDs.
+                continue
             merged[key], issues = _merge_target(
                 desired[key],
                 merged.get(key),
@@ -472,6 +534,10 @@ def _changes(
                 )
             )
         return result
+    if path.rsplit("/", 1)[-1] in GENERATED_OBJECT_KEYS:
+        # A client cell ID is not a reviewed property: ignore it so a no-op stays a
+        # no-op even though qlix and the Engine generated different values.
+        return []
     if bp != ap or not _same_property_value(before, after):
         return [_change(path, before, after, bp, ap)]
     return []
@@ -517,7 +583,9 @@ def _resolve_baseline(
         baseline = _mapping(baseline, "baseline")
         if (
             not {"schemaVersion", "appId", "spec"}.issubset(baseline)
-            or not set(baseline).issubset({"schemaVersion", "appId", "spec", "observedProperties"})
+            or not set(baseline).issubset(
+                {"schemaVersion", "appId", "spec", "observedProperties", "references"}
+            )
             or type(baseline["schemaVersion"]) is not int
             or baseline["schemaVersion"] != 1
         ):
@@ -529,6 +597,13 @@ def _resolve_baseline(
         if old_spec.app != spec.app:
             raise PlanningError("Baseline logical app differs from desired specification.")
         previous = _target_index(compile_spec(old_spec))
+        if "references" in baseline:
+            # Recorded references must still be exactly the spec's declared references:
+            # the list is evidence for review, never a source of ownership.
+            recorded = _list(baseline["references"], "baseline.references")
+            declared = ownership_baseline(old_spec, app_id)["references"]
+            if canonical_json(recorded) != canonical_json(declared):
+                raise PlanningError("Baseline references differ from the previous spec.")
         if "observedProperties" in baseline:
             observations = _mapping(baseline["observedProperties"], "observedProperties")
             verified = ownership_baseline(old_spec, app_id, observations)["observedProperties"]
@@ -593,11 +668,154 @@ def _normalize_inspection_conflicts(snapshot: dict[str, Any]) -> list[dict[str, 
     return normalized_inspection_conflicts
 
 
+def reference_conflicts(
+    spec: FrontendSpec, library_snapshot: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    """Report declared mirrors that do not describe the live library item.
+
+    A referenced item is never owned, so a difference between the declared mirror and
+    the live definition cannot be reconciled by writing: it is a review conflict.
+    """
+    mirrors = reference_mirrors(spec)
+    if not any(mirrors.values()) or library_snapshot is None:
+        return []
+    library = _mapping(library_snapshot, "library snapshot")
+    if library.get("masterLibraryComplete") is not True:
+        raise PlanningError("Full library snapshot does not attest complete enumeration.")
+    masters = _mapping(library.get("masters"), "library.masters")
+    conflicts: list[dict[str, Any]] = []
+    for kind, items in sorted(mirrors.items()):
+        for item_id, mirror in sorted(items.items()):
+            live = masters.get(item_id)
+            if live is None:
+                conflicts.append(
+                    {
+                        "id": item_id,
+                        "kind": kind,
+                        "reason": "referenced library item is missing from the live library",
+                    }
+                )
+                continue
+            entry = _mapping(live, "library item")
+            live_kind = entry.get("type")
+            if live_kind != kind:
+                conflicts.append(
+                    {
+                        "id": item_id,
+                        "kind": kind,
+                        "reason": (
+                            f"referenced library item is a {live_kind!r} in the app, "
+                            f"declared as {kind!r}"
+                        ),
+                    }
+                )
+                continue
+            observed = _mapping(entry.get("properties"), "library item properties")
+            if not matches_declared(mirror, observed):
+                conflicts.append(
+                    {
+                        "id": item_id,
+                        "kind": kind,
+                        "reason": "declared mirror differs from the live library item",
+                    }
+                )
+    return conflicts
+
+
+def unmanaged_sheet_ids(spec: FrontendSpec) -> dict[str, set[str]]:
+    """Map each managed sheet ID to the object IDs it declares as unmanaged."""
+    validated = parse_spec(spec.model_dump())
+    result: dict[str, set[str]] = {}
+    for sheet_key, sheet in validated.resolved_sheets():
+        if not sheet.unmanaged:
+            continue
+        sheet_id = sheet.id or f"{validated.app}__sheet__{sheet_key}"
+        result[sheet_id] = {entry.id for entry in sheet.unmanaged}
+    return result
+
+
+def preserve_unmanaged_cells(
+    desired_properties: dict[str, Any],
+    live_properties: dict[str, Any],
+    unmanaged_ids: set[str],
+) -> dict[str, Any]:
+    """Return sheet properties whose cells keep declared-unmanaged objects verbatim.
+
+    Cell arrays are atomic ownership units, so replacing them would silently drop an
+    object qlix never owned. Preserved cells come from live unchanged; everything else
+    is exactly what the specification declares.
+    """
+    cells = desired_properties.get("cells")
+    live_cells = live_properties.get("cells")
+    if not isinstance(cells, list) or not isinstance(live_cells, list) or not unmanaged_ids:
+        return desired_properties
+    declared = {cell["name"]: cell for cell in cells if isinstance(cell, dict) and "name" in cell}
+    preserved = 0
+    ordered: list[dict[str, Any]] = []
+    for live_cell in live_cells:
+        if not isinstance(live_cell, dict):
+            return desired_properties
+        name = live_cell.get("name")
+        if name in declared:
+            ordered.append(copy.deepcopy(declared.pop(name)))
+        elif name in unmanaged_ids:
+            # Cells are an ordered, atomic ownership unit: a preserved cell keeps its
+            # live slot so the live order survives the merge.
+            ordered.append(copy.deepcopy(live_cell))
+            preserved += 1
+    if not preserved:
+        return desired_properties
+    ordered.extend(
+        declared[cell["name"]]
+        for cell in cells
+        if isinstance(cell, dict) and cell.get("name") in declared
+    )
+    merged = dict(desired_properties)
+    merged["cells"] = ordered
+    return merged
+
+
+def _apply_unmanaged_cells(
+    desired: dict[str, dict[str, Any]], actual: dict[str, Any], ids_by_sheet: dict[str, set[str]]
+) -> None:
+    for sheet_id, unmanaged_ids in ids_by_sheet.items():
+        want = desired.get(sheet_id)
+        live = actual.get(sheet_id)
+        if want is None or live is None:
+            continue
+        want["properties"] = preserve_unmanaged_cells(
+            want["properties"], live["properties"], unmanaged_ids
+        )
+
+
+def _unmanaged_closure(actual: dict[str, Any], roots: set[str]) -> set[str]:
+    """Extend declared-unmanaged IDs with their live descendants.
+
+    A nested child (a filter pane's listbox, a container's chart) is owned by whoever
+    owns its parent: declaring the parent unmanaged cannot leave the child looking
+    undeclared.
+    """
+    if not roots:
+        return set()
+    closure = set(roots)
+    changed = True
+    while changed:
+        changed = False
+        for key, entity in actual.items():
+            if key in closure:
+                continue
+            if _parent(entity) in closure:
+                closure.add(key)
+                changed = True
+    return closure
+
+
 def _plan_entities(
     desired: dict[str, dict[str, Any]],
     previous: dict[str, dict[str, Any]],
     actual: dict[str, Any],
     complete_library: bool,
+    unmanaged: dict[str, set[str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Plan one entry per desired or previously-owned entity, with its reasons."""
     entities: list[dict[str, Any]] = []
@@ -661,8 +879,11 @@ def _plan_entities(
                         item["properties"] = merged
         if want is not None and want["kind"] == "sheet" and live is not None:
             desired_children = {k for k, e in desired.items() if e["sheetId"] == key}
+            declared_unmanaged = _unmanaged_closure(actual, (unmanaged or {}).get(key, set()))
             extra_children = sorted(
-                k for k, e in actual.items() if e["sheetId"] == key and k not in desired_children
+                k
+                for k, e in actual.items()
+                if e["sheetId"] == key and k not in desired_children and k not in declared_unmanaged
             )
             if extra_children:
                 item.update(action="conflict")
@@ -760,7 +981,11 @@ def plan_frontend(
     actual, complete_library = _snapshot_index(
         snapshot, library_snapshot, app_id, normalized_inspection_conflicts
     )
-    entities = _plan_entities(desired, previous, actual, complete_library)
+    reference_issues = reference_conflicts(spec, library_snapshot)
+    _apply_unmanaged_cells(desired, actual, unmanaged_sheet_ids(spec))
+    entities = _plan_entities(
+        desired, previous, actual, complete_library, unmanaged_sheet_ids(spec)
+    )
     _apply_ancestor_blocks(entities)
     _block_unresolved_conflicts(entities, normalized_inspection_conflicts)
     conflicts = sum(item["action"] == "conflict" for item in entities)
@@ -768,7 +993,11 @@ def plan_frontend(
         "schemaVersion": 1,
         "appId": app_id,
         "app": spec.app,
-        "status": "conflicts" if conflicts or normalized_inspection_conflicts else "reviewable",
+        "status": (
+            "conflicts"
+            if conflicts or normalized_inspection_conflicts or reference_issues
+            else "reviewable"
+        ),
         "offlineOnly": True,
         "hashes": {**input_hashes, "target": _hash(target)},
         "entities": entities,
@@ -781,7 +1010,16 @@ def plan_frontend(
             for key in sorted(actual.keys() - previous.keys())
         ],
         "inspectionConflicts": normalized_inspection_conflicts,
+        "referenceConflicts": reference_issues,
         "limitations": [
+            *(
+                [
+                    "Referenced library items were not compared: no library inventory "
+                    "was supplied, so a missing or drifted reference cannot be detected."
+                ]
+                if reference_mirrors(spec) and library_snapshot is None
+                else []
+            ),
             "Offline snapshots and ownership claims are not live verification or approval.",
             "inspect_app enumerates cells, not hidden/non-cell children or every generic object ID.",
             "Future apply must enumerate live global IDs/children/masters and recheck all preconditions.",
