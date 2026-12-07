@@ -2922,7 +2922,11 @@ def reference_mirrors(spec: FrontendSpec) -> dict[str, dict[str, dict[str, Any]]
             meas_spec.library_id,
             meas_spec,
             expression_map[key],
-            _format_for(meas_spec.format),
+            (
+                meas_spec.number_format.emit()
+                if meas_spec.number_format is not None
+                else _format_for(meas_spec.format)
+            ),
         )
     return mirrors
 

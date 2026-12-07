@@ -477,9 +477,13 @@ def test_unmanaged_report_marks_a_missing_declaration():
     from qlix.app_adopt import _unmanaged_report
 
     spec = parse_spec(_sheet_spec(unmanaged=(("JpPQm", "filterpane"), ("nope", None))))
-    report = {row["id"]: row["status"] for row in _unmanaged_report(spec, _live_sheet_state())}
+    state = _adoption_state()
+    report = {row["id"]: row["status"] for row in _unmanaged_report(spec, state)}
     assert report["JpPQm"] == "present"
     assert report["nope"] == "missing"
+    state["parents"][FILTER] = "another-sheet"
+    report = {row["id"]: row["status"] for row in _unmanaged_report(spec, state)}
+    assert report[FILTER] == "missing"
 
 
 def test_unmanaged_ids_must_be_unique_and_disjoint():
@@ -1049,3 +1053,83 @@ def test_table_omits_the_empty_script_and_default_others_label():
     )["sheets"][0]["children"][0]["properties"]
     assert "script" not in cube
     assert "othersLabel" not in cube["qHyperCubeDef"]["qDimensions"][0]["qDef"]
+
+
+def _adoption_state():
+    state = _live_sheet_state()
+    state["parents"] = {FILTER: SHEET, PIVOT: SHEET, NOTE: SHEET, NESTED: FILTER}
+    state["children"] = {SHEET: [FILTER, PIVOT, NOTE], FILTER: [NESTED]}
+    state["modelFields"] = []
+    return state
+
+
+def test_adoption_broker_reply_must_account_for_each_unmanaged_id():
+    import copy
+
+    from qlix.app_adopt import _adoption_report, validate_broker_adoption
+
+    spec = parse_spec(_sheet_spec())
+    endpoint = "https://example.invalid/proxy"
+    state = _adoption_state()
+    report = _adoption_report(spec, state, LIVE_APP)
+    reply = {"endpoint": endpoint, "adoption": report}
+    assert validate_broker_adoption(reply, LIVE_APP, endpoint, spec) == report
+    for mutation in ("omit", "substitute", "wrong_sheet", "duplicate"):
+        bad = copy.deepcopy(reply)
+        rows = bad["adoption"]["unmanaged"]
+        if mutation == "omit":
+            rows.pop()
+        elif mutation == "substitute":
+            rows[0]["id"] = "other"
+        elif mutation == "wrong_sheet":
+            rows[0]["sheetId"] = "other"
+        else:
+            rows[1] = copy.deepcopy(rows[0])
+        with pytest.raises(ValueError, match="nothing adopted"):
+            validate_broker_adoption(bad, LIVE_APP, endpoint, spec)
+
+
+def test_adoption_uses_engine_bounds_for_fully_managed_responsive_sheet():
+    from qlix.app_adopt import compare
+
+    spec = parse_spec(_sheet_spec(unmanaged=()))
+    state = _adoption_state()
+    sheet = state["objects"][SHEET]
+    sheet["cells"] = [cell for cell in sheet["cells"] if cell["name"] == NOTE]
+    sheet["layoutOptions"] = {"sheetMode": "RESPONSIVE"}
+    sheet["cells"][0]["bounds"]["height"] = 42.0
+    rows, _ = compare(spec, state, LIVE_APP)
+    assert {row["id"]: row["status"] for row in rows}[SHEET] == "matches"
+
+
+def test_sheet_cannot_declare_itself_unmanaged():
+    with pytest.raises(ValidationError, match="cannot declare itself"):
+        parse_spec(_sheet_spec(unmanaged=((SHEET, None),)))
+
+
+def test_reference_measure_mirror_uses_declared_verbatim_format():
+    source = _spec()
+    source["measures"]["total"]["number_format"] = {
+        "qType": "F",
+        "qnDec": 2,
+        "qFmt": "#.##0,00",
+        "qThou": ".",
+    }
+    spec = parse_spec(_with_pinned_sheet(source))
+    mirror = reference_mirrors(spec)["measure"][MEAS_ID]
+    assert mirror["qMeasure"]["qNumFormat"] == spec.measures["total"].number_format.emit()
+
+
+@pytest.mark.parametrize("override", [{}, {"qType": None, "qnDec": None}])
+def test_empty_number_format_override_is_rejected(override):
+    source = _spec()
+    source["measures"]["total"]["number_format"] = override
+    with pytest.raises(ValidationError, match="Number format must declare at least one setting"):
+        parse_spec(_with_pinned_sheet(source))
+
+
+def test_partial_number_format_preserves_zero_value():
+    source = _spec()
+    source["measures"]["total"]["number_format"] = {"qnDec": 0}
+    spec = parse_spec(_with_pinned_sheet(source))
+    assert reference_mirrors(spec)["measure"][MEAS_ID]["qMeasure"]["qNumFormat"] == {"qnDec": 0}

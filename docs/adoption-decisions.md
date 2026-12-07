@@ -132,7 +132,7 @@ Implemented semantics:
 | Phase | Behaviour |
 | --- | --- |
 | compile | Emits nothing for a declared unmanaged object: no properties, no cell, no ID in the payload. Adding keys cannot make it writable. |
-| adopt | Each declared ID must exist live; a missing one blocks adoption. Live cells of declared-unmanaged objects are preserved verbatim, in their live order, so the sheet matches without describing them. |
+| adopt | Each declared ID must exist live as a direct child of its declared sheet; a missing or differently parented object blocks adoption. Live cells of declared-unmanaged objects are preserved verbatim, in their live order, so the sheet matches without describing them. |
 | plan | The live sheet may keep declared-unmanaged children and their descendants; an **undeclared** live child still conflicts (`unmanagedChildren`). Cells stay in live order so arrays do not churn. |
 | apply | Unchanged: no delete path, undeclared siblings preserved. Declarations never cause a write. |
 

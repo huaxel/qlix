@@ -142,3 +142,62 @@ def test_a_filter_child_title_and_label_are_declared_separately():
     # The dimension keeps the field label the app stores, not the child's title.
     assert spec["dimensions"]["dni_name"]["label"] == "=DNI & '-' & Name"
     assert rows[0]["declared_entities"] == 2
+
+
+def test_kpi_scaffold_round_trip_and_link_refusal():
+    from qlix.dsl.compiler import compile_spec
+
+    original = parse_spec(
+        {
+            "version": 1,
+            "app": APP,
+            "dimensions": {},
+            "measures": {
+                "total": {
+                    "expression": "Sum(Amount)",
+                    "label": "Total",
+                    "format": "integer",
+                    "inline": True,
+                }
+            },
+            "sheets": {
+                "sheet": {
+                    "id": "sh1",
+                    "title": "Sheet",
+                    "grid": [24, 23],
+                    "objects": {
+                        "total": {
+                            "id": "kpi1",
+                            "type": "kpi",
+                            "measure": "total",
+                            "position": [0, 0, 12, 6],
+                        }
+                    },
+                }
+            },
+        }
+    )
+    compiled = compile_spec(original)["sheets"][0]
+    kpi = compiled["children"][0]
+    sheet = _sheet(compiled["properties"]["cells"], [kpi])
+    spec, rows = scaffold(_export([sheet]), app=APP, selector="sh1", declare=True)
+    assert rows[0]["declared"] == 1
+    assert spec["sheets"]["sheet"]["objects"]["kpi1"]["type"] == "kpi"
+    assert not spec["sheets"]["sheet"]["unmanaged"]
+    parse_spec(dump(spec))
+
+    # The compiler currently owns these defaults. If a live KPI omits one,
+    # the scaffold must not claim it reproduces the object.
+    for key in ("showMeasureTitle", "showSecondMeasureTitle", "textAlign", "fontSize"):
+        value = kpi["properties"].pop(key)
+        partial, report = scaffold(_export([sheet]), app=APP, selector="sh1", declare=True)
+        assert partial["sheets"]["sheet"]["objects"] == {}
+        assert [item["id"] for item in partial["sheets"]["sheet"]["unmanaged"]] == ["kpi1"]
+        assert "does not reproduce" in report[0]["skipped"]["kpi1"]
+        kpi["properties"][key] = value
+
+    kpi["properties"]["useLink"] = True
+    spec, rows = scaffold(_export([sheet]), app=APP, selector="sh1", declare=True)
+    assert spec["sheets"]["sheet"]["objects"] == {}
+    assert [item["id"] for item in spec["sheets"]["sheet"]["unmanaged"]] == ["kpi1"]
+    assert "sheet link" in rows[0]["skipped"]["kpi1"]

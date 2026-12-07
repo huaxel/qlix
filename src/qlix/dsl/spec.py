@@ -270,6 +270,12 @@ class NumberFormatSpec(StrictBaseModel):
     qDec: str | None = Field(default=None, max_length=8)
     qThou: str | None = Field(default=None, max_length=8)
 
+    @model_validator(mode="after")
+    def validate_format(self) -> NumberFormatSpec:
+        if not any(value is not None for value in self.__dict__.values()):
+            raise ValidationError("Number format must declare at least one setting.")
+        return self
+
     def emit(self) -> dict[str, Any]:
         return {key: value for key, value in self.model_dump().items() if value is not None}
 
@@ -4105,6 +4111,8 @@ class SheetSpec(StrictBaseModel):
             if entry.id in seen:
                 raise ValidationError(f"Unmanaged object {entry.id!r} is declared twice.")
             seen.add(entry.id)
+        if self.id is not None and self.id in seen:
+            raise ValidationError("A sheet cannot declare itself as an unmanaged object.")
         declared = {obj.id for obj in self.objects.values() if obj.id is not None}
         overlap = seen & declared
         if overlap:
