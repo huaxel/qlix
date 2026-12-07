@@ -261,7 +261,9 @@ class PivotStyleSpec(StrictBaseModel):
 class NumberFormatSpec(StrictBaseModel):
     """A Qlik number format declared verbatim, for formats qlix has no preset for."""
 
-    qType: Literal["F", "D", "T", "I", "R", "M"] | None = None
+    # "U" is Qlik's unformatted/auto type; the rest are number, date, time,
+    # interval, money and mixed.
+    qType: Literal["F", "D", "T", "I", "R", "M", "U"] | None = None
     qnDec: int | None = Field(default=None, ge=-1, le=15)
     qUseThou: int | None = Field(default=None, ge=0, le=1)
     qFmt: str | None = Field(default=None, max_length=64)
@@ -1183,6 +1185,10 @@ class ListboxOptionsSpec(StrictBaseModel):
     layout_order: Literal["row", "column"] | None = None
     grid_limit: Literal["auto"] | Annotated[int, Field(strict=True, ge=1, le=100)] | None = None
     dense: bool | None = Field(default=None, strict=True)
+    #: A Qlik-built filter titles its child separately from the dimension label:
+    #: either a literal string or an expression such as ``$(t.Month)``.
+    title: str | None = Field(default=None, min_length=1)
+    title_expression: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def nonempty(self) -> ListboxOptionsSpec:
@@ -1199,6 +1205,8 @@ class ListboxOptionsSpec(StrictBaseModel):
                 self.grid_limit,
                 self.dense,
                 self.histogram,
+                self.title,
+                self.title_expression,
             )
         ):
             raise ValueError("Listbox options must declare at least one setting.")
@@ -1206,6 +1214,8 @@ class ListboxOptionsSpec(StrictBaseModel):
             raise ValueError("Listbox layout_order requires grid layout.")
         if self.grid_limit is not None and (self.layout != "grid" or self.layout_order is None):
             raise ValueError("Listbox grid_limit requires grid layout and layout_order.")
+        if self.title is not None and self.title_expression is not None:
+            raise ValueError("A listbox title declares a literal or an expression, not both.")
         if self.histogram is True and self.frequency not in ("count", "percent"):
             raise ValueError("Listbox histogram requires count or percent frequency.")
         return self

@@ -2518,6 +2518,11 @@ def _listbox_option_properties(
         value = getattr(overrides, field_name)
         if value is not None:
             properties[engine_name] = value
+    if overrides.title_expression is not None:
+        # The child keeps its declared label only when a title overrides it.
+        properties["title"] = {"qStringExpression": {"qExpr": overrides.title_expression}}
+    elif overrides.title is not None:
+        properties["title"] = overrides.title
     if overrides.histogram is True and overrides.frequency == "count":
         # Qlik fetches the histogram buckets itself in count mode; percent mode
         # needs the full distribution and must not be capped.
@@ -2573,15 +2578,20 @@ def _compile_filter_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[st
         # dimension's declared sort mode.
         listbox_criteria = _dimension_sort_criteria(d_spec)
         listbox_criteria[0]["qSortByState"] = 1
+        options = (obj_spec.listbox_options or {}).get(d_key)
         listbox_props = {
             "qInfo": {"qId": child_id, "qType": "listbox"},
             "qMetaDef": {},
             "visualization": "listbox",
-            "title": d_spec.label,
+            # A declared title replaces the dimension label.
+            **(
+                {}
+                if options is not None
+                and (options.title is not None or options.title_expression is not None)
+                else {"title": d_spec.label}
+            ),
             **_listbox_option_properties(
-                (obj_spec.listbox_options or {}).get(d_key),
-                obj_spec.search_enabled,
-                obj_spec.wildcard_search,
+                options, obj_spec.search_enabled, obj_spec.wildcard_search
             ),
             "qListObjectDef": {
                 "qLibraryId": ctx.dim_id_map[d_key],

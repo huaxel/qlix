@@ -311,8 +311,10 @@ def _parser() -> argparse.ArgumentParser:
             "Offline: no connection, credential, Engine call, or app write."
         ),
         epilog=(
-            "Promote an object by moving its ID from 'unmanaged' into 'objects' with its "
-            "real type and position, then run 'qlix app adopt' again."
+            "With --declare the scaffold also proposes a declaration for every object it "
+            "can reproduce, verified by compiling it against the export; anything else "
+            "stays unmanaged. Promote an object yourself by moving its ID from "
+            "'unmanaged' into 'objects' with its real type and position."
         ),
     )
     app_scaffold_sheet.add_argument("export", type=Path, metavar="EXPORT_JSON")
@@ -320,6 +322,11 @@ def _parser() -> argparse.ArgumentParser:
     choose = app_scaffold_sheet.add_mutually_exclusive_group(required=True)
     choose.add_argument("--sheet", help="live sheet ID or exact title")
     choose.add_argument("--all", action="store_true", help="scaffold every visible sheet")
+    app_scaffold_sheet.add_argument(
+        "--declare",
+        action="store_true",
+        help="also declare every object the compiler can reproduce exactly",
+    )
     app_scaffold_sheet.add_argument(
         "--output", type=Path, required=True, help="new private YAML file"
     )

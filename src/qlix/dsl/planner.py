@@ -81,11 +81,15 @@ def _bind(value: dict[str, Any], app_id: str, label: str) -> None:
         raise PlanningError(f"{label} belongs to a different app (expected {app_id}).")
 
 
+#: Keys the Engine assigns and qlix cannot reproduce: ``cId`` is the client cell ID.
+#: Cell ``bounds`` stay compared, because on a plain grid they must follow from
+#: col/row/colspan/rowspan; a responsive or large-grid sheet is handled separately
+#: by :func:`adopt_engine_bounds`.
 GENERATED_OBJECT_KEYS = frozenset({"cId"})
 
 
 def without_generated_ids(value: Any) -> Any:
-    """Return a copy with client-generated identity fields removed.
+    """Return a copy with Engine-assigned identity fields removed.
 
     ``cId`` is a client cell ID the Engine assigns per object. qlix generates its own
     deterministic value, so it can never equal the live one on an object qlix did not
@@ -223,14 +227,20 @@ def ownership_baseline(
         for key, entity in declared.items():
             actual = observed_properties[key]
             expected = entity["properties"]
-            if entity["kind"] == "sheet" and key in unmanaged:
-                expected = preserve_unmanaged_cells(expected, actual, unmanaged[key])
+            if entity["kind"] == "sheet":
+                expected = preserve_unmanaged_cells(expected, actual, unmanaged.get(key, set()))
             if not matches_declared(without_generated_ids(expected), actual) and not (
                 entity["kind"] == "object"
                 and _matches_stacked_mode_migration(entity["properties"], actual)
             ):
                 raise PlanningError(f"Observed properties do not match declared target for {key}.")
             projected[key] = _project_owned(expected, actual)
+            if entity["kind"] == "sheet":
+                # A baseline is compared against itself later, so it must keep the
+                # layout facts that decide whether the Engine owns cell geometry.
+                for marker in ("layoutOptions", "gridResolution", "height"):
+                    if marker in actual:
+                        projected[key][marker] = copy.deepcopy(actual[marker])
         result["observedProperties"] = projected
     return result
 
@@ -734,6 +744,41 @@ def unmanaged_sheet_ids(spec: FrontendSpec) -> dict[str, set[str]]:
     return result
 
 
+def sheet_bounds_are_engine_owned(live_properties: dict[str, Any]) -> bool:
+    """Whether the sheet's layout makes a cell's percent bounds non-derivable.
+
+    A responsive sheet with its own height, or one using the large grid resolution,
+    maps rows to percentages its own way: a cell with ``rowspan: 1`` can be 6.55% tall
+    where ``100 / rows`` says 3.03%. The specification still owns col/row/colspan and
+    rowspan, so those stay compared; only the projection is taken from live.
+    """
+    layout = live_properties.get("layoutOptions")
+    if isinstance(layout, dict) and (
+        layout.get("sheetMode") == "RESPONSIVE" or layout.get("gridResolution")
+    ):
+        return True
+    return "gridResolution" in live_properties or "height" in live_properties
+
+
+def adopt_engine_bounds(
+    declared_cells: list[Any], live_cells: list[Any], live_properties: dict[str, Any]
+) -> None:
+    """Copy live percent bounds onto declared cells that the Engine re-projects."""
+    if not sheet_bounds_are_engine_owned(live_properties):
+        return
+    live_bounds = {
+        cell.get("name"): cell.get("bounds")
+        for cell in live_cells
+        if isinstance(cell, dict) and isinstance(cell.get("bounds"), dict)
+    }
+    for cell in declared_cells:
+        if not isinstance(cell, dict):
+            continue
+        bounds = live_bounds.get(cell.get("name"))
+        if bounds is not None:
+            cell["bounds"] = copy.deepcopy(bounds)
+
+
 def preserve_unmanaged_cells(
     desired_properties: dict[str, Any],
     live_properties: dict[str, Any],
@@ -747,8 +792,17 @@ def preserve_unmanaged_cells(
     """
     cells = desired_properties.get("cells")
     live_cells = live_properties.get("cells")
-    if not isinstance(cells, list) or not isinstance(live_cells, list) or not unmanaged_ids:
+    if not isinstance(cells, list) or not isinstance(live_cells, list):
         return desired_properties
+    if not unmanaged_ids:
+        # No preserved cells to interleave; only the Engine's own geometry applies.
+        geometry_adjusted = copy.deepcopy(cells)
+        adopt_engine_bounds(geometry_adjusted, live_cells, live_properties)
+        if geometry_adjusted == cells:
+            return desired_properties
+        merged_geometry = dict(desired_properties)
+        merged_geometry["cells"] = geometry_adjusted
+        return merged_geometry
     declared = {cell["name"]: cell for cell in cells if isinstance(cell, dict) and "name" in cell}
     preserved = 0
     ordered: list[dict[str, Any]] = []
@@ -770,6 +824,7 @@ def preserve_unmanaged_cells(
         for cell in cells
         if isinstance(cell, dict) and cell.get("name") in declared
     )
+    adopt_engine_bounds(ordered, live_cells, live_properties)
     merged = dict(desired_properties)
     merged["cells"] = ordered
     return merged
@@ -778,13 +833,15 @@ def preserve_unmanaged_cells(
 def _apply_unmanaged_cells(
     desired: dict[str, dict[str, Any]], actual: dict[str, Any], ids_by_sheet: dict[str, set[str]]
 ) -> None:
-    for sheet_id, unmanaged_ids in ids_by_sheet.items():
-        want = desired.get(sheet_id)
+    """Apply preserved cells and Engine-owned geometry to every declared sheet."""
+    for sheet_id, want in desired.items():
+        if want["kind"] != "sheet":
+            continue
         live = actual.get(sheet_id)
-        if want is None or live is None:
+        if live is None:
             continue
         want["properties"] = preserve_unmanaged_cells(
-            want["properties"], live["properties"], unmanaged_ids
+            want["properties"], live["properties"], ids_by_sheet.get(sheet_id, set())
         )
 
 

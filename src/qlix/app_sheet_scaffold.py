@@ -23,6 +23,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+from .app_scaffold_objects import ObjectBuilder, declare_sheet_objects, reconcile
 from .artifacts import durable_bytes
 from .dsl.spec import QlikSpecError, parse_spec, validate_identifier
 
@@ -118,10 +119,43 @@ def _unmanaged(sheet: dict[str, Any]) -> list[dict[str, str]]:
     return [{"id": name, "type": entries[name]} for name in entries]
 
 
+def _object_index(bundle: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Map every live object ID to its properties and nested children."""
+    index: dict[str, dict[str, Any]] = {}
+    for sheet in bundle["snapshot"]["sheets"]:
+        stack = list(sheet.get("visualizations") or [])
+        while stack:
+            node = stack.pop()
+            object_id = node.get("id")
+            if isinstance(object_id, str):
+                index[object_id] = {
+                    "properties": node.get("properties") or {},
+                    "children": node.get("children") or [],
+                }
+            stack.extend(node.get("children") or [])
+    return index
+
+
+def _library(bundle: dict[str, Any]) -> dict[str, Any]:
+    library = bundle.get("library") or {}
+    masters = library.get("masters")
+    return masters if isinstance(masters, dict) else {}
+
+
 def scaffold(
-    bundle: Any, *, app: str, selector: str | None = None, all_sheets: bool = False
+    bundle: Any,
+    *,
+    app: str,
+    selector: str | None = None,
+    all_sheets: bool = False,
+    declare: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Return a specification dict and one report row per sheet."""
+    """Return a specification dict and one report row per sheet.
+
+    With ``declare`` the scaffold also proposes a DSL declaration for every object it
+    can reproduce, verified by compiling it and comparing with the export. Objects it
+    cannot reproduce stay ``unmanaged`` and say why.
+    """
     validate_identifier(app, "app")
     sheets = _select(_sheets(bundle), selector, all_sheets)
     used: set[str] = set()
@@ -143,19 +177,10 @@ def scaffold(
             "id": sheet_id,
             "title": title,
             "grid": grid,
-            # Nothing is claimed yet: every live object stays unmanaged until an
-            # operator promotes it deliberately.
             "objects": {},
             "unmanaged": unmanaged,
         }
-        rows.append(
-            {
-                "key": key,
-                "id": sheet_id,
-                "title": title,
-                "unmanaged": len(unmanaged),
-            }
-        )
+        rows.append({"key": key, "id": sheet_id, "title": title, "unmanaged": len(unmanaged)})
     spec = {
         "version": 1,
         "app": app,
@@ -163,6 +188,39 @@ def scaffold(
         "measures": {},
         "sheets": spec_sheets,
     }
+    if declare:
+        index = _object_index(bundle)
+        library = _library(bundle)
+        builder = ObjectBuilder(app)
+        spec["dimensions"] = builder.dimensions
+        spec["measures"] = builder.measures
+        skip_reasons: dict[str, str] = {}
+        for row in rows:
+            sheet = next(item for item in sheets if item.get("id") == row["id"])
+            objects, skipped = declare_sheet_objects(sheet, index, library, builder)
+            skip_reasons.update({item["id"]: item["status"] for item in skipped})
+            spec_sheets[row["key"]]["objects"] = objects
+            # Objects the converter could not reproduce stay unmanaged, with a reason.
+            spec_sheets[row["key"]]["unmanaged"] = [{"id": item["id"]} for item in skipped]
+        spec, outcomes = reconcile(spec, index)
+        sheets_by_key: Any = spec["sheets"]
+        for row in rows:
+            sheet_spec = sheets_by_key[row["key"]]
+            declared_ids = {declaration["id"] for declaration in sheet_spec["objects"].values()}
+            # A filter pane's child listboxes are declared through it, and adopt counts
+            # them as entities, so report them alongside the objects.
+            children = sum(
+                len(declaration.get("listbox_ids") or {})
+                for declaration in sheet_spec["objects"].values()
+            )
+            row["declared"] = len(declared_ids)
+            row["declared_entities"] = len(declared_ids) + children
+            row["unmanaged"] = len(sheet_spec["unmanaged"])
+            # Reasons belong to this sheet only; the reconcile report is app-wide.
+            row["skipped"] = {
+                item["id"]: outcomes.get(item["id"]) or skip_reasons.get(item["id"]) or "unmanaged"
+                for item in sheet_spec["unmanaged"]
+            }
     # Fail closed: a scaffold that the compiler cannot parse is not written.
     try:
         parse_spec(spec)
@@ -192,6 +250,7 @@ def run(args: argparse.Namespace) -> int:
         app=args.app,
         selector=args.sheet,
         all_sheets=args.all,
+        declare=args.declare,
     )
     durable_bytes(output, dump(spec).encode("utf-8"))
     print(

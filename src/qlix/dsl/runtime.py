@@ -862,10 +862,11 @@ async def _require_final_target(
             unexpected = live_children - expected_children - allowed_unmanaged
             if unexpected or not expected_children <= live_children:
                 raise ApplyError(f"Final target child graph differs: {key}.")
-            if key in unmanaged and entity["kind"] == "sheet":
-                # Preserved cells are part of the expected target, not a difference.
+            if entity["kind"] == "sheet":
+                # Preserved cells and Engine-owned geometry are part of the expected
+                # target, not a difference.
                 declared[key]["properties"] = preserve_unmanaged_cells(
-                    declared[key]["properties"], live[key], unmanaged[key]
+                    declared[key]["properties"], live[key], unmanaged.get(key, set())
                 )
     for entity in entities:
         if not matches_declared(declared[entity["id"]]["properties"], live[entity["id"]]):
