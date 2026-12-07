@@ -250,3 +250,20 @@ async def test_a_definition_of_the_wrong_type_is_refused():
 async def test_an_untrustworthy_variable_inventory_is_refused(reply, message):
     with pytest.raises(QlikEngineError, match=message):
         await read(Engine(GetVariables=reply))
+
+
+@pytest.mark.parametrize(
+    ("reply", "message"),
+    [
+        ({"qList": [{"qInfo": {}}]}, "missing or duplicate sheet ID"),
+        (
+            {"qList": [{"qInfo": {"qId": "s"}}, {"qInfo": {"qId": "s"}}]},
+            "missing or duplicate sheet ID",
+        ),
+        ({"qList": [{"qInfo": {"qId": "s"}, "qMeta": {"title": 3}}]}, "Sheet title"),
+        ({"qList": {"qInfo": {"qId": "s"}}}, "did not return a sheet list"),
+    ],
+)
+async def test_an_untrustworthy_sheet_list_is_refused(reply, message):
+    with pytest.raises(QlikEngineError, match=message):
+        await read(Engine(GetObjects=reply))
