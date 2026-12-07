@@ -539,11 +539,10 @@ def _read_route(args: argparse.Namespace) -> tuple[str | None, Any]:
 
         preference = load_preference()
         if preference is not None:
-            transport, name = preference
-            if transport == "direct":
-                args.profile = name
+            if preference.transport == "direct":
+                args.profile = preference.name
             else:
-                args.connection = name
+                args.connection = preference.name
     values = {
         "--profile": args.profile,
         "--engine-url": args.engine_url,
@@ -643,18 +642,22 @@ def _inventory(args: argparse.Namespace) -> Any:
         if preference is None:
             args.connection = os.getenv("QLIK_CONNECTION") or "default"
         else:
-            transport, name = preference
-            if transport == "direct":
+            if preference.transport == "direct":
                 if args.op == "apps" and args.source == "qrs":
                     raise ValueError("QRS requires a browser broker; pass --connection NAME.")
                 if args.op != "apps" and selected_app(args) is None and args.app_name is None:
-                    raise ValueError("Supply an app UUID or --app-name with a PEM profile.")
+                    if preference.app is None:
+                        raise ValueError(
+                            "Supply an app UUID, --app-name, or remember one with "
+                            "qlix use APP --profile NAME."
+                        )
+                    args.app = preference.app
                 return asyncio.run(
                     _direct(
                         argparse.Namespace(
                             **vars(args),
                             direct_op=args.op,
-                            profile=name,
+                            profile=preference.name,
                             engine_url=None,
                             cert_dir=None,
                             user_directory=None,
@@ -663,11 +666,31 @@ def _inventory(args: argparse.Namespace) -> Any:
                         )
                     )
                 )
-            args.connection = name
+            args.connection = preference.name
     return broker.run_command(args)
 
 
-BROKER_ONLY = {"use", "inspect", "script-hash", "masters"}
+BROKER_ONLY = {"inspect", "script-hash", "masters"}
+
+
+def _use(args: argparse.Namespace) -> Any:
+    """Remember an app: on disk for a PEM profile, in the broker for browser SSO."""
+    from .inventory_setup import broker_name, load_preference, remember_app
+
+    profile = getattr(args, "profile", None)
+    if profile is None and getattr(args, "connection", None) is None:
+        preference = load_preference()
+        if preference is not None and preference.transport == "direct":
+            profile = preference.name
+    if profile is None:
+        args.connection = broker_name("qlix use", args.connection)
+        return broker.run_command(args)
+    if getattr(args, "context", None):
+        raise ValueError(
+            f"--context names a browser-broker context, but the PEM profile {profile!r} "
+            "saves its app locally. Drop --context, or pass --connection NAME."
+        )
+    return remember_app(args.app, profile)
 
 
 def _resolve_broker(args: argparse.Namespace) -> None:
@@ -696,6 +719,8 @@ def _run(args: argparse.Namespace) -> Any:
         return configure(args.profile, args.connection)
     if args.op in INVENTORY_HELP:
         return _inventory(args)
+    if args.op == "use":
+        return _use(args)
     _resolve_broker(args)
     if args.op == "app" and args.app_op == "export":
         from .app_export import run as run_app_export

@@ -4,6 +4,10 @@ The goal is to create or update a native Qlik app from Git-tracked **QVS load sc
 
 The pitch has prior art. [Prior art](docs/prior-art.md) records what Git-driven Qlik deployment already does, which claims would be false, and why ownership beats snapshotting.
 
+## Unreleased
+
+- `qlix use APP_UUID --profile work`, or `qlix use APP_UUID` under a saved PEM default, remembers one app beside the saved connection, so bare `qlix sheets` and `qlix fields` read it. An explicit UUID or `--app-name` still wins, and a remembered app never changes the transport: browser SSO keeps its app per context inside the broker, and `--context` is refused for a PEM profile instead of being silently ignored. `qlix setup --show` reports the saved app; `qlix setup --clear` forgets it with the saved default. The private `inventory.json` gains an optional `app` key, and a file without it keeps loading, so an existing setup needs no migration.
+
 ## Released in [0.5.2](https://pypi.org/project/qlix/0.5.2/)
 
 - `qlix inventory --app UUID` reports what an app already declares: its sheets, master dimensions and measures with their definitions, and its variable definitions. It reads QIX only, so a ready SSO broker or a direct certificate both work. It is metadata only — `rowData: not_read`, `variableValues: not_evaluated`, `objectProperties: not_read` — lists the `engineMethods` it may call, and sorts by ID so two runs over an unchanged app compare equal. Live direct-PEM run on 2026-12-07 (Cadastre, private WIP and its published copy): 5 sheets, 52 dimensions, 13 measures, 7 variables, master `qMetaDef` titles present on all 65 masters, and a repeat run byte-identical. The broker dispatch was then proven live the same day over `--connection` with an already-signed-in `terminal-browser` tab: three apps matched their PEM reports apart from `scope.transport`. A later pair of reports caught real drift in the published copy (6 sheets, 8 variables), which is the point of the command. Published base sheets were visible to that identity; community sheets were not present, so they stay unverified.

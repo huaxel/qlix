@@ -1171,22 +1171,27 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         help="disconnect all active connections and clean up stale sockets",
     )
     for op in ("apps", "use", "sheets", "fields"):
-        summary = INVENTORY_HELP.get(op, "Remember an app for this connection context")
+        summary = INVENTORY_HELP.get(op, "Remember an app for a broker context or a PEM profile")
         a = sub.add_parser(op, help=summary, description=summary)
+        if op == "use":
+            # A PEM profile saves the app on disk; a broker keeps it per context.
+            choice = a.add_mutually_exclusive_group()
+            choice.add_argument("--connection", default=None, help="browser SSO broker name")
+            choice.add_argument("--profile", help="existing PEM profile name")
+            a.add_argument("app", type=UUID, metavar="APP_UUID")
+            a.add_argument(
+                "--context",
+                default=os.getenv("QLIK_CONTEXT"),
+                help="broker context to remember the app in (browser SSO only)",
+            )
+            continue
         a.add_argument(
             "--connection",
             default=None,
-            help=(
-                "SSO broker name (default: QLIK_CONNECTION or default)"
-                if op == "use"
-                else "SSO broker name (overrides the saved default connection)"
-            ),
+            help="SSO broker name (overrides the saved default connection)",
         )
-        if op == "use":
-            a.add_argument("app", type=UUID, metavar="APP_UUID")
-        else:
-            add_app_selector(a, allow_name=op != "apps")
-            add_inventory_options(a, op)
+        add_app_selector(a, allow_name=op != "apps")
+        add_inventory_options(a, op)
         if op == "apps":
             a.add_argument("--source", choices=("engine", "qrs"), default="engine")
         else:
