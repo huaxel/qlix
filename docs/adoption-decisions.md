@@ -338,6 +338,52 @@ missing and are now added:
 With those, **all five objects on the sheet are managed**, the specification
 declares nothing unmanaged, and the plan is still `no_changes_observed`.
 
+## Automated declaration (`--declare`)
+
+Hand-promoting 605 cells is not a plan, so `app scaffold-sheet --declare` proposes
+a declaration for every object it can reproduce: text tiles, tables, pivots and
+filter panes with their child listboxes (inline and referenced members, declared
+sort criteria, verbatim number formats, child titles). The rule is that a
+declaration survives only if compiling it reproduces the live object; everything
+else is demoted back to `unmanaged` with a reason, repeating until stable.
+
+On Koios HR V1 that yields **96 declared objects (125 entities including child
+listboxes)** out of 605 cells, and the result adopts as written:
+
+| Check | Result |
+| --- | --- |
+| `app scaffold-sheet --declare --all` | 96 objects / 125 entities declared, 509 unmanaged |
+| `app adopt` | `adoptable` — **167/167 entities `matches`** |
+| `app plan --baseline` | `no_changes_observed` |
+
+What stays unmanaged, and why:
+
+| Reason | Count |
+| --- | --- |
+| extension or unsupported type (nav buttons, Vizlib, SenseNova, KPI, bar, line, pie, container, variable input) | ~330 |
+| table with more than one measure | 17 |
+| text tile without markdown | 22 |
+| does not reproduce the live object | 83 |
+
+Three facts the converter forced into the open:
+
+1. **Cell `bounds` are not derivable on every sheet.** A responsive sheet with its
+   own height, or one on the large grid resolution, projects `rowspan: 1` to 6.55%
+   where `100 / rows` says 3.03%. The specification still owns
+   `col`/`row`/`colspan`/`rowspan`; only the projection is taken from live, and only
+   on such sheets, so a plain 24×23 sheet still catches `bounds` drift. A baseline
+   therefore records `layoutOptions`/`gridResolution`/`height`, because it is
+   re-validated against itself later.
+2. **A filter child's title is independent of its dimension's field labels.** One
+   Qlik-built listbox stores `title: "DNI Actif"` while its `qFieldLabels` keep
+   `=DNI & '-' & Name`. The DSL conflated the two, so `listbox_options` now accepts
+   a literal `title` or a `title_expression`, and the dimension keeps the field
+   label. An earlier note here claimed the export's view of a child differed from
+   the live object; that was wrong — a direct comparison of the two shows identical
+   properties — and the real cause was this conflation.
+3. **A child's title can be an expression** (`$(t.Month)`), which the label
+   fallback used to mangle into text.
+
 ## Independent review
 
 The change set was reviewed read-only by a second model before landing. Two

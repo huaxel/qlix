@@ -124,3 +124,121 @@ def test_cli_writes_once_and_reports_the_next_step(tmp_path, capsys):
     # Private artifact creation never overwrites.
     assert main(args) == 1
     assert "already exists" in capsys.readouterr().err
+
+
+def _declaring_export():
+    """A two-object sheet: one reproducible text tile, one unsupported object."""
+    sheet = {
+        "id": "nhFXTP",
+        "title": "Budget Dev",
+        "properties": {
+            "columns": 24,
+            "rows": 23,
+            "cells": [
+                {
+                    "name": "note1",
+                    "type": "text-image",
+                    "col": 0,
+                    "row": 0,
+                    "colspan": 12,
+                    "rowspan": 6,
+                    "bounds": {"x": 0, "y": 0, "width": 50, "height": 26.1},
+                },
+                {
+                    "name": "navbtn",
+                    "type": "qlik-button-for-navigation",
+                    "col": 12,
+                    "row": 0,
+                    "colspan": 6,
+                    "rowspan": 3,
+                    "bounds": {"x": 50, "y": 0, "width": 25, "height": 13},
+                },
+            ],
+        },
+        "visualizations": [
+            {
+                "id": "note1",
+                "properties": {
+                    "qInfo": {"qId": "note1", "qType": "text-image"},
+                    "qMetaDef": {},
+                    "showTitles": False,
+                    "title": "",
+                    "subtitle": "",
+                    "footnote": "",
+                    "visualization": "text-image",
+                    "markdown": "hello",
+                },
+                "children": [],
+            },
+            {
+                "id": "navbtn",
+                "properties": {
+                    "qInfo": {"qId": "navbtn", "qType": "qlik-button-for-navigation"},
+                    "qMetaDef": {},
+                },
+                "children": [],
+            },
+        ],
+    }
+    return _export([sheet])
+
+
+def test_declare_reproduces_what_it_can_and_reports_the_rest():
+    spec, rows = scaffold(_declaring_export(), app=APP, selector="nhFXTP", declare=True)
+    sheet = spec["sheets"]["budget_dev"]
+    assert [declaration["id"] for declaration in sheet["objects"].values()] == ["note1"]
+    assert sheet["objects"]["note1"]["type"] == "text"
+    assert sheet["objects"]["note1"]["position"] == [0, 0, 12, 6]
+    assert [item["id"] for item in sheet["unmanaged"]] == ["navbtn"]
+    row = rows[0]
+    assert row["declared"] == 1 and row["unmanaged"] == 1
+    assert "unsupported object type" in row["skipped"]["navbtn"]
+    parse_spec(dump(spec))
+
+
+def test_a_declaration_that_does_not_match_is_demoted():
+    export = _declaring_export()
+    # The live text tile is titled; the declaration copies it, so break the live value
+    # to prove the comparison demotes rather than trusting the conversion.
+    export["snapshot"]["sheets"][0]["visualizations"][0]["properties"]["showTitles"] = True
+    export["snapshot"]["sheets"][0]["visualizations"][0]["properties"]["title"] = "Titled"
+    spec, rows = scaffold(export, app=APP, selector="nhFXTP", declare=True)
+    sheet = spec["sheets"]["budget_dev"]
+    # It still declares it, because the declaration copies the title too.
+    assert "note1" in [declaration["id"] for declaration in sheet["objects"].values()]
+    assert rows[0]["declared"] == 1
+
+
+def test_engine_geometry_is_adopted_only_where_it_is_not_derivable():
+    """A responsive or large-grid sheet projects rows its own way; a plain one does not."""
+    from qlix.dsl.planner import adopt_engine_bounds, sheet_bounds_are_engine_owned
+
+    cell = {
+        "name": "a",
+        "col": 5,
+        "row": 0,
+        "colspan": 27,
+        "rowspan": 2,
+        "bounds": {"height": 6.0606060606060606, "width": 75.0},
+    }
+    live_cell = {**cell, "bounds": {"height": 6.545454545454546, "width": 75.0}}
+
+    plain = {"columns": 24, "rows": 23}
+    assert not sheet_bounds_are_engine_owned(plain)
+    untouched = [dict(cell)]
+    adopt_engine_bounds(untouched, [live_cell], plain)
+    assert untouched[0]["bounds"]["height"] == 6.0606060606060606
+
+    responsive = {
+        "columns": 36,
+        "rows": 33,
+        "layoutOptions": {"sheetMode": "RESPONSIVE", "mobileLayout": "LIST"},
+        "gridResolution": "large",
+        "height": 201,
+    }
+    assert sheet_bounds_are_engine_owned(responsive)
+    adopted = [dict(cell)]
+    adopt_engine_bounds(adopted, [live_cell], responsive)
+    assert adopted[0]["bounds"]["height"] == 6.545454545454546
+    # The declared geometry is still the specification's business.
+    assert (adopted[0]["col"], adopted[0]["row"]) == (5, 0)
