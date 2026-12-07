@@ -2,6 +2,8 @@
 
 The goal is to create or update a native Qlik app from Git-tracked **QVS load scripts and sheet YAML**, using one declarative manifest. Add a read-only way for people and agents to discover the data model and its verified business relationships. Keep deployment identities, permission grants, live snapshots, and recovery artifacts outside the authoring repo.
 
+The pitch has prior art. [Prior art](docs/prior-art.md) records what Git-driven Qlik deployment already does, which claims would be false, and why ownership beats snapshotting.
+
 ## Released in [0.5.1](https://pypi.org/project/qlix/0.5.1/)
 
 - `qlix` with no arguments prints the command overview instead of failing with a usage error, and lists starting points for offline checks, browser SSO and PEM.
