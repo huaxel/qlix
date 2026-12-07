@@ -25,6 +25,7 @@ _DECLARABLE = {
     "table": "table",
     "filterpane": "filter",
     "pivot-table": "pivot",
+    "kpi": "kpi",
 }
 
 #: qlix preset number formats, keyed by the qType/decimal/shape it produces.
@@ -135,6 +136,10 @@ class ObjectBuilder:
             meta = properties.get("qMetaDef") or {}
             measure = properties.get("qMeasure") or {}
             preset, override = _number_format(measure)
+            # Qlik copies the master's format into the referencing object, so the
+            # declaration must state it verbatim rather than rely on a preset.
+            if isinstance(measure.get("qNumFormat"), dict) and measure["qNumFormat"]:
+                override = measure["qNumFormat"]
             specification = {
                 "library_id": library_id,
                 "label": meta.get("title") or measure.get("qLabel") or "",
@@ -353,6 +358,44 @@ def _table_declaration(
     return declaration
 
 
+_KPI_FONT = {"S": "small", "M": "medium", "L": "large"}
+
+
+def _kpi_declaration(
+    builder: ObjectBuilder, properties: dict[str, Any], library: dict[str, Any]
+) -> dict[str, Any]:
+    cube = properties.get("qHyperCubeDef") or {}
+    if cube.get("qDimensions"):
+        raise _Skip("KPI with dimensions")
+    entries = cube.get("qMeasures") or []
+    if len(entries) != 1:
+        raise _Skip("KPI without exactly one measure")
+    if properties.get("useLink"):
+        # A sheet link is a reference into this app's sheet IDs; declaring it would
+        # claim a target this converter does not resolve.
+        raise _Skip("KPI with a sheet link")
+    declaration: dict[str, Any] = {
+        "type": "kpi",
+        "measure": builder.measure(entries[0], library),
+    }
+    version = properties.get("version")
+    if isinstance(version, str) and version:
+        declaration["renderer_version"] = version
+    behavior = properties.get("layoutBehavior")
+    if behavior in ("relative", "responsive"):
+        declaration["layout_behavior"] = behavior
+    align = properties.get("textAlign")
+    if align in ("left", "center", "right"):
+        declaration["kpi_text_align"] = align
+    if isinstance(properties.get("showMeasureTitle"), bool):
+        declaration["kpi_show_measure_title"] = properties["showMeasureTitle"]
+    font = properties.get("fontSize")
+    if font in _KPI_FONT:
+        declaration["kpi_font_size"] = _KPI_FONT[font]
+    _common(declaration, properties, emits_show_details=False)
+    return declaration
+
+
 def _declaration_for(
     builder: ObjectBuilder,
     cell: dict[str, Any],
@@ -371,6 +414,8 @@ def _declaration_for(
         declaration = _filter_declaration(builder, properties, live.get("children") or [], library)
     elif dsl_type == "pivot":
         declaration = _pivot_declaration(builder, properties, library)
+    elif dsl_type == "kpi":
+        declaration = _kpi_declaration(builder, properties, library)
     else:
         declaration = _table_declaration(builder, properties, library)
     declaration["id"] = cell["name"]
