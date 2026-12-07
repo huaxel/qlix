@@ -45,7 +45,7 @@ The Unix broker owns the browser and serializes Engine calls.
 - Repeated metadata commands for the same app reuse that app's Engine socket and document handle. Switching apps or running a transient syntax check closes the old socket first; a syntax-check socket is not retained.
 - Failed operations are not replayed.
 - `connections` reports `engine_socket_opens` (successful opens for that broker) and `engine_session_cached` (a retained session, not a liveness probe). It reports local broker status, not Engine health.
-- Use `--connection NAME` on inspection commands or set `QLIK_CONNECTION`. `use UUID --context NAME` remembers an app for `sheets` and `fields` for the lifetime of the broker.
+- Use `--connection NAME` on inspection commands or set `QLIK_CONNECTION`. `use UUID --context NAME` remembers an app for `sheets` and `fields` for the lifetime of the broker; `use UUID --profile NAME` remembers one on disk for a PEM profile, until another `use`, an explicit selector, or `qlix setup --clear`.
 - `apps` defaults to Engine `GetDocList`; `--source qrs` uses the session's configured QRS access without opening an Engine socket. `masters` compares the QRS master inventory against QIX and refuses to write a file if they disagree.
 - Disconnect affects all users of that named local connection.
 

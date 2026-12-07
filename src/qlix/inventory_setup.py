@@ -3,8 +3,10 @@
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 from .artifacts import durable_json
 from .broker import checked_name
@@ -13,25 +15,54 @@ from .direct_config import direct_config_path, direct_profile_names, load_direct
 Transport = Literal["direct", "broker"]
 
 
+@dataclass(frozen=True)
+class Preference:
+    """The saved default: a transport, its name, and an optional remembered app."""
+
+    transport: Transport
+    name: str
+    app: UUID | None = None
+
+
 def _path() -> Path:
     return direct_config_path().with_name("inventory.json")
 
 
-def load_preference() -> tuple[Transport, str] | None:
+def _app(value: object) -> UUID:
+    if isinstance(value, str) and value.strip():
+        try:
+            return UUID(value)
+        except ValueError:
+            pass
+    raise ValueError("Invalid inventory preference; run qlix setup again.")
+
+
+def _preference(value: object) -> Preference:
+    if isinstance(value, dict) and set(value) in (
+        {"transport", "name"},
+        {"transport", "name", "app"},
+    ):
+        name = value["name"]
+        if isinstance(name, str) and name.strip():
+            if value["transport"] == "direct":
+                return Preference("direct", name, _optional_app(value))
+            if value["transport"] == "broker":
+                return Preference("broker", checked_name(name), _optional_app(value))
+    raise ValueError("Invalid inventory preference; run qlix setup again.")
+
+
+def _optional_app(value: dict[str, object]) -> UUID | None:
+    return _app(value["app"]) if "app" in value else None
+
+
+def load_preference() -> Preference | None:
     try:
         value = json.loads(_path().read_bytes())
     except FileNotFoundError:
         return None
     except ValueError as exc:
         raise ValueError("Invalid inventory preference; run qlix setup again.") from exc
-    if isinstance(value, dict) and value.keys() == {"transport", "name"}:
-        name = value["name"]
-        if isinstance(name, str) and name.strip():
-            if value["transport"] == "direct":
-                return "direct", name
-            if value["transport"] == "broker":
-                return "broker", checked_name(name)
-    raise ValueError("Invalid inventory preference; run qlix setup again.")
+    return _preference(value)
 
 
 def broker_name(command: str, explicit: str | None) -> str:
@@ -41,30 +72,32 @@ def broker_name(command: str, explicit: str | None) -> str:
     preference = load_preference()
     if preference is None:
         return os.getenv("QLIK_CONNECTION") or "default"
-    transport, name = preference
-    if transport == "direct":
+    if preference.transport == "direct":
         raise ValueError(
             f"{command} needs a browser broker, but the default connection is PEM profile "
-            f"{name!r}. Pass --connection NAME."
+            f"{preference.name!r}. Pass --connection NAME."
         )
-    return name
+    return preference.name
 
 
 def describe() -> dict[str, str]:
     """Report the connection read-only commands will use, and where it came from."""
     preference = load_preference()
     if preference is not None:
-        transport, name = preference
         source = "setup"
+        transport, name, app = preference.transport, preference.name, preference.app
     elif os.getenv("QLIK_CONNECTION"):
-        transport, name, source = "broker", os.environ["QLIK_CONNECTION"], "environment"
+        source, transport, name, app = "environment", "broker", os.environ["QLIK_CONNECTION"], None
     else:
-        transport, name, source = "broker", "default", "builtin"
-    return {"source": source, "transport": transport, "name": name, "path": str(_path())}
+        source, transport, name, app = "builtin", "broker", "default", None
+    report = {"source": source, "transport": transport, "name": name, "path": str(_path())}
+    if app is not None:
+        report["app"] = str(app)
+    return report
 
 
 def clear() -> dict[str, object]:
-    """Remove the saved default; clearing an absent default succeeds."""
+    """Remove the saved default, including a remembered app; an absent default succeeds."""
     path = _path()
     try:
         path.unlink()
@@ -95,6 +128,24 @@ def _prompt() -> tuple[Transport, str]:
     raise ValueError("Invalid selection; no preference changed.")
 
 
+def _checked(transport: Transport, name: str) -> tuple[Transport, str]:
+    if transport == "direct":
+        load_direct_profile(name)
+    else:
+        checked_name(name)
+    return transport, name
+
+
+def _store(transport: Transport, name: str, app: UUID | None) -> dict[str, str]:
+    path = _path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    result = {"transport": transport, "name": name}
+    if app is not None:
+        result["app"] = str(app)
+    durable_json(path, result, replace=True)
+    return result
+
+
 def configure(profile: str | None, connection: str | None) -> dict[str, str]:
     transport: Transport
     if profile is not None:
@@ -103,12 +154,22 @@ def configure(profile: str | None, connection: str | None) -> dict[str, str]:
         transport, name = "broker", connection
     else:
         transport, name = _prompt()
-    if transport == "direct":
-        load_direct_profile(name)
-    else:
-        checked_name(name)
-    path = _path()
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    result = {"transport": transport, "name": name}
-    durable_json(path, result, replace=True)
-    return result
+    transport, name = _checked(transport, name)
+    return _store(transport, name, None)
+
+
+def remember_app(app: UUID, profile: str | None) -> dict[str, str]:
+    """Save an app for a PEM profile, keeping any other saved default untouched.
+
+    A browser broker keeps its remembered app in the broker itself, per context, so
+    this raises rather than duplicating that state on disk.
+    """
+    if profile is None:
+        preference = load_preference()
+        if preference is None or preference.transport != "direct":
+            raise ValueError(
+                "Save a PEM default first (qlix setup --profile NAME), or pass --profile NAME."
+            )
+        profile = preference.name
+    transport, name = _checked("direct", profile)
+    return _store(transport, name, app)

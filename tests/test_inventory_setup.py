@@ -330,3 +330,106 @@ def test_show_reports_an_invalid_saved_default_instead_of_hiding_it(config, caps
     (config / "inventory.json").write_text("{}")
     assert main(["setup", "--show"]) == 1
     assert "Invalid inventory preference" in json.loads(capsys.readouterr().err)["error"]
+
+
+def test_use_remembers_an_app_for_a_pem_profile(config, monkeypatch, capsys):
+    monkeypatch.setattr(broker, "ask", lambda *a, **k: pytest.fail("must not ask a broker"))
+    monkeypatch.setattr(certificate, "certificate_session", lambda *a, **k: pytest.fail("no TLS"))
+    assert main(["use", str(APP), "--profile", "work"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "transport": "direct",
+        "name": "work",
+        "app": str(APP),
+    }
+    preference = config / "inventory.json"
+    assert json.loads(preference.read_bytes()) == {
+        "transport": "direct",
+        "name": "work",
+        "app": str(APP),
+    }
+    assert preference.stat().st_mode & 0o777 == 0o600
+    assert (config / "config.toml").read_bytes() == PROFILE
+
+
+def test_remembered_app_drives_bare_sheets_and_fields(config, monkeypatch, capsys):
+    other = UUID("00000000-0000-4000-8000-000000000002")
+    calls = []
+
+    class Session:
+        async def open_doc(self, app):
+            calls.append(app)
+            return object()
+
+    @asynccontextmanager
+    async def direct(url, cert_dir, *, app=None, **_):
+        yield Session()
+
+    async def list_sheets(_session, _doc):
+        return [{"id": "overview", "title": "Overview"}]
+
+    async def list_fields(_session, _doc):
+        return ["Field"]
+
+    monkeypatch.setattr(broker, "ask", lambda *a, **k: pytest.fail("must not fall back"))
+    monkeypatch.setattr(certificate, "certificate_session", direct)
+    monkeypatch.setattr(inspection, "list_sheets", list_sheets)
+    monkeypatch.setattr(inspection, "list_fields", list_fields)
+    assert main(["setup", "--profile", "work"]) == 0
+    capsys.readouterr()
+    assert main(["use", str(APP)]) == 0
+    capsys.readouterr()
+    assert main(["sheets"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["id"] == "overview"
+    assert main(["fields"]) == 0
+    assert json.loads(capsys.readouterr().out) == ["Field"]
+    # An explicit app still wins over the remembered one, so one remembered app
+    # never becomes the only app a shell can read.
+    assert main(["sheets", str(other)]) == 0
+    capsys.readouterr()
+    assert calls == [str(APP), str(APP), str(other)]
+
+
+def test_show_reports_a_remembered_app_until_it_is_cleared(config, capsys):
+    assert main(["setup", "--profile", "work"]) == 0
+    capsys.readouterr()
+    assert main(["use", str(APP)]) == 0
+    capsys.readouterr()
+    assert main(["setup", "--show"]) == 0
+    assert json.loads(capsys.readouterr().out)["app"] == str(APP)
+    assert main(["setup", "--clear"]) == 0
+    capsys.readouterr()
+    assert main(["setup", "--show"]) == 0
+    assert "app" not in json.loads(capsys.readouterr().out)
+
+
+def test_use_refuses_a_broker_context_for_a_pem_profile(config, capsys):
+    assert main(["setup", "--profile", "work"]) == 0
+    capsys.readouterr()
+    assert main(["use", str(APP), "--context", "t1"]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "--context" in error and "PEM profile 'work'" in error
+    assert json.loads((config / "inventory.json").read_bytes()) == {
+        "transport": "direct",
+        "name": "work",
+    }
+
+
+def test_use_rejects_two_transports_before_doing_anything():
+    with pytest.raises(SystemExit) as exc:
+        main(["use", str(APP), "--profile", "work", "--connection", "work"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [
+        {"transport": "direct", "name": "work", "app": "not-a-uuid"},
+        {"transport": "direct", "name": "work", "app": ""},
+        {"transport": "direct", "name": "work", "app": 7},
+        {"transport": "direct", "name": "work", "app": str(APP), "extra": 1},
+    ],
+)
+def test_an_invalid_remembered_app_is_reported_not_ignored(saved, config, capsys):
+    (config / "inventory.json").write_text(json.dumps(saved))
+    assert main(["setup", "--show"]) == 1
+    assert "Invalid inventory preference" in json.loads(capsys.readouterr().err)["error"]

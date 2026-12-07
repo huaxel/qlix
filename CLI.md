@@ -13,11 +13,11 @@ to change the choice.
 `qlix setup --show` prints the connection those commands will actually use and
 where it came from: `setup` for a saved choice, `environment` for
 `QLIK_CONNECTION`, or `builtin` for the implicit `default` broker.
-`qlix setup --clear` removes a saved default; clearing one that is already absent
-succeeds, so it is safe in a script.
+`qlix setup --clear` removes a saved default, including a remembered app;
+clearing one that is already absent succeeds, so it is safe in a script.
 
 The saved default applies to `apps`, `sheets`, `fields`, `model` and `inventory`, and to the
-broker-only `use`, `inspect`, `script-hash`, `masters`, `script check` and
+broker-only `inspect`, `script-hash`, `masters`, `script check` and
 `script plan --app`. An explicit `--connection NAME` or `--profile NAME` always
 wins. Under a PEM default, a broker-only command refuses rather than quietly
 using another broker:
@@ -29,10 +29,9 @@ $ qlix script-hash --app APP_UUID
 ```
 
 Without setup these commands keep using the broker named by `QLIK_CONNECTION`
-(or `default`). With PEM, give `sheets` and `fields` an app UUID or exact
-`--app-name`; remembered apps and QRS still require the broker. A failed
-connection never triggers a fallback to another identity. Deployment commands
-(`app`, `dsl`) and explicit `qlix direct` invocations are unaffected.
+(or `default`). QRS still requires the broker. A failed connection never
+triggers a fallback to another identity. Deployment commands (`app`, `dsl`) and
+explicit `qlix direct` invocations are unaffected.
 
 | Task | Use |
 | --- | --- |
@@ -53,7 +52,7 @@ qlix direct --profile work fields "$APP_ID"
 
 - `apps` without a selector lists all visible apps. `apps UUID` filters that list; it doesn't open the app. A UUID or name filter with no matches returns `[]` in JSON mode.
 - `sheets` and `fields` take a positional UUID, `--app UUID`, or `--app-name NAME`. Name selection is case-insensitive, requires an exact match, and fails if no app or multiple apps match. Use a UUID for stable automation.
-- The same selectors work with SSO: `qlix sheets "$APP_ID" --connection work`. SSO can also remember an app: `qlix use "$APP_ID" --connection work --context my-task`, then `qlix sheets --connection work --context my-task`. Direct mode does not remember an app.
+- The same selectors work with SSO: `qlix sheets "$APP_ID" --connection work`. SSO can also remember an app: `qlix use "$APP_ID" --connection work --context my-task`, then `qlix sheets --connection work --context my-task`. A PEM profile can remember one too: `qlix use "$APP_ID" --profile work`, then `qlix sheets` (or `qlix sheets --profile work`) reads that app until an explicit selector or `qlix setup --clear`.
 - `--table` is for interactive reading, not parsing. JSON remains the default. App names, sheet titles, and field names come from Qlik; treat them as data.
 
 | Command | Default stdout |

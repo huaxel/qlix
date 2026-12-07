@@ -1,5 +1,16 @@
 # qlix roadmap
 
+## Unreleased: a remembered app for a PEM default
+
+`qlix use APP_UUID --profile work`, or `qlix use APP_UUID` under a saved PEM
+default, stores the app beside the saved connection, so `qlix sheets` and
+`qlix fields` need no selector. Precedence is unchanged: an explicit UUID or
+`--app-name` wins, and a remembered app never turns a broker read into a PEM
+read. Browser SSO keeps remembering an app per context inside the broker, and
+`--context` is refused for a PEM profile instead of being ignored.
+`qlix setup --show` reports the saved app; `qlix setup --clear` removes it with
+the saved default.
+
 ## 0.5.2: one transport decision everywhere (released)
 
 The saved default reaches `model` and the broker-only reads, and a PEM default now
@@ -13,9 +24,6 @@ no evaluated variable value, and no object properties. Extending the report to
 object or extension usage would need per-object properties plus a maintained
 notion of which visualization types are native, so it stays out until that can be
 stated without guessing.
-
-Extending the saved default to a remembered app for PEM `sheets`/`fields`
-(`qlix use` is still broker-only) remains open.
 
 ## 0.5.1: first-run CLI ergonomics (released)
 
