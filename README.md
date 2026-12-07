@@ -147,6 +147,27 @@ Keep the export out of Git and store the private key in a private directory on t
 
 ## Inspect apps without writes
 
+### Choose a default connection once
+
+`apps`, `sheets`, and `fields` can use one saved choice instead of repeating
+`direct --profile work` or `--connection NAME`:
+
+```sh
+qlix setup                       # pick an existing PEM profile or name a broker
+qlix setup --profile work
+qlix setup --connection work
+qlix apps --match vehicle --table
+qlix sheets --app-name "Vehicle overview" --table
+```
+
+Setup stores only the chosen name in `$XDG_CONFIG_HOME/qlix/inventory.json`
+(mode `0600`). It does not connect, sign in, copy certificates, or change any
+deployment policy. An explicit `--connection NAME` overrides it, and a failure
+never falls back to another identity. With a PEM default, `sheets` and `fields`
+need an app UUID or exact `--app-name`, and `--source qrs` needs a broker.
+Without setup these commands keep using the broker named by `QLIK_CONNECTION`
+(or `default`). Other commands, including `qlix use`, are unchanged.
+
 - `inspect` captures app structure and master definitions, not data pages, in a new private directory: `app.json` (sheet snapshot), `library.json` (masters), and `state.json` (full generic-object inventory for repair tools). Treat definitions, field names, and embedded literals as sensitive.
 - `script-hash` returns a SHA-256 digest, not live script contents.
 - `qlix script check candidate.qvs` uses a transient Engine app; it does not reload, save, or open a persistent app. Use `--anchor-app UUID` if the proxy needs an app route and repeat `--seed-zero NAME` for parser defaults that a reload would otherwise assign. It reports a digest and error count, not raw Engine diagnostics.

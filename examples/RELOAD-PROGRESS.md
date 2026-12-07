@@ -1,7 +1,8 @@
 # Disposable persistent reload-progress acceptance
 
-This is a runbook, not evidence of a live pass. The Python helper
-`qlix.engine.reload.reload_open_document` is not the manifest reload workflow.
+The Python helper `qlix.engine.reload.reload_open_document` is used by the
+manifest reload workflow. The steps below describe how to test the helper
+directly for a custom caller, which owns its own save and readiness policy.
 Obtain explicit approval for script save, reload, and any later save or
 restoration. Use a disposable app with a known UUID, synthetic sources, and
 no `STORE`, shared outputs, reload tasks, or competing operators. Back up the
@@ -28,3 +29,15 @@ original script and record its digest and the app's reload state privately.
 
 Record the wheel revision, app scope, checkpoints and outcome outside Git.
 This fixture does not establish readiness or save ordering for any Atom module.
+
+## Live evidence through `app apply`
+
+In the [synthetic Atom PRI rehearsal](../docs/ui-driver-cdp.md#live-consumer-rehearsal),
+the published qlix 0.5.0 wheel's receipt-bound reload phase returned `verified`
+and `saved: true`. That phase calls `reload_open_document` before saving. The
+helper only returns after successful `DoReloadEx`, terminal `GetProgress(0)`
+and no reported progress errors. The manifest phase then checked the fixture's
+fields and verified script, reload time, and fields after reopening the app.
+The CLI did not expose a sanitized progress timeline; terminal success follows
+from the executed success checks, not a separately captured RPC trace. This
+verifies the manifest caller, not Atom's module-specific reload integration.

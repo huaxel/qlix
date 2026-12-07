@@ -10,6 +10,11 @@ OTHER = "00000000-0000-4000-8000-000000000001"
 ROWS = [{"id": APP.upper(), "name": "Target"}, {"id": OTHER, "name": "Other"}]
 
 
+@pytest.fixture(autouse=True)
+def isolate_inventory_preference(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+
 @pytest.mark.parametrize("source", ["engine", "qrs"])
 @pytest.mark.parametrize(
     ("selection", "expected"), [([], ROWS), ([APP], ROWS[:1]), (["--app", APP], ROWS[:1])]

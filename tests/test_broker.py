@@ -254,6 +254,7 @@ def make_env(tmp, **extra):
         HOME=tmp,
         PYTHONPATH=tmp,
         QLIX_RUNTIME_DIR=str(runtime),
+        XDG_CONFIG_HOME=tmp + "/config",
         XDG_STATE_HOME=tmp + "/state",
         QLIK_CONNECTION="work",
         LD_LIBRARY_PATH=os.environ.get("LD_LIBRARY_PATH") or "/nonexistent",

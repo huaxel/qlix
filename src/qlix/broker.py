@@ -1170,8 +1170,12 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         a = sub.add_parser(op, help=summary, description=summary)
         a.add_argument(
             "--connection",
-            default=os.getenv("QLIK_CONNECTION") or "default",
-            help="SSO broker name (default: QLIK_CONNECTION or default)",
+            default=(os.getenv("QLIK_CONNECTION") or "default") if op == "use" else None,
+            help=(
+                "SSO broker name (default: QLIK_CONNECTION or default)"
+                if op == "use"
+                else "SSO broker name (overrides the inventory setup preference)"
+            ),
         )
         if op == "use":
             a.add_argument("app", type=UUID, metavar="APP_UUID")
