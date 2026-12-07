@@ -1384,13 +1384,14 @@ async def test_qlikfile_export_refuses_before_connecting(
 async def test_export_refuses_incomplete_or_ambiguous_variable_inventory(reply):
     from types import SimpleNamespace
 
-    from qlix.app_export import _variable_definitions
+    from qlix.engine.client import QlikEngineError
+    from qlix.engine.inspection import list_variables
 
     async def rpc(*args):
         return reply
 
-    with pytest.raises(ApplyError):
-        await _variable_definitions(SimpleNamespace(rpc=rpc), SimpleNamespace(handle=1))
+    with pytest.raises(QlikEngineError):
+        await list_variables(SimpleNamespace(rpc=rpc), SimpleNamespace(handle=1))
 
 
 @pytest.mark.parametrize(

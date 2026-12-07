@@ -2,7 +2,7 @@
 
 A standalone CLI and Python library for the Qlik Sense Engine API (QIX), plus a declarative YAML DSL for frontend apps. It needs no Project Atom checkout, Dotfiles install, or organization-specific endpoint.
 
-- **Read** apps, sheets, fields, script hashes, and app structure snapshots.
+- **Read** apps, sheets, fields, master items, variables, script hashes, and app structure snapshots.
 - **Compare and apply** load scripts and frontend specs against reviewed, hash-bound plans.
 - **Connect** through browser SSO behind a proxy, or headless with a client certificate.
 
@@ -147,10 +147,18 @@ Keep the export out of Git and store the private key in a private directory on t
 
 ## Inspect apps without writes
 
+- `qlix inventory --app UUID` reports what the app currently declares: sheets, master dimensions, master measures, and variable definitions, with `counts` and explicit unknowns. It reads QIX only, so it runs over a ready SSO broker or a direct certificate, and it names its own bounds under `scope` (`rowData`, `variableValues`, `objectProperties`, `engineMethods`). Definitions are reported verbatim and can contain sensitive literals. It does not replace `model` (tables, fields, associations) or `app export` (object properties).
+- `inspect` captures app structure and master definitions, not data pages, in a new private directory: `app.json` (sheet snapshot), `library.json` (masters), and `state.json` (full generic-object inventory for repair tools). Treat definitions, field names, and embedded literals as sensitive.
+- `script-hash` returns a SHA-256 digest, not live script contents.
+- `qlix script check candidate.qvs` uses a transient Engine app; it does not reload, save, or open a persistent app. Use `--anchor-app UUID` if the proxy needs an app route and repeat `--seed-zero NAME` for parser defaults that a reload would otherwise assign. It reports a digest and error count, not raw Engine diagnostics.
+- Broker requests are capped at 4 MiB including JSON encoding. The broker does not expose arbitrary RPC or export rows.
+- Inspection commands never save or reload an app. Writes use separate guarded apply commands. A brokered apply requires a connection explicitly scoped for that write; standalone SSO applies do not use a broker.
+- The low-level `qlix.engine.client` library exposes Engine session/RPC methods to Python callers; do not assume those methods are read-only.
+
 ### Choose a default connection once
 
-`apps`, `sheets`, and `fields` can use one saved choice instead of repeating
-`direct --profile work` or `--connection NAME`:
+`apps`, `sheets`, `fields`, `model` and `inventory` can use one saved choice instead of
+repeating `direct --profile work` or `--connection NAME`:
 
 ```sh
 qlix setup                       # pick an existing PEM profile or name a broker
@@ -162,18 +170,16 @@ qlix sheets --app-name "Vehicle overview" --table
 
 Setup stores only the chosen name in `$XDG_CONFIG_HOME/qlix/inventory.json`
 (mode `0600`). It does not connect, sign in, copy certificates, or change any
-deployment policy. An explicit `--connection NAME` overrides it, and a failure
-never falls back to another identity. With a PEM default, `sheets` and `fields`
-need an app UUID or exact `--app-name`, and `--source qrs` needs a broker.
-Without setup these commands keep using the broker named by `QLIK_CONNECTION`
-(or `default`). Other commands, including `qlix use`, are unchanged.
-
-- `inspect` captures app structure and master definitions, not data pages, in a new private directory: `app.json` (sheet snapshot), `library.json` (masters), and `state.json` (full generic-object inventory for repair tools). Treat definitions, field names, and embedded literals as sensitive.
-- `script-hash` returns a SHA-256 digest, not live script contents.
-- `qlix script check candidate.qvs` uses a transient Engine app; it does not reload, save, or open a persistent app. Use `--anchor-app UUID` if the proxy needs an app route and repeat `--seed-zero NAME` for parser defaults that a reload would otherwise assign. It reports a digest and error count, not raw Engine diagnostics.
-- Broker requests are capped at 4 MiB including JSON encoding. The broker does not expose arbitrary RPC or export rows.
-- Inspection commands never save or reload an app. Writes use separate guarded apply commands. A brokered apply requires a connection explicitly scoped for that write; standalone SSO applies do not use a broker.
-- The low-level `qlix.engine.client` library exposes Engine session/RPC methods to Python callers; do not assume those methods are read-only.
+deployment policy. An explicit `--connection NAME` or `--profile NAME` overrides
+it, and a failure never falls back to another identity. With a PEM default,
+`sheets` and `fields` need an app UUID or exact `--app-name`, and `--source qrs`
+needs a broker. The same default covers the broker-only `use`, `inspect`,
+`script-hash`, `masters`, `script check` and `script plan --app`, which refuse
+under a PEM default instead of silently picking another broker. Without setup
+these commands keep using the broker named by `QLIK_CONNECTION` (or `default`).
+Deployment commands (`app`, `dsl`) are unaffected. `qlix setup --show` reports
+the effective default and whether it came from setup, `QLIK_CONNECTION`, or the
+built-in `default`; `qlix setup --clear` removes a saved default.
 
 ## Load scripts
 

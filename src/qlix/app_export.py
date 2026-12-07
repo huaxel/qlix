@@ -9,6 +9,7 @@ from typing import Any
 from .artifacts import durable_bytes
 from .dsl.runtime import ApplyError, capture_live, inspection_documents
 from .engine.client import Document, EngineSession, QlikEngineError
+from .engine.inspection import list_variables
 from .manifest import load_manifest
 from .policy import (
     READ,
@@ -21,45 +22,6 @@ from .policy import (
     resolve_target,
 )
 from .stoppable import StopRequested, run_stoppable
-
-
-async def _variable_definitions(session: EngineSession, doc: Document) -> list[dict[str, Any]]:
-    reply = await session.rpc(
-        doc.handle,
-        "GetVariables",
-        [
-            {
-                "qType": "variable",
-                "qShowReserved": False,
-                "qShowConfig": False,
-                "qShowSession": False,
-            }
-        ],
-    )
-    rows = reply.get("qList") if isinstance(reply, dict) else None
-    if not isinstance(rows, list):
-        raise ApplyError("Variable inventory is missing.")
-    definitions: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            raise ApplyError("Invalid variable entry.")
-        for flag in ("qIsConfig", "qIsReserved", "qIsScriptCreated"):
-            if flag in row and not isinstance(row[flag], bool):
-                raise ApplyError("Invalid variable classification.")
-        if row.get("qIsConfig") or row.get("qIsReserved"):
-            continue
-        name, definition = row.get("qName"), row.get("qDefinition")
-        if (
-            not isinstance(name, str)
-            or not name.strip()
-            or name in definitions
-            or not isinstance(definition, str)
-        ):
-            raise ApplyError("Variable definition missing or ambiguous.")
-        definitions[name] = {"name": name, "definition": definition}
-        if "qIsScriptCreated" in row:
-            definitions[name]["scriptCreated"] = row["qIsScriptCreated"]
-    return [definitions[name] for name in sorted(definitions)]
 
 
 async def _bookmark_inventory(session: EngineSession, doc: Document) -> list[dict[str, Any]]:
@@ -220,7 +182,7 @@ async def export_app(
     async with open_direct_session(target, READ) as session:
         doc = await session.open_doc(app)
         projection = _project_frontend(await capture_live(doc), app)
-        variables = await _variable_definitions(session, doc) if include_variables else None
+        variables = await list_variables(session, doc) if include_variables else None
         bookmarks = await _bookmark_inventory(session, doc) if include_bookmarks else None
     return _export_bundle(projection, app, endpoint, variables=variables, bookmarks=bookmarks)
 

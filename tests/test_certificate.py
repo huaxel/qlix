@@ -307,6 +307,27 @@ async def test_cli_model_reads_metadata_over_mutual_tls(tls_export, capsys):
     assert model["associations"][0]["tables"] == ["Customers", "Orders"]
 
 
+def test_missing_certificate_names_the_missing_file(tmp_path, capsys):
+    code = main(
+        [
+            "direct",
+            "--engine-url",
+            "wss://engine.invalid:4747",
+            "--cert-dir",
+            str(tmp_path),
+            "--user-directory",
+            "dir",
+            "--user-id",
+            "user",
+            "apps",
+        ]
+    )
+    assert code == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "Certificate file is missing" in error
+    assert str(tmp_path / "root.pem") in error
+
+
 def test_model_rejects_mixed_connection_settings(capsys):
     code = main(["model", "--app", str(APP), "--connection", "work", "--profile", "work"])
     assert code == 1

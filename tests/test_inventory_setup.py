@@ -118,3 +118,215 @@ def test_explicit_broker_overrides_setup_and_legacy_env_is_only_a_default(
         ("chosen", "apps"),
         ("explicit", "apps"),
     ]
+
+
+def test_model_uses_the_saved_default(config, monkeypatch, capsys):
+    from qlix import model as model_module
+
+    seen = []
+
+    @asynccontextmanager
+    async def direct(url, cert_dir, *, app=None, **_):
+        seen.append((url, str(cert_dir), app))
+
+        class Session:
+            async def open_doc(self, app_id):
+                assert app_id == str(APP)
+                return object()
+
+        yield Session()
+
+    async def read_model(_doc, *, transport, connection):
+        return {"transport": transport, "connection": connection}
+
+    monkeypatch.setattr(certificate, "certificate_session", direct)
+    monkeypatch.setattr(model_module, "read_model", read_model)
+    monkeypatch.setattr(broker, "ask", lambda *a, **k: pytest.fail("must not use a broker"))
+
+    assert main(["setup", "--profile", "work"]) == 0
+    capsys.readouterr()
+    assert main(["model", "--app", str(APP)]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "transport": "direct-certificate",
+        "connection": "work",
+    }
+    assert seen == [("wss://engine.invalid:4747", "/unused", APP)]
+
+    monkeypatch.setattr(broker, "ask", lambda name, **_: {"transport": name})
+    assert main(["setup", "--connection", "chosen"]) == 0
+    capsys.readouterr()
+    assert main(["model", "--app", str(APP)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"transport": "chosen"}
+
+
+def test_inventory_uses_the_saved_default(config, monkeypatch, capsys):
+    from qlix import app_inventory as inventory_module
+
+    seen = []
+
+    @asynccontextmanager
+    async def direct(url, cert_dir, *, app=None, **_):
+        seen.append((url, str(cert_dir), app))
+
+        class Session:
+            async def open_doc(self, app_id):
+                assert app_id == str(APP)
+                return object()
+
+        yield Session()
+
+    async def read_inventory(_session, _doc, *, transport, connection):
+        return {"transport": transport, "connection": connection}
+
+    monkeypatch.setattr(certificate, "certificate_session", direct)
+    monkeypatch.setattr(inventory_module, "read_inventory", read_inventory)
+    monkeypatch.setattr(broker, "ask", lambda *a, **k: pytest.fail("must not use a broker"))
+
+    assert main(["setup", "--profile", "work"]) == 0
+    capsys.readouterr()
+    assert main(["inventory", "--app", str(APP)]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "transport": "direct-certificate",
+        "connection": "work",
+    }
+    assert seen == [("wss://engine.invalid:4747", "/unused", APP)]
+
+    monkeypatch.setattr(
+        broker, "ask", lambda name, **request: {"op": request["op"], "connection": name}
+    )
+    assert main(["setup", "--connection", "chosen"]) == 0
+    capsys.readouterr()
+    assert main(["inventory", "--app", str(APP)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"op": "app_inventory", "connection": "chosen"}
+    assert main(["inventory", "--app", str(APP), "--connection", "x", "--profile", "y"]) == 1
+    assert "--connection cannot be combined" in capsys.readouterr().err
+
+
+def test_broker_only_commands_follow_the_saved_default(config, monkeypatch, capsys, tmp_path):
+    seen = []
+    bundle = {"snapshot": {"inspectionConflicts": []}, "library": {}, "state": {}}
+
+    def ask(name, **request):
+        seen.append((name, request["op"]))
+        if request["op"] == "inspect":
+            return bundle
+        if request["op"] == "qrs_masters":
+            return {"appId": str(APP), "masters": {}}
+        if request["op"] == "check_script":
+            return {"valid": True, "errors": 0, "scriptSha256": "0" * 64}
+        return {"scriptSha256": "0" * 64}
+
+    monkeypatch.setattr(broker, "ask", ask)
+    assert main(["setup", "--connection", "chosen"]) == 0
+    capsys.readouterr()
+    script = tmp_path / "a.qvs"
+    script.write_text("LOAD 1;\n")
+    assert main(["script-hash", "--app", str(APP)]) == 0
+    assert main(["inspect", "--app", str(APP), "--output-dir", str(tmp_path / "out")]) == 0
+    assert main(["masters", "--app", str(APP), "--output", str(tmp_path / "m.json")]) == 0
+    assert main(["use", str(APP), "--context", "t1"]) == 0
+    assert main(["script", "check", str(script)]) == 0
+    assert main(["script-hash", "--app", str(APP), "--connection", "explicit"]) == 0
+    capsys.readouterr()
+    assert [name for name, _ in seen] == ["chosen"] * 5 + ["explicit"]
+    assert [op for _, op in seen] == [
+        "script_hash",
+        "inspect",
+        "qrs_masters",
+        "use",
+        "check_script",
+        "script_hash",
+    ]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["inspect", "--app", "APP", "--output-dir", "OUT"],
+        ["script-hash", "--app", "APP"],
+        ["masters", "--app", "APP", "--output", "OUT.json"],
+        ["use", "APP", "--context", "t1"],
+        ["script", "check", "LOAD.qvs"],
+        ["script", "plan", "LOAD.qvs", "--app", "APP", "--output", "OUT.json"],
+    ],
+)
+def test_pem_default_makes_broker_only_commands_refuse(argv, config, monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(broker, "ask", lambda *a, **k: pytest.fail("must not contact a broker"))
+    assert main(["setup", "--profile", "work"]) == 0
+    capsys.readouterr()
+    script = tmp_path / "LOAD.qvs"
+    script.write_text("LOAD 1;\n")
+    resolved = [
+        str(tmp_path / "out")
+        if item == "OUT"
+        else str(tmp_path / "out.json")
+        if item == "OUT.json"
+        else str(APP)
+        if item == "APP"
+        else str(script)
+        if item == "LOAD.qvs"
+        else item
+        for item in argv
+    ]
+    assert main(resolved) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "PEM profile 'work'" in error and "--connection NAME" in error
+    assert not (tmp_path / "out").exists()
+    assert not (tmp_path / "out.json").exists()
+
+
+def test_show_reports_the_source_of_the_effective_default(config, monkeypatch, capsys):
+    path = config / "inventory.json"
+    assert main(["setup", "--show"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "source": "environment",
+        "transport": "broker",
+        "name": "legacy",
+        "path": str(path),
+    }
+    assert main(["setup", "--profile", "work"]) == 0
+    capsys.readouterr()
+    assert main(["setup", "--show"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "source": "setup",
+        "transport": "direct",
+        "name": "work",
+        "path": str(path),
+    }
+    monkeypatch.delenv("QLIK_CONNECTION")
+    assert main(["setup", "--clear"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"removed": True, "path": str(path)}
+    assert not path.exists()
+    assert main(["setup", "--show"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "source": "builtin",
+        "transport": "broker",
+        "name": "default",
+        "path": str(path),
+    }
+
+
+def test_clear_is_idempotent_and_leaves_profiles_alone(config, monkeypatch, capsys):
+    assert main(["setup", "--clear"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "removed": False,
+        "path": str(config / "inventory.json"),
+    }
+    assert main(["setup", "--profile", "work"]) == 0
+    capsys.readouterr()
+    assert main(["setup", "--clear"]) == 0
+    assert json.loads(capsys.readouterr().out)["removed"] is True
+    assert (config / "config.toml").read_bytes() == PROFILE
+
+
+def test_show_and_clear_do_not_combine_with_a_selection():
+    for flags in (["--show", "--profile", "work"], ["--clear", "--connection", "work"]):
+        with pytest.raises(SystemExit) as exc:
+            main(["setup", *flags])
+        assert exc.value.code == 2
+
+
+def test_show_reports_an_invalid_saved_default_instead_of_hiding_it(config, capsys):
+    (config / "inventory.json").write_text("{}")
+    assert main(["setup", "--show"]) == 1
+    assert "Invalid inventory preference" in json.loads(capsys.readouterr().err)["error"]

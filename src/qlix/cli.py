@@ -46,12 +46,22 @@ def _parser() -> argparse.ArgumentParser:
     broker.add_commands(commands)
     setup = commands.add_parser(
         "setup",
-        help="choose the default connection for read-only inventory",
-        description="Choose an existing PEM profile or name a browser broker. No sign-in or connection is opened.",
+        help="choose the default connection for read-only commands",
+        description=(
+            "Choose an existing PEM profile or name a browser broker. No sign-in or "
+            "connection is opened. --show reports the effective default and its source; "
+            "--clear removes a saved default."
+        ),
     )
     setup_choice = setup.add_mutually_exclusive_group()
     setup_choice.add_argument("--profile", help="existing PEM profile name")
     setup_choice.add_argument("--connection", help="browser SSO broker name")
+    setup_choice.add_argument(
+        "--show", action="store_true", help="print the effective default and its source"
+    )
+    setup_choice.add_argument(
+        "--clear", action="store_true", help="remove the saved default connection"
+    )
     commands.add_parser("skill", help="print this build's bundled agent guide (offline)")
     direct = commands.add_parser(
         "direct",
@@ -85,7 +95,9 @@ def _parser() -> argparse.ArgumentParser:
     ):
         live = commands.add_parser(name, help=summary)
         live.add_argument("--app", type=UUID, required=True)
-        live.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
+        live.add_argument(
+            "--connection", help="SSO broker name (overrides the saved default connection)"
+        )
         if name == "inspect":
             live.add_argument("--output-dir", type=Path, required=True)
         if name == "masters":
@@ -115,6 +127,33 @@ def _parser() -> argparse.ArgumentParser:
     model.add_argument("--cert-dir", type=Path, help="directory with the QMC PEM export")
     model.add_argument("--user-directory")
     model.add_argument("--user-id")
+
+    inventory = commands.add_parser(
+        "inventory",
+        help="list sheets, master items and variables (metadata only)",
+        description=(
+            "Report the sheets, master dimensions, master measures and variable "
+            "definitions one app currently declares. Read-only: no row data, no "
+            "evaluated variable value and no object properties."
+        ),
+        epilog=(
+            "Works through an SSO broker or a direct certificate, like model. Use it "
+            "before changing an existing app; use qlix model for the data model and "
+            "qlix app export for frontend object properties."
+        ),
+    )
+    inventory.add_argument("--app", type=UUID, required=True)
+    inventory.add_argument("--connection", help="SSO broker connection name")
+    inventory.add_argument(
+        "--profile", help="named direct connection in the local qlix config.toml"
+    )
+    inventory.add_argument("--engine-url", help="direct wss://HOST:PORT endpoint")
+    inventory.add_argument(
+        "--connect-ip", help="TCP destination IP; keep the engine URL hostname for TLS"
+    )
+    inventory.add_argument("--cert-dir", type=Path, help="directory with the QMC PEM export")
+    inventory.add_argument("--user-directory")
+    inventory.add_argument("--user-id")
 
     script = commands.add_parser("script", help="load-script preparation and validation")
     script_ops = script.add_subparsers(dest="script_op", required=True)
@@ -172,7 +211,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     script_check = script_ops.add_parser("check", help="syntax check in a transient app")
     script_check.add_argument("file", type=Path)
-    script_check.add_argument("--connection", default=os.getenv("QLIK_CONNECTION") or "default")
+    script_check.add_argument(
+        "--connection", help="SSO broker name (overrides the saved default connection)"
+    )
     script_check.add_argument("--anchor-app", type=UUID, help="proxy route only; never opened")
     script_check.add_argument(
         "--seed-zero",
@@ -477,13 +518,33 @@ async def _direct(args: argparse.Namespace) -> Any:
         raise ValueError(str(exc)) from exc
 
 
-async def _model(args: argparse.Namespace) -> Any:
-    from .direct_config import DirectProfile, load_direct_profile
-    from .engine.certificate import certificate_session
-    from .engine.client import QlikEngineError
-    from .model import read_model
+def _read_route(args: argparse.Namespace) -> tuple[str | None, Any]:
+    """Resolve the saved default for one app read: a broker name or a PEM target.
 
-    direct_values = {
+    Returns ``(connection, target)``. ``target`` is ``None`` for a broker read, and
+    ``connection`` is then the broker name; for a direct read it is the profile
+    name, or ``None`` when explicit flags were used.
+    """
+    from .direct_config import DirectProfile, load_direct_profile
+
+    direct_flags = (
+        args.engine_url,
+        args.connect_ip,
+        args.cert_dir,
+        args.user_directory,
+        args.user_id,
+    )
+    if args.connection is None and args.profile is None and all(v is None for v in direct_flags):
+        from .inventory_setup import load_preference
+
+        preference = load_preference()
+        if preference is not None:
+            transport, name = preference
+            if transport == "direct":
+                args.profile = name
+            else:
+                args.connection = name
+    values = {
         "--profile": args.profile,
         "--engine-url": args.engine_url,
         "--connect-ip": args.connect_ip,
@@ -491,49 +552,46 @@ async def _model(args: argparse.Namespace) -> Any:
         "--user-directory": args.user_directory,
         "--user-id": args.user_id,
     }
-    if args.connection is not None and any(value is not None for value in direct_values.values()):
+    if args.connection is not None and any(value is not None for value in values.values()):
         raise ValueError("--connection cannot be combined with direct connection settings.")
-    if all(value is None for value in direct_values.values()):
-        return broker.ask(
-            args.connection or os.getenv("QLIK_CONNECTION") or "default",
-            op="model",
-            app=str(args.app),
-            timeout=600,
-        )
+    if all(value is None for value in values.values()):
+        return args.connection or os.getenv("QLIK_CONNECTION") or "default", None
     if args.profile is not None:
-        if any(
-            value is not None
-            for value in (
-                args.engine_url,
-                args.connect_ip,
-                args.cert_dir,
-                args.user_directory,
-                args.user_id,
-            )
-        ):
+        if any(value is not None for value in direct_flags):
             raise ValueError("--profile cannot be combined with direct connection settings.")
-        target = load_direct_profile(args.profile)
-        connection = args.profile
-    else:
-        required = {
-            "--engine-url": args.engine_url,
-            "--cert-dir": args.cert_dir,
-            "--user-directory": args.user_directory,
-            "--user-id": args.user_id,
-        }
-        missing = [flag for flag, value in required.items() if value is None]
-        if missing:
-            raise ValueError(
-                "Supply --connection, --profile, or the required options: " + ", ".join(missing)
-            )
-        target = DirectProfile(
+        return args.profile, load_direct_profile(args.profile)
+    required = {
+        "--engine-url": args.engine_url,
+        "--cert-dir": args.cert_dir,
+        "--user-directory": args.user_directory,
+        "--user-id": args.user_id,
+    }
+    missing = [flag for flag, value in required.items() if value is None]
+    if missing:
+        raise ValueError(
+            "Supply --connection, --profile, or the required options: " + ", ".join(missing)
+        )
+    return (
+        None,
+        DirectProfile(
             engine_url=args.engine_url,
             cert_dir=args.cert_dir,
             user_directory=args.user_directory,
             user_id=args.user_id,
             connect_ip=args.connect_ip,
-        )
-        connection = None
+        ),
+    )
+
+
+async def _model(args: argparse.Namespace) -> Any:
+    from .engine.certificate import certificate_session
+    from .engine.client import QlikEngineError
+    from .model import read_model
+
+    connection, target = _read_route(args)
+    if target is None:
+        assert connection is not None  # A broker read always has a name.
+        return broker.ask(connection, op="model", app=str(args.app), timeout=600)
     try:
         async with certificate_session(
             target.engine_url,
@@ -545,6 +603,32 @@ async def _model(args: argparse.Namespace) -> Any:
         ) as session:
             doc = await session.open_doc(str(args.app))
             return await read_model(doc, transport="direct-certificate", connection=connection)
+    except QlikEngineError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+async def _app_inventory(args: argparse.Namespace) -> Any:
+    from .app_inventory import read_inventory
+    from .engine.certificate import certificate_session
+    from .engine.client import QlikEngineError
+
+    connection, target = _read_route(args)
+    if target is None:
+        assert connection is not None  # A broker read always has a name.
+        return broker.ask(connection, op="app_inventory", app=str(args.app), timeout=600)
+    try:
+        async with certificate_session(
+            target.engine_url,
+            target.cert_dir,
+            user_directory=target.user_directory,
+            user_id=target.user_id,
+            app=args.app,
+            connect_ip=target.connect_ip,
+        ) as session:
+            doc = await session.open_doc(str(args.app))
+            return await read_inventory(
+                session, doc, transport="direct-certificate", connection=connection
+            )
     except QlikEngineError as exc:
         raise ValueError(str(exc)) from exc
 
@@ -583,13 +667,36 @@ def _inventory(args: argparse.Namespace) -> Any:
     return broker.run_command(args)
 
 
+BROKER_ONLY = {"use", "inspect", "script-hash", "masters"}
+
+
+def _resolve_broker(args: argparse.Namespace) -> None:
+    """Apply the saved default to broker-only commands, refusing PEM rather than switching."""
+    script_broker = (
+        args.op == "script"
+        and args.script_op in {"check", "plan"}
+        and getattr(args, "target", None) is None
+    )
+    if args.op not in BROKER_ONLY and not script_broker:
+        return
+    from .inventory_setup import broker_name
+
+    label = f"qlix {args.op}" if not script_broker else f"qlix script {args.script_op}"
+    args.connection = broker_name(label, args.connection)
+
+
 def _run(args: argparse.Namespace) -> Any:
     if args.op == "setup":
-        from .inventory_setup import configure
+        from .inventory_setup import clear, configure, describe
 
+        if args.show:
+            return describe()
+        if args.clear:
+            return clear()
         return configure(args.profile, args.connection)
     if args.op in INVENTORY_HELP:
         return _inventory(args)
+    _resolve_broker(args)
     if args.op == "app" and args.app_op == "export":
         from .app_export import run as run_app_export
 
@@ -606,6 +713,10 @@ def _run(args: argparse.Namespace) -> Any:
         import asyncio
 
         return asyncio.run(_model(args))
+    if args.op == "inventory":
+        import asyncio
+
+        return asyncio.run(_app_inventory(args))
     if args.op == "dsl":
         return _dsl(args)
     if args.op == "script":

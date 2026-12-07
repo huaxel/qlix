@@ -5,17 +5,34 @@ Run `qlix` with no arguments for the command overview and starting points. Use `
 ## Choose a connection
 
 Run `qlix setup` once to choose an existing PEM profile or name a browser
-broker for `qlix apps`, `qlix sheets`, and `qlix fields`. For unattended setup,
-use `qlix setup --profile work` or `qlix setup --connection work`. Setup saves
-only that choice locally; it does not connect, sign in, store certificates, or
-change deployment policy. Run it again to change the choice.
+broker. For unattended setup, use `qlix setup --profile work` or
+`qlix setup --connection work`. Setup saves only that choice locally; it does not
+connect, sign in, store certificates, or change deployment policy. Run it again
+to change the choice.
 
-An explicit `--connection NAME` overrides setup for those commands. Without
-setup, they use the broker named by `QLIK_CONNECTION` (or `default`) as before.
-With PEM, give `sheets` and `fields` an app UUID or exact `--app-name`; remembered
-apps and QRS still require the broker. A failed connection never triggers a
-fallback to another identity. Other commands, including `qlix use`, and
-explicit `qlix direct` invocations are unchanged.
+`qlix setup --show` prints the connection those commands will actually use and
+where it came from: `setup` for a saved choice, `environment` for
+`QLIK_CONNECTION`, or `builtin` for the implicit `default` broker.
+`qlix setup --clear` removes a saved default; clearing one that is already absent
+succeeds, so it is safe in a script.
+
+The saved default applies to `apps`, `sheets`, `fields`, `model` and `inventory`, and to the
+broker-only `use`, `inspect`, `script-hash`, `masters`, `script check` and
+`script plan --app`. An explicit `--connection NAME` or `--profile NAME` always
+wins. Under a PEM default, a broker-only command refuses rather than quietly
+using another broker:
+
+```sh
+$ qlix setup --profile work
+$ qlix script-hash --app APP_UUID
+{"error": "qlix script-hash needs a browser broker, but the default connection is PEM profile 'work'. Pass --connection NAME."}
+```
+
+Without setup these commands keep using the broker named by `QLIK_CONNECTION`
+(or `default`). With PEM, give `sheets` and `fields` an app UUID or exact
+`--app-name`; remembered apps and QRS still require the broker. A failed
+connection never triggers a fallback to another identity. Deployment commands
+(`app`, `dsl`) and explicit `qlix direct` invocations are unaffected.
 
 | Task | Use |
 | --- | --- |
@@ -45,6 +62,7 @@ qlix direct --profile work fields "$APP_ID"
 | `sheets` | JSON array of objects with `id` and `title` |
 | `fields` | JSON array of field names |
 | `model --app UUID --profile NAME` or `model --app UUID --connection NAME` | JSON observed model: table membership, Engine-reported associations, and explicit unknowns. No row reads. |
+| `inventory --app UUID --profile NAME` or `inventory --app UUID --connection NAME` | JSON of what the app declares: sheets, master dimensions, master measures, and variable definitions, with `counts` and explicit unknowns. No row reads, no evaluated variable value, no object properties. |
 | `app check [QLIKFILE] [--target NAME]` | JSON report with `passed`, `failed`, and `not_verified` checks, plus static `lineage` per target. Offline checks on a valid manifest also report `qvdLineage`: literal QVD producer/consumer candidates, excluded paths, and incomplete targets (informational only). `--target` uses [trusted policy](README.md#targets-policy-and-read-only-preflight). |
 | `app export [QLIKFILE] --target NAME --output FILE` | Summary pointing to a private JSON export of visible sheets, objects, and master items (direct PEM or ready browser-SSO broker; trusted `read` grant). Variable definitions and the bookmark inventory are opt-in, direct PEM only. Load script and data rows are not exported. The summary's `inspectionConflicts` count is non-zero when the app has an ownership/type mismatch that blocks planning. |
 | `app plan [QLIKFILE] --target NAME --output FILE` | Read-only summary and private combined app review. Exit **2** when blocked; otherwise inspect the phase statuses. |
@@ -54,6 +72,70 @@ qlix direct --profile work fields "$APP_ID"
 | `dsl compile` | Compiled JSON by default; `--check` is silent. Since 0.3.4, `--summary` prints a validated inventory and `--output` writes JSON to a new private file. |
 | `dsl plan` / `dsl apply` without `--apply` | JSON plan |
 | Successful live `dsl apply` | Text summary by default; `--json` returns status, app ID, review hash, save result, recovery directory and baseline path. Errors remain on stderr. |
+
+## Inventory what an app already declares
+
+```sh
+umask 077
+qlix inventory --app "$APP_ID" --connection work > inventory.json
+```
+
+`inventory` reads what the app currently contains before anyone changes it: its
+sheets, its master dimensions and measures with their definitions, and its
+variable definitions. It runs over a ready SSO broker or a direct certificate,
+so it also covers PEM: `masters` reaches master items through QRS on a broker
+and refuses when QRS and the Engine disagree, while `inventory` reads QIX only.
+
+The report is metadata only and names its own bounds under `scope`:
+`rowData: not_read`, `variableValues: not_evaluated`, `objectProperties:
+not_read`, plus the exact `engineMethods` list it may call. Definitions are
+reported verbatim and can contain credentials or other sensitive literals, so
+keep the file out of Git. Sheet, dimension, measure, and variable order is
+sorted by ID so two runs over an unchanged app compare equal.
+
+It is not a substitute for `model` (tables, fields, and associations) or for
+`app export` (object properties and ownership). Use all three together when you
+are deciding how to improve an existing app: `inventory` for what it declares,
+`model` for what the data looks like, `app export` for how the sheets are built.
+
+Live evidence (2026-12-07, personal PEM profile, client-managed Qlik Sense): the
+Cadastre app reported 5 sheets, 52 master dimensions, 13 master measures, and 7
+variables, and a repeat run produced a byte-identical file. Every master carried
+a `qMetaDef` title and every dimension its `qFieldDefs`, so display names need no
+second read. The published copy of that app returned the same five sheet titles
+at 12:04 and the same counts, which is visibility evidence for that identity only:
+community sheets were not present, so their coverage stays unverified.
+
+The broker dispatch of `inventory` is proven live (2026-12-07) over
+`--connection` against `https://bfsense.agilos.com/azure`: reports for the
+Cadastre WIP app, its published copy and a second app were byte-identical to the
+PEM reports from the same day apart from `scope.transport`, so the two transports
+agree object for object. A repeat over three apps opened three Engine sockets,
+one per app switch, and kept a cached session between calls. That run used
+`--backend terminal-browser` against a tab already signed in; two earlier
+Playwright attempts launched a headed browser on the same build, logged the SSO
+prompt, and ended at the 15-minute `sign-in-failed` / `TimeoutError` boundary with
+`engine_socket_opens: 0`, so no Qlik session was consumed. A graphical window that
+nobody is watching produces no sign-in; an attached tab that is already
+authenticated does.
+
+The two published-copy reports also show what `inventory` is for: the 12:04 PEM
+report had 5 sheets and 7 variables, and the 16:55 runs over both transports
+returned 6 sheets and 8 variables, adding a `Langue / Taal` sheet and a `v.Lang`
+variable. Comparing two reports is how a change like that shows up.
+
+Scale observed on the same host: an app with 1,245 variables produced a 160 KB
+report, of which 33 KB was definitions, so the JSON is readable but not small.
+1,213 variables carried `qIsScriptCreated`; the other 32 omitted the flag, and
+`inventory` omits `scriptCreated` for those rather than inferring one. Master and
+sheet IDs are not always UUIDs; a sheet created in the client came back as
+`CPXUXb`.
+
+The 0.5.2 wheel was also built and installed into a clean environment:
+`qlix inventory --help` and the bundled `qlix skill` expose the command offline,
+and a PEM run from that installed wheel matched the source-checkout report for
+the published Cadastre app byte for byte (same sha256), so the packaged artifact
+and the checkout agree.
 
 ## Find the next deployment step
 
