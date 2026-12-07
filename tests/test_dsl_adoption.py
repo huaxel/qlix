@@ -997,3 +997,55 @@ def test_an_owning_measure_still_requires_a_label():
     spec["measures"]["total"].pop("library_id")
     with pytest.raises(ValidationError, match="needs a label"):
         parse_spec(spec)
+
+
+def test_filter_version_is_absent_unless_declared():
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": {"d": {"field": "DNI", "label": "DNI", "inline": True}},
+        "measures": {},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "f": {"type": "filter", "dimensions": ["d"], "position": [0, 0, 12, 4]}
+                },
+            }
+        },
+    }
+    plain = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"]
+    assert "version" not in plain
+    spec["sheets"]["main"]["objects"]["f"]["renderer_version"] = "0.19.2"
+    declared = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"]
+    assert declared["version"] == "0.19.2"
+
+
+def test_table_omits_the_empty_script_and_default_others_label():
+    cube = compile_spec(
+        parse_spec(
+            {
+                "version": 1,
+                "app": APP,
+                "dimensions": {"d": {"field": "F", "label": "F"}},
+                "measures": {"m": {"expression": "Sum(X)", "label": "M", "format": "integer"}},
+                "sheets": {
+                    "main": {
+                        "title": "Main",
+                        "grid": [24, 12],
+                        "objects": {
+                            "t": {
+                                "type": "table",
+                                "dimension": "d",
+                                "measure": "m",
+                                "position": [0, 0, 24, 12],
+                            }
+                        },
+                    }
+                },
+            }
+        )
+    )["sheets"][0]["children"][0]["properties"]
+    assert "script" not in cube
+    assert "othersLabel" not in cube["qHyperCubeDef"]["qDimensions"][0]["qDef"]

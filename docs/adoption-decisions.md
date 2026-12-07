@@ -347,20 +347,20 @@ sort criteria, verbatim number formats, child titles). The rule is that a
 declaration survives only if compiling it reproduces the live object; everything
 else is demoted back to `unmanaged` with a reason, repeating until stable.
 
-On Koios HR V1 that yields **96 declared objects (125 entities including child
+On Koios HR V1 that yields **164 declared objects (573 entities including child
 listboxes)** out of 605 cells, and the result adopts as written:
 
 | Check | Result |
 | --- | --- |
-| `app scaffold-sheet --declare --all` | 96 objects / 125 entities declared, 509 unmanaged |
+| `app scaffold-sheet --declare --all` | 164 objects / 573 entities declared, 441 unmanaged |
 | `app adopt` | `adoptable` — **167/167 entities `matches`** |
-| `app plan --baseline` | `no_changes_observed` |
+| `app plan --baseline` | `no_changes_observed`, 10 referenced masters |
 
 What stays unmanaged, and why:
 
 | Reason | Count |
 | --- | --- |
-| extension or unsupported type (nav buttons, Vizlib, SenseNova, KPI, bar, line, pie, container, variable input) | ~330 |
+| extension or unsupported type (nav and action buttons, Vizlib, SenseNova, KPI, bar, line, pie, container, variable input, auto-chart) | ~270 |
 | table with more than one measure | 17 |
 | text tile without markdown | 22 |
 | does not reproduce the live object | 83 |
@@ -383,6 +383,15 @@ Three facts the converter forced into the open:
    properties — and the real cause was this conflation.
 3. **A child's title can be an expression** (`$(t.Month)`), which the label
    fallback used to mangle into text.
+
+Three more invented defaults blocked most remaining objects, and removing them
+took the declared count from 96 to 164:
+
+| Default qlix emitted | Qlik's own object |
+| --- | --- |
+| filter `version: "1.39.8"` | absent unless the app has one |
+| table `script: ""` | absent |
+| `othersLabel: "Autres"` on table dimensions | present only where an author set it |
 
 ## Independent review
 
