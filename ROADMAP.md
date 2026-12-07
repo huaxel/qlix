@@ -1,23 +1,23 @@
 # qlix roadmap
 
-## 0.5.0: make a Qlik change reviewable and verifiable
+## 0.5.0: make a Qlik change reviewable and verifiable (released)
 
 Start with [the paired QVS and frontend fixture](examples/native-contract.Qlikfile.toml).
 The operator should find the workflow from `app --help`, understand what the
 plan will change, and distinguish offline checks, Engine readback, and a
 rendered result. The combined plan hash still requires explicit approval.
 
-| Priority | Candidate evidence |
+| Priority | Release evidence |
 | --- | --- |
 | Discoverable CLI | `app plan --explain` reports binding, phase status and a conditional apply command; legacy JSON and exit codes stay fixed. `dsl apply --json` is opt-in. The explain walkthrough ran read-only on a title change in local YAML. |
 | Native frontend contract | Compile-time checks enforce a documented QIX subset for sheets, KPIs and native straight tables; compiler corruption tests fail before deployment. This is not a full renderer schema. |
 | QVS and real browser proof | A disposable app passed script save, first reload, frontend readback, five no-ops, and the packaged browser KPI/table suite. A deliberately wrong header failed. QVS parsing, reload and rendering remain separate kinds of evidence. |
 
-See the [contract and live evidence](docs/native-frontend-contract.md). Before
-publication, verify the exact wheel and source artifact, run Atom's offline
-checks with the candidate wheel, and seek explicit release approval. Keep
-automatic promotion, scheduling, extra chart coverage, and broader write
-parity out of this release.
+[Published 0.5.0](https://pypi.org/project/qlix/0.5.0/) passed the artifact and
+Atom offline checks. After Atom adopted it, the packaged runner also passed its
+[synthetic PRI suite on a disposable app](docs/ui-driver-cdp.md#live-consumer-rehearsal)
+using the optional repository driver. Automatic promotion, scheduling, extra
+chart coverage and broader write parity were outside this release.
 
 ## 0.4.0 roadmap (historical)
 

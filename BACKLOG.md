@@ -2,7 +2,7 @@
 
 The goal is to create or update a native Qlik app from Git-tracked **QVS load scripts and sheet YAML**, using one declarative manifest. Add a read-only way for people and agents to discover the data model and its verified business relationships. Keep deployment identities, permission grants, live snapshots, and recovery artifacts outside the authoring repo.
 
-## 0.5.0 candidate (unreleased)
+## Released in [0.5.0](https://pypi.org/project/qlix/0.5.0/)
 
 - Compile-time checks for selected native QIX properties, and a live disposable
   QVS-to-browser run of the packaged acceptance runner. [Scope and evidence](docs/native-frontend-contract.md).
@@ -19,14 +19,14 @@ The goal is to create or update a native Qlik app from Git-tracked **QVS load sc
 - Offline `app check` adds direct downstream QVD candidates to `qvdLineage`.
   Candidates are informational and do not determine reload order or readiness.
 
-## Status at qlix 0.3.7
+## Earlier releases and cutover
 
 - **Released in [0.3.7](https://pypi.org/project/qlix/0.3.7/):** cross-target QVD candidates in offline `app check`, with explicit `--qvd-prefix` assumptions. See the [roadmap](ROADMAP.md).
 - **Released on [PyPI](https://pypi.org/project/qlix/0.3.6/):** Qlikfile and trusted target policy, offline/live preflight, model metadata, guarded PEM deployment phases, app creation and first reload, read-only export and adoption, and the bundled agent guide. [CLI reference](CLI.md).
 - **Released in 0.3.3–0.3.4 for the Atom cutover:** `dsl plan` exits `2` on conflicts, broker `inspect` also writes the private full inventory as `state.json`, `dsl compile` adds `--summary`, `--output` and `--indent` (validated inventory, exclusive private file creation), and the export fixture verifier gained `--sheets-only`.
 - **Released in 0.3.5–0.3.6:** static QVS lineage, lineage in offline `app check`, published-app master-template inventory fixes, early inspection-conflict counts, and exact numeric equivalence for browser-round-tripped frontend properties.
 - **Verified live on disposable apps:** separate and combined PEM deployment, blank-app initialization, browser-SSO frontend apply and restore, no-op replanning, KPI rendering in the PEM pilot, and non-empty export and adoption. Published-app base sheets were exported separately; community-sheet visibility remains unverified. See [the pilot](examples/BI-AS-CODE.md) and QLX-09/10 below.
-- **Atom consumer:** `main` pins published qlix 0.3.6 and retired the generic live apply wrapper after the disposable browser rehearsal and full pre-push gate. [Cutover criteria](CUTOVER.md).
+- **Atom consumer:** `main` locks qlix 0.5.0. The generic live apply wrapper was already retired in the 0.3.6 cutover. The [synthetic PRI browser rehearsal](docs/ui-driver-cdp.md#live-consumer-rehearsal) passed with 0.5.0; production dashboard acceptance was not part of that run. [Cutover criteria](CUTOVER.md).
 
 ## Architectural principles
 

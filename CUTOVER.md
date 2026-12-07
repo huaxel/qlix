@@ -4,7 +4,7 @@
 
 ## Current Atom state
 
-Atom `main` pins published qlix 0.3.6 and has retired the offline compiler, reader
+Atom `main` locks published qlix 0.5.0 and has retired the offline compiler, reader
 and schema wrappers (`compile_frontend.py`, `diff_frontend.py`,
 `inspect_frontend.py`, two schema exporters and `validate_frontend_fields.py`).
 Atom commit `e723a1d66` also retired the live `apply_frontend.py` wrapper and
@@ -21,9 +21,9 @@ The goal is a working replacement for each workflow the consumers still need, no
 | Dotfiles browser sign-in, reuse, and app/sheet metadata | Live two-terminal Rex smoke passed; idle/disconnect/error handling covered by subprocess tests. | Done for the local cutover; legacy broker and duplicate tests removed. |
 | Atom frontend compiler, plan, and bundle provenance | Offline compiler, planner, and Qlik regression suites passed using the wheel in a disposable Atom checkout; the 0.3.4 compiler matched the retired wrapper's JSON and summary byte for byte on the vehicle and PRI specs. | Done: Atom pins a release containing the replacement and the compiler wrapper is retired. Rerun the domain suites after any further dependency bump. |
 | Atom inventory, master snapshots, and syntax validation | Live QIX sheet/field commands and a complete private snapshot reused one socket (53 sheets, 261 fields, 140 reported masters). A seeded transient syntax check passed with zero errors and its second socket was not retained. Fake QRS contract tests pass. | The generic reader is retired in favour of packaged `inspect`/`state.json`; keep Atom's domain snapshot and expression validators until their packaged equivalents cover their checks. Verify QRS on an authorized deployment if consumers need it. |
-| Atom frontend writes and recovery | Both policy-bound PEM apply and browser-SSO `qlix dsl apply` were exercised on a disposable app. Browser rehearsal with the 0.3.6 change set verified a persisted title update, private recovery files, a no-op replan, stale-plan refusal before writing, and restoration to byte-identical inspection artifacts. | Done: Atom pins published 0.3.6, the browser runbooks use the scoped broker, the full pre-push gate passed, and the wrapper was retired. |
+| Atom frontend writes and recovery | Both policy-bound PEM apply and browser-SSO `qlix dsl apply` were exercised on a disposable app. Browser rehearsal with the 0.3.6 change set verified a persisted title update, private recovery files, a no-op replan, stale-plan refusal before writing, and restoration to byte-identical inspection artifacts. | Done: the 0.3.6 cutover migrated the browser runbooks to the scoped broker and retired the wrapper after the full pre-push gate passed. |
 | Atom script deployment/reload | Local diff, hash-bound plan, guarded script-only save, and a caller-owned persistent reload helper are implemented. The helper monitors but does not save, retry, or cancel persistent work. | On an authorized disposable app, prove script save and that the deployment reports terminal progress through `GetProgress(0)`. Integrate the helper without changing Atom’s readiness checks, recovery policy or save ordering. |
-| Atom browser acceptance | The installed CLI can export the suite schema, compile a manifest, and invoke the packaged runner through a trusted driver module. | Smoke-test a real driver on a disposable app; keep any Atom suites and fixtures that assert business behavior. |
+| Atom browser acceptance | The packaged runner passed Atom’s [tracked synthetic PRI apartment-review suite](docs/ui-driver-cdp.md#live-consumer-rehearsal) on an authorized disposable app with the optional Chromium driver example. | Disposable smoke complete. Keep browser setup environment-specific and keep Atom’s domain suites and fixtures in Atom. Production dashboard acceptance is separate. |
 
 Do not remove the remaining Atom implementation merely because a wheel builds or installs.
 
