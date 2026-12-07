@@ -1869,7 +1869,8 @@ _OBJECT_TYPE_FIELDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ("table", "straight_table", "pivot", "filter", "listbox"),
     ),
     (("pivot_sort_criterion",), ("pivot",)),
-    (("renderer_version",), ("filter", "container", "layout_container")),
+    (("renderer_version",), ("filter", "container", "layout_container", "kpi")),
+    (("layout_behavior",), ("kpi",)),
     (("listbox_ids",), ("filter",)),
     (("layout_items",), ("layout_container",)),
     (
@@ -2874,6 +2875,13 @@ class ObjectSpec(StrictBaseModel):
         default=None,
         strict=True,
         description="Qlik 'show details' affordance; emitted only when declared.",
+    )
+    layout_behavior: Literal["relative", "responsive"] | None = Field(
+        default=None,
+        description=(
+            "KPI layout behaviour the live object carries. Emitted only when declared, "
+            "because the Engine supplies its own default."
+        ),
     )
     renderer_version: str | None = Field(
         default=None,

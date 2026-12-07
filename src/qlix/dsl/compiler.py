@@ -976,13 +976,17 @@ def _compile_kpi_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str, 
         "subtitle": ctx.subtitle,
         "footnote": ctx.footnote,
         "visualization": "kpi",
-        "version": "2.0.9",
+        **({"version": obj_spec.renderer_version} if obj_spec.renderer_version else {}),
         "showMeasureTitle": (
             obj_spec.kpi_show_measure_title if obj_spec.kpi_show_measure_title is not None else True
         ),
         "showSecondMeasureTitle": True,
         "textAlign": obj_spec.kpi_text_align or "center",
-        "layoutBehavior": "relative",
+        **(
+            {"layoutBehavior": obj_spec.layout_behavior}
+            if obj_spec.layout_behavior is not None
+            else {}
+        ),
         "fontSize": {"small": "S", "medium": "M", "large": "L"}[obj_spec.kpi_font_size or "medium"],
         **(
             {
@@ -1023,24 +1027,20 @@ def _compile_kpi_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str, 
             if obj_spec.kpi_link_sheet is not None
             else {}
         ),
-        "components": [],
         "qHyperCubeDef": {
             "qDimensions": [],
             "qMeasures": [
                 {
                     "qLibraryId": ctx.meas_id_map[meas_key],
                     "qDef": {
-                        **_measure_label(m_spec),
+                        **_measure_entry_label(m_spec),
                         **_label_expression_property("qLabelExpression", m_spec.label_expression),
                         "qDef": ctx.measure_expression_map[meas_key],
                         "qGrouping": "N",
                         "autoSort": True,
                         "cId": cid,
                         "numFormatFromTemplate": True,
-                        "quarantine": {
-                            "qNumFormat": ctx.meas_format_map[meas_key],
-                            "isCustomFormatted": True,
-                        },
+                        **_measure_entry_format(m_spec, ctx.meas_format_map[meas_key]),
                     },
                     "qSortBy": {
                         "qSortByNumeric": -1,
@@ -1049,7 +1049,8 @@ def _compile_kpi_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str, 
                     },
                 }
             ],
-            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 10, "qWidth": 2}],
+            # Qlik's own KPI fetches a 500-wide page, whatever it displays.
+            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 10, "qWidth": 500}],
         },
     }
     return child_props
@@ -2454,6 +2455,28 @@ def _declared_criterion(criterion: Any) -> dict[str, Any]:
         criterion_properties[name] = direction
     criterion_properties["qSortByLoadOrder"] = 1
     return criterion_properties
+
+
+def _measure_entry_label(spec: Any) -> dict[str, Any]:
+    """A referenced measure's label lives in its master, so the entry omits it."""
+    if getattr(spec, "library_id", None) is not None:
+        return {}
+    return _measure_label(spec)
+
+
+def _measure_entry_format(spec: Any, num_format: dict[str, Any]) -> dict[str, Any]:
+    """A referenced measure's format lives in its master, so the entry omits it.
+
+    An inline measure carries the format the way Qlik's own objects do: ``qNumFormat``
+    and ``isCustomFormatted`` at the definition's top level, not inside ``quarantine``.
+    """
+    if getattr(spec, "library_id", None) is not None:
+        # Qlik copies the master's format onto a referencing entry, and the declaration
+        # states it verbatim, so the entry carries only that.
+        if getattr(spec, "number_format", None) is not None:
+            return {"qNumFormat": num_format}
+        return {}
+    return {"qNumFormat": num_format, "isCustomFormatted": False}
 
 
 def _measure_label(spec: Any) -> dict[str, Any]:
