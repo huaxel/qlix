@@ -242,3 +242,18 @@ def test_engine_geometry_is_adopted_only_where_it_is_not_derivable():
     assert adopted[0]["bounds"]["height"] == 6.545454545454546
     # The declared geometry is still the specification's business.
     assert (adopted[0]["col"], adopted[0]["row"]) == (5, 0)
+
+
+@pytest.mark.parametrize("declare", [False, True])
+def test_scaffold_preserves_hidden_sheet_children(declare):
+    sheet = _sheet("sh1", "Sheet", [])
+    sheet["children"] = [
+        {
+            "id": "hidden1",
+            "type": "custom-object",
+            "properties": {"qInfo": {"qId": "hidden1", "qType": "custom-object"}},
+        }
+    ]
+    spec, rows = scaffold(_export([sheet]), app=APP, selector="sh1", declare=declare)
+    assert [item["id"] for item in spec["sheets"]["sheet"]["unmanaged"]] == ["hidden1"]
+    assert rows[0]["unmanaged"] == 1

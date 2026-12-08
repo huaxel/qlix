@@ -116,6 +116,18 @@ def _unmanaged(sheet: dict[str, Any]) -> list[dict[str, str]]:
         if name in entries:
             raise ScaffoldError(f"Sheet {sheet.get('id')!r} lists cell {name!r} twice.")
         entries[name] = kind
+    children = sheet.get("children", [])
+    if not isinstance(children, list):
+        raise ScaffoldError(f"Sheet {sheet.get('id')!r} has malformed children.")
+    for child in children:
+        if not isinstance(child, dict):
+            raise ScaffoldError(f"Sheet {sheet.get('id')!r} has a malformed child.")
+        name, kind = child.get("id"), child.get("type")
+        if not isinstance(name, str) or not name.strip() or not isinstance(kind, str):
+            raise ScaffoldError(f"Sheet {sheet.get('id')!r} has a child without an ID or type.")
+        if name in entries:
+            raise ScaffoldError(f"Sheet {sheet.get('id')!r} lists object {name!r} twice.")
+        entries[name] = kind
     return [{"id": name, "type": entries[name]} for name in entries]
 
 
@@ -200,8 +212,13 @@ def scaffold(
             objects, skipped = declare_sheet_objects(sheet, index, library, builder)
             skip_reasons.update({item["id"]: item["status"] for item in skipped})
             spec_sheets[row["key"]]["objects"] = objects
-            # Objects the converter could not reproduce stay unmanaged, with a reason.
-            spec_sheets[row["key"]]["unmanaged"] = [{"id": item["id"]} for item in skipped]
+            # Preserve non-cell children as well as cells the converter could not reproduce.
+            declared_ids = {item["id"] for item in objects.values()}
+            spec_sheets[row["key"]]["unmanaged"] = [
+                item
+                for item in spec_sheets[row["key"]]["unmanaged"]
+                if item["id"] not in declared_ids
+            ]
         spec, outcomes = reconcile(spec, index)
         sheets_by_key: Any = spec["sheets"]
         for row in rows:

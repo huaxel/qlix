@@ -130,7 +130,8 @@ def test_pem_cli_adoption_contract(tmp_path, monkeypatch, capsys, drift):
     captured = capsys.readouterr()
     assert not captured.err
     report = json.loads(captured.out)
-    assert set(report) == {"appId", "status", "objects", "output"}
+    assert set(report) == {"appId", "status", "objects", "unmanaged", "output"}
+    assert report["unmanaged"] == []
     assert report["appId"] == APP
     assert report["status"] == ("blocked" if drift else "adoptable")
     assert report["output"] == (None if drift else str(output))
@@ -192,3 +193,84 @@ def test_broker_adoption_refuses_unbound_or_invalid_baselines(problem):
         adoption["baseline"]["spec"]["sheets"]["pilot"]["title"] = "Different intent"
     with pytest.raises(ValueError, match="nothing adopted"):
         app_adopt.validate_broker_adoption(reply, APP, endpoint, spec)
+
+
+@pytest.mark.parametrize("scenario", ["noop", "edit", "drift"])
+def test_0_5_2_baseline_planning_preserves_ownership(scenario):
+    fixture = Path(__file__).parent / "fixtures" / "baseline-0.5.2-kpi.json"
+    baseline = json.loads(fixture.read_text())
+    spec_data = copy.deepcopy(baseline["spec"])
+    doc = FakeDocument()
+    doc.props = copy.deepcopy(baseline["observedProperties"])
+    sheet = "bi_as_code_pilot__sheet__pilot"
+    obj = sheet + "__obj__total"
+    doc.parents[obj] = sheet
+    doc.model_fields = ["SmokeValue"]
+    if scenario == "edit":
+        spec_data["sheets"]["pilot"]["objects"]["total"]["title"] = "Reviewed title"
+    if scenario == "drift":
+        doc.props[obj]["title"] = "Unreviewed title"
+    snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), APP)
+    from qlix.dsl.planner import PlanningError
+
+    spec = parse_spec(spec_data)
+    if scenario == "edit":
+        with pytest.raises(PlanningError, match="edits are not yet supported"):
+            plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library, baseline=baseline)
+    else:
+        plan = plan_frontend(
+            spec, snapshot, app_id=APP, library_snapshot=library, baseline=baseline
+        )
+        if scenario == "drift":
+            assert plan["status"] != "reviewable"
+        else:
+            assert plan["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+            result = run_apply(doc, (spec, snapshot, library, plan), baseline=baseline)
+            assert result["baseline"] == baseline
+            assert not result["saved"]
+    assert doc.calls == []
+    assert doc.saves == 0
+
+
+def test_legacy_apply_guard_refuses_even_a_reviewed_update(monkeypatch):
+    from qlix.dsl import runtime
+    from qlix.dsl.runtime import ApplyError
+
+    fixture = Path(__file__).parent / "fixtures" / "baseline-0.5.2-kpi.json"
+    baseline = json.loads(fixture.read_text())
+    spec = parse_spec(baseline["spec"])
+    doc = FakeDocument()
+    doc.props = copy.deepcopy(baseline["observedProperties"])
+    sheet = "bi_as_code_pilot__sheet__pilot"
+    obj = sheet + "__obj__total"
+    doc.parents[obj] = sheet
+    doc.model_fields = ["SmokeValue"]
+    snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), APP)
+    plan = plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library, baseline=baseline)
+    next(row for row in plan["entities"] if row["id"] == obj)["action"] = "update"
+    monkeypatch.setattr(runtime, "plan_frontend", lambda *args, **kwargs: plan)
+    with pytest.raises(ApplyError, match="no-op verification only"):
+        run_apply(doc, (spec, snapshot, library, plan), baseline=baseline)
+    assert doc.calls == [] and doc.saves == 0 and doc.records == []
+
+
+def test_0_5_2_table_and_dimension_noop_and_post_review_drift():
+    fixture = Path(__file__).parent / "fixtures" / "baseline-0.5.2-table.json"
+    baseline = json.loads(fixture.read_text())
+    spec = parse_spec(baseline["spec"])
+    doc = FakeDocument()
+    doc.props = copy.deepcopy(baseline["observedProperties"])
+    sheet = "native_contract__sheet__pilot"
+    for key in doc.props:
+        if "__obj__" in key:
+            doc.parents[key] = sheet
+    doc.model_fields = ["SmokeStep", "SmokeValue"]
+    snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), APP)
+    plan = plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library, baseline=baseline)
+    assert plan["summary"] == {"create": 0, "update": 0, "noop": 5, "conflict": 0}
+    result = run_apply(doc, (spec, snapshot, library, plan), baseline=baseline)
+    assert result["baseline"] == baseline and not result["saved"]
+    doc.props["native_contract__dim__step"]["qDim"]["qFieldDefs"] = ["Altered"]
+    with pytest.raises(PreflightError, match="No persistent write attempted"):
+        run_apply(doc, (spec, snapshot, library, plan), baseline=baseline)
+    assert doc.calls == [] and doc.saves == 0

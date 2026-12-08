@@ -1,0 +1,291 @@
+{
+  "appId": "00000000-0000-0000-0000-000000000001",
+  "observedProperties": {
+    "bi_as_code_pilot__meas__total": {
+      "qInfo": {
+        "qId": "bi_as_code_pilot__meas__total",
+        "qType": "measure"
+      },
+      "qMeasure": {
+        "qActiveExpression": 0,
+        "qDef": "Sum(SmokeValue)",
+        "qExpressions": [],
+        "qGrouping": "N",
+        "qLabel": "Synthetic total",
+        "qNumFormat": {
+          "qDec": ",",
+          "qFmt": "# ##0",
+          "qThou": " ",
+          "qType": "F",
+          "qUseThou": 0,
+          "qnDec": 0
+        }
+      },
+      "qMetaDef": {
+        "description": "bi_as_code_pilot__meas__total",
+        "tags": [],
+        "title": "Synthetic total"
+      }
+    },
+    "bi_as_code_pilot__sheet__pilot": {
+      "cells": [
+        {
+          "bounds": {
+            "height": 33.33333333333333,
+            "width": 50.0,
+            "x": 0.0,
+            "y": 0.0
+          },
+          "col": 0,
+          "colspan": 12,
+          "name": "bi_as_code_pilot__sheet__pilot__obj__total",
+          "row": 0,
+          "rowspan": 4,
+          "type": "kpi"
+        }
+      ],
+      "columns": 24,
+      "qChildListDef": {
+        "qData": {
+          "title": "/title"
+        }
+      },
+      "qInfo": {
+        "qId": "bi_as_code_pilot__sheet__pilot",
+        "qType": "sheet"
+      },
+      "qMetaDef": {
+        "description": "",
+        "title": "BI as code — synthetic pilot"
+      },
+      "rows": 12
+    },
+    "bi_as_code_pilot__sheet__pilot__obj__total": {
+      "components": [],
+      "fontSize": "M",
+      "footnote": "",
+      "layoutBehavior": "relative",
+      "qHyperCubeDef": {
+        "qDimensions": [],
+        "qInitialDataFetch": [
+          {
+            "qHeight": 10,
+            "qLeft": 0,
+            "qTop": 0,
+            "qWidth": 2
+          }
+        ],
+        "qMeasures": [
+          {
+            "qDef": {
+              "autoSort": true,
+              "cId": "08898e2",
+              "numFormatFromTemplate": true,
+              "qDef": "Sum(SmokeValue)",
+              "qGrouping": "N",
+              "qLabel": "Synthetic total",
+              "quarantine": {
+                "isCustomFormatted": true,
+                "qNumFormat": {
+                  "qDec": ",",
+                  "qFmt": "# ##0",
+                  "qThou": " ",
+                  "qType": "F",
+                  "qUseThou": 0,
+                  "qnDec": 0
+                }
+              }
+            },
+            "qLibraryId": "bi_as_code_pilot__meas__total",
+            "qSortBy": {
+              "qExpression": {},
+              "qSortByLoadOrder": 1,
+              "qSortByNumeric": -1
+            }
+          }
+        ]
+      },
+      "qInfo": {
+        "qId": "bi_as_code_pilot__sheet__pilot__obj__total",
+        "qType": "kpi"
+      },
+      "qMetaDef": {},
+      "showMeasureTitle": true,
+      "showSecondMeasureTitle": true,
+      "showTitles": true,
+      "subtitle": "",
+      "textAlign": "center",
+      "title": "Total (expected: 3)",
+      "version": "2.0.9",
+      "visualization": "kpi"
+    }
+  },
+  "schemaVersion": 1,
+  "spec": {
+    "app": "bi_as_code_pilot",
+    "dimensions": {},
+    "measures": {
+      "total": {
+        "expression": "Sum(SmokeValue)",
+        "field_dependencies": [
+          "SmokeValue"
+        ],
+        "format": "integer",
+        "grain": null,
+        "label": "Synthetic total",
+        "label_expression": null,
+        "period_scope": "annual",
+        "unit": null,
+        "variable_dependencies": null
+      }
+    },
+    "selection_policy": null,
+    "sheets": {
+      "pilot": {
+        "description": null,
+        "description_expression": null,
+        "field_dependencies": null,
+        "grid": [
+          24,
+          12
+        ],
+        "objects": {
+          "total": {
+            "bar_show_segment_labels": null,
+            "bar_show_total_labels": null,
+            "button_actions": null,
+            "button_label": null,
+            "calculation_condition": null,
+            "cell_background_expression": null,
+            "chart_show_details": null,
+            "color": null,
+            "column_dimensions": null,
+            "column_order": null,
+            "columns": null,
+            "container_borders": null,
+            "container_disable_nav_menu": null,
+            "container_show_details": null,
+            "container_show_icons": null,
+            "container_show_tabs": null,
+            "container_use_dropdown": null,
+            "container_use_scroll_buttons": null,
+            "default_tab": null,
+            "dimension": null,
+            "dimension_axis_display": null,
+            "dimension_reference_lines": null,
+            "dimensions": null,
+            "enable_condition": null,
+            "field_dependencies": null,
+            "footnote": null,
+            "footnote_expression": null,
+            "gauge_angle": null,
+            "gauge_max": null,
+            "gauge_max_expression": null,
+            "gauge_max_segments": null,
+            "gauge_min": null,
+            "gauge_min_expression": null,
+            "gauge_orientation": null,
+            "gauge_show_details": null,
+            "gauge_type": null,
+            "gauge_value_mode": null,
+            "grid_spacing": null,
+            "grouping": null,
+            "input_mode": null,
+            "kpi_background": null,
+            "kpi_font_size": null,
+            "kpi_link_new_tab": null,
+            "kpi_link_sheet": null,
+            "kpi_show_measure_title": null,
+            "kpi_text_align": null,
+            "layout_items": null,
+            "legend": null,
+            "line_grid_spacing": null,
+            "line_prefer_continuous_axis": null,
+            "line_separate_stacking": null,
+            "line_series_styles": null,
+            "line_show_labels": null,
+            "line_show_points": null,
+            "line_stacked_area": null,
+            "line_style": null,
+            "listbox_options": null,
+            "markdown": null,
+            "max_value": null,
+            "measure": "total",
+            "measure_axis_display": null,
+            "measures": null,
+            "min_value": null,
+            "navigation": null,
+            "null_mode": null,
+            "options": null,
+            "orientation": null,
+            "others_label": null,
+            "others_label_expression": null,
+            "period_dimension": null,
+            "period_role": null,
+            "pie_as_donut": null,
+            "pie_label_mode": null,
+            "pivot": null,
+            "position": [
+              0,
+              0,
+              12,
+              4
+            ],
+            "reference_lines": null,
+            "row_dimensions": null,
+            "scatter_labels": null,
+            "search_enabled": null,
+            "secondary_axis_display": null,
+            "secondary_axis_max": null,
+            "secondary_axis_min": null,
+            "series": null,
+            "show_all_values": false,
+            "show_condition": null,
+            "show_conditions": null,
+            "show_labels": false,
+            "show_others": false,
+            "show_titles": null,
+            "show_totals": null,
+            "sort_by": null,
+            "sort_by_measure": null,
+            "sort_direction": "desc",
+            "sort_keys": null,
+            "step": null,
+            "subtitle": null,
+            "subtitle_expression": null,
+            "suppress_missing": null,
+            "suppress_zero_values": false,
+            "table_horizontal_scroll": null,
+            "table_lock_first_column": null,
+            "table_lock_first_column_touch": null,
+            "table_pagination": null,
+            "table_wrap_cells": null,
+            "table_wrap_headers": null,
+            "tabs": null,
+            "thresholds": null,
+            "title": "Total (expected: 3)",
+            "title_expression": null,
+            "tooltip": null,
+            "top_n": null,
+            "type": "kpi",
+            "variable_dependencies": null,
+            "variable_name": null,
+            "wildcard_search": null,
+            "x_axis_label": null,
+            "y_axis_label": null,
+            "y_axis_max": null,
+            "y_axis_min": null
+          }
+        },
+        "order": null,
+        "rank": null,
+        "scope_object": null,
+        "show_condition": null,
+        "title": "BI as code — synthetic pilot",
+        "title_expression": null,
+        "variable_dependencies": null
+      }
+    },
+    "version": "1"
+  }
+}

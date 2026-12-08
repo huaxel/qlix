@@ -244,7 +244,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         raise ValueError("The Engine refused the read; nothing adopted.") from exc
     except StopRequested as exc:
         raise ValueError(str(exc)) from exc
-    summary = {key: report[key] for key in ("appId", "status", "objects")}
+    summary = {key: report[key] for key in ("appId", "status", "objects", "unmanaged")}
     if report["status"] != "adoptable":
         return summary | {"output": None}, EXIT_CHECK_FAILED
     durable_json(args.output, report["baseline"])

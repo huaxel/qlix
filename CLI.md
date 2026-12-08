@@ -186,6 +186,15 @@ ownership baseline (exit 0). Otherwise it writes nothing and exits 2: edit the
 YAML until it describes the live objects exactly, then adopt again. Objects the
 YAML does not declare stay unmanaged and are never claimed.
 
+**Upgrade limitation:** the DSL compiler changed after qlix 0.5.2. qlix can check
+an unchanged specification against recognized 0.5.2 baselines, but cannot yet
+apply edits against them. A verified no-op preserves the original baseline and performs
+no Engine write. Keep the original qlix version and reviewed artifacts available;
+do not edit the baseline to bypass a refusal. Re-adoption of older compiler
+payloads may also be blocked. Sheets with hidden/non-cell children are reported
+as planning conflicts until apply can safely handle them, even when those children
+are declared unmanaged.
+
 Pass the baseline to `app plan --baseline` so later YAML edits become reviewed
 updates instead of ownership conflicts. Adoption only claims objects; it does
 not convert an app to YAML for you.
