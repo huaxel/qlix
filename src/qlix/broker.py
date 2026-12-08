@@ -408,6 +408,17 @@ def start(
                 and (status.get("browser"), status.get("target")) != (browser_id, target_id)
             ):
                 raise ValueError("name already bound to another browser target") from None
+            if chrome_cdp_url is not None and backend_name == "chrome-cdp":
+                # Connection status deliberately carries no CDP endpoint, so an
+                # existing chrome-cdp broker cannot be shown to serve this
+                # candidate. Reusing it could act as another Qlik identity, so
+                # fail closed without disconnecting it or reporting the candidate.
+                raise ValueError(
+                    f"connection {name!r} is already a chrome-cdp broker whose attached "
+                    "Chrome endpoint is not reported, so it cannot be shown to be the "
+                    "selected candidate; retry setup without --backend to reuse it, or "
+                    "disconnect it deliberately and connect the browser you want"
+                ) from None
             scopes = {
                 "frontend_write_app": frontend_write_app,
                 "script_write_app": script_write_app,

@@ -300,6 +300,72 @@ class BrokerSocketErrors(unittest.TestCase):
                     file.readline.assert_called_once_with(9)
 
 
+class ExistingNameSelection(unittest.TestCase):
+    """A held name may be reused only when `start` can rule out another endpoint."""
+
+    URL = "https://qlik.example.invalid/proxy"
+
+    @contextlib.contextmanager
+    def _held_name(self, tmp, status):
+        # A running broker holds the name lease; replies are the only evidence
+        # `start` has, and connection status carries no Chrome CDP endpoint.
+        env = {"QLIX_RUNTIME_DIR": tmp}
+        fd = broker.lock(Path(tmp) / "default.lock")
+        requested: list[dict[str, object]] = []
+        launched: list[list[str]] = []
+
+        def reply(_name, **request):
+            requested.append(request)
+            return status
+
+        def fail_spawn(cmd, **_kwargs):
+            launched.append(cmd)
+            raise AssertionError("started a broker child")
+
+        try:
+            with (
+                patch.dict(os.environ, env),
+                patch.object(broker, "ask", reply),
+                patch.object(broker.subprocess, "Popen", fail_spawn),
+            ):
+                yield requested, launched
+        finally:
+            os.close(fd)
+
+    def _ready(self, backend):
+        return {
+            "name": "default",
+            "url": self.URL,
+            "pid": 4321,
+            "state": "ready",
+            "backend": backend,
+        }
+
+    def test_start_refuses_a_chrome_cdp_name_it_cannot_identify(self):
+        selected = "ws://127.0.0.1:9666/devtools/browser/selected"
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._held_name(tmp, self._ready("chrome-cdp")) as (requested, launched):
+                with self.assertRaises(ValueError) as raised:
+                    broker.start("default", self.URL, backend="chrome-cdp", chrome_cdp_url=selected)
+        message = str(raised.exception)
+        self.assertIn("chrome-cdp", message)
+        self.assertIn("without --backend", message)
+        self.assertIn("disconnect", message)
+        self.assertEqual([request["op"] for request in requested], ["status"])
+        self.assertEqual(launched, [])
+
+    def test_start_still_reuses_a_ready_name_without_a_selected_endpoint(self):
+        for status, options in (
+            (self._ready("chrome-cdp"), {"backend": "chrome-cdp"}),
+            (self._ready("playwright"), {}),
+        ):
+            with self.subTest(backend=status["backend"]), tempfile.TemporaryDirectory() as tmp:
+                with self._held_name(tmp, status) as (_requested, launched):
+                    reused = broker.start("default", self.URL, **options)
+                self.assertEqual(reused, status)
+                self.assertEqual(launched, [])
+
+
 class Lifecycle(unittest.TestCase):
     def _call(self, env, *args, ok=True, timeout=30):
         r = subprocess.run(
