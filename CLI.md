@@ -9,9 +9,10 @@ Setup first reuses a ready qlix connection for the same server and virtual proxy
 If none exists, it looks for a matching terminal-browser tab, then attaches to a
 local Chrome, Chromium, Brave or Edge that advertises remote debugging through a
 `DevToolsActivePort` file in its profile directory (Chrome offers that toggle at
-`chrome://inspect/#remote-debugging`). Setup prints `selected candidate: <profile>`
-before attaching: the label reports which profile file supplied the endpoint, not
-which browser holds your Qlik session. Setup refuses with override
+`chrome://inspect/#remote-debugging`). Setup prints `selected candidate: <browser label>`
+before attaching: the label names the browser family that supplied the endpoint, or
+the explicit `QLIX_CHROME_CDP_URL` override, and is not proof of the profile or the
+identity holding your Qlik session. Setup refuses with override
 guidance when several of them are running. A browser started with
 `--remote-debugging-port` is used only when you point `QLIX_CHROME_CDP_URL` at its
 loopback `ws://` or `http://` endpoint; qlix does not probe 9222 or other
@@ -20,6 +21,8 @@ Approve Chrome’s attachment prompt if shown; if no matching Chrome tab is open
 finish sign-in in the new Hub tab.
 Setup stops on an attachment error instead of disconnecting an existing broker or
 trying another identity. Cookies and certificate keys stay in the browser.
+A new connection is named `default` when that name is free, otherwise after the
+server and virtual proxy; setup never rebinds a connection serving another endpoint.
 
 To choose a backend explicitly, pass `--backend terminal-browser`, `--backend chrome-cdp`
 (requires the `direct` extra for WebSockets), or `--backend playwright` (managed browser).

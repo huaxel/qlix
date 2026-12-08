@@ -5,7 +5,7 @@ from uuid import UUID
 
 import pytest
 
-from qlix import broker
+from qlix import broker, inventory_setup
 from qlix.cli import main
 from qlix.engine import certificate, chrome_cdp, inspection
 
@@ -482,6 +482,97 @@ def test_failed_setup_login_preserves_previous_preference(config, monkeypatch, c
     assert (config / "inventory.json").read_bytes() == before
 
 
+def _record_start(monkeypatch) -> list[tuple[str, str]]:
+    started: list[tuple[str, str]] = []
+
+    def start(name, url, **_):
+        started.append((name, url))
+        return {"name": name, "state": "ready"}
+
+    monkeypatch.setattr(broker, "start", start)
+    return started
+
+
+def test_setup_url_keeps_the_name_already_serving_the_endpoint(config, monkeypatch):
+    (config / "config.toml").unlink()
+    started = _record_start(monkeypatch)
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [{"name": "default", "url": "https://example.invalid/azure", "state": "ready"}],
+    )
+    monkeypatch.setattr(
+        inventory_setup, "_discover_terminal_browser", lambda _u: ("123-1", "A" * 32)
+    )
+    assert (
+        main(["setup", "https://example.invalid/azure/hub/", "--backend", "terminal-browser"]) == 0
+    )
+    assert started == [("default", "https://example.invalid/azure")]
+
+
+def test_setup_url_names_second_endpoint_without_rebinding_default(config, monkeypatch, capsys):
+    (config / "config.toml").unlink()
+    started = _record_start(monkeypatch)
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [{"name": "default", "url": "https://example.invalid/other", "state": "ready"}],
+    )
+    monkeypatch.setattr(
+        inventory_setup, "_discover_terminal_browser", lambda _u: ("123-1", "A" * 32)
+    )
+    assert main(["setup", "https://example.invalid/azure/hub/"]) == 0
+    captured = capsys.readouterr()
+    assert started == [("example-invalid-azure", "https://example.invalid/azure")]
+    assert "example-invalid-azure" in captured.err
+    assert (
+        json.loads(captured.out)
+        == json.loads((config / "inventory.json").read_bytes())
+        == {"transport": "broker", "name": "example-invalid-azure"}
+    )
+
+
+def test_setup_url_suffixes_a_taken_derived_name(config, monkeypatch, capsys):
+    (config / "config.toml").unlink()
+    started = _record_start(monkeypatch)
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [
+            {"name": "default", "url": "https://example.invalid/other", "state": "ready"},
+            {"name": "example-invalid-azure", "url": "https://elsewhere.invalid", "state": "ready"},
+        ],
+    )
+    monkeypatch.setattr(
+        inventory_setup, "_discover_terminal_browser", lambda _u: ("123-1", "A" * 32)
+    )
+    assert main(["setup", "https://example.invalid/azure/hub/"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "transport": "broker",
+        "name": "example-invalid-azure-2",
+    }
+    assert started == [("example-invalid-azure-2", "https://example.invalid/azure")]
+
+
+def test_setup_url_derived_name_is_valid_for_long_hosts(config, monkeypatch, capsys):
+    (config / "config.toml").unlink()
+    started = _record_start(monkeypatch)
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [{"name": "default", "url": "https://example.invalid/other", "state": "ready"}],
+    )
+    monkeypatch.setattr(
+        inventory_setup, "_discover_terminal_browser", lambda _u: ("123-1", "A" * 32)
+    )
+    host = "a" * 60 + ".invalid"
+    assert main(["setup", f"https://{host}/azure/hub/"]) == 0
+    assert len(started) == 1
+    name = started[0][0]
+    assert name != "default"
+    assert broker.checked_name(name) == name
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -492,6 +583,7 @@ def test_failed_setup_login_preserves_previous_preference(config, monkeypatch, c
     ],
 )
 def test_setup_rejects_bad_urls_before_browser(config, monkeypatch, capsys, url):
+    monkeypatch.setattr(broker, "connections", lambda: [])
     monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("opened browser"))
     assert main(["setup", url]) == 1
     assert "secret" not in capsys.readouterr().err
@@ -530,6 +622,78 @@ def test_setup_reports_the_selected_cdp_candidate(config, monkeypatch, capsys):
     assert "Connecting with chrome-cdp (selected candidate: Microsoft Edge)" in captured.err
     assert started == [("chrome-cdp", "ws://127.0.0.1:1/devtools/browser/x")]
     assert json.loads(captured.out) == {"transport": "broker", "name": "default"}
+
+
+def test_setup_names_a_derived_connection_in_the_call_that_attaches_chrome(
+    config, monkeypatch, capsys
+):
+    from qlix import inventory_setup
+
+    started: list[dict[str, object]] = []
+    discoveries: list[str] = []
+    # `default` already serves another proxy, so this endpoint needs a derived name.
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [{"name": "default", "url": "https://example.invalid/other", "state": "ready"}],
+    )
+    monkeypatch.setattr(inventory_setup, "_discover_terminal_browser", lambda _u: None)
+
+    def fake_discover() -> tuple[str, str]:
+        discoveries.append("Microsoft Edge")
+        return "ws://127.0.0.1:1/devtools/browser/x", "Microsoft Edge"
+
+    monkeypatch.setattr(inventory_setup, "_discover_chrome_cdp", fake_discover)
+
+    def fake_start(
+        name,
+        endpoint,
+        *,
+        wait=False,
+        backend=None,
+        browser=None,
+        target=None,
+        chrome_cdp_url=None,
+    ):
+        started.append(
+            {
+                "name": name,
+                "endpoint": endpoint,
+                "wait": wait,
+                "backend": backend,
+                "browser": browser,
+                "target": target,
+                "chrome_cdp_url": chrome_cdp_url,
+            }
+        )
+        return {"name": name, "state": "ready", "backend": backend}
+
+    monkeypatch.setattr(broker, "start", fake_start)
+    assert main(["setup", "https://example.invalid/azure/hub/"]) == 0
+    captured = capsys.readouterr()
+    # One call carries both decisions: the derived name and the discovered Chrome
+    # endpoint the user just offered, so naming never costs a second attachment.
+    assert started == [
+        {
+            "name": "example-invalid-azure",
+            "endpoint": "https://example.invalid/azure",
+            "wait": True,
+            "backend": "chrome-cdp",
+            "browser": None,
+            "target": None,
+            "chrome_cdp_url": "ws://127.0.0.1:1/devtools/browser/x",
+        }
+    ]
+    assert discoveries == ["Microsoft Edge"]
+    assert "example-invalid-azure" in captured.err
+    assert "selected candidate: Microsoft Edge" in captured.err
+    # The endpoint is passed to the broker, not printed as an identity claim.
+    assert "ws://127.0.0.1:1" not in captured.err
+    assert (
+        json.loads(captured.out)
+        == json.loads((config / "inventory.json").read_bytes())
+        == {"transport": "broker", "name": "example-invalid-azure"}
+    )
 
 
 def _two_running_browsers(tmp_path, monkeypatch):
