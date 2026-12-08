@@ -183,6 +183,7 @@ class CdpPage:
         timeout_seconds: float = 150,
         sso_timeout_seconds: float = 180,
         open_if_missing: bool = True,
+        hub_url: str | None = None,
     ) -> None:
         if not _is_loopback_ws(cdp_url):
             raise ValueError("Chrome CDP endpoint must be a loopback ws:// URL.")
@@ -202,6 +203,18 @@ class CdpPage:
         self.origin = origin
         self.timeout_seconds = timeout_seconds
         self.sso_timeout_seconds = sso_timeout_seconds
+        if hub_url is not None:
+            hint = urlsplit(hub_url)
+            if (
+                match_qlik_tab_url(hub_url, self.base_url) != 0
+                or hint.username is not None
+                or hint.password is not None
+                or hint.query
+                or hint.fragment
+                or any(char.isspace() or ord(char) < 32 for char in hub_url)
+            ):
+                raise ValueError("Chrome Hub URL must belong to the configured Qlik endpoint.")
+        self.hub_url = hub_url
         self.open_if_missing = open_if_missing
         self._socket: Any = None
         self._reader: asyncio.Task[None] | None = None
@@ -252,10 +265,44 @@ class CdpPage:
                 raise CdpPageError("Chrome CDP did not return a session ID for the Qlik tab.")
             self._target_id = target_id
             self._session_id = session_id
+            await self._wait_for_qlik_document()
             await self.evaluate("() => location.origin")
         except Exception:
             await self.close()
             raise
+
+    async def _wait_for_qlik_document(self) -> None:
+        """Wait until the attached tab's document, not just its listed URL, is on Qlik.
+
+        ``Target.getTargets`` reports a tab's pending URL, so a freshly opened Hub tab
+        matches while its document is still ``about:blank`` or an identity-provider
+        redirect. Evaluating then would fail the origin guard.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.sso_timeout_seconds
+        while True:
+            href: object = None
+            try:
+                reply = await self._send(
+                    "Runtime.evaluate",
+                    {"expression": "location.href", "returnByValue": True},
+                    session_id=self._session_id,
+                    timeout=15,
+                )
+                remote = reply.get("result")
+                href = remote.get("value") if isinstance(remote, dict) else None
+            except CdpPageUnavailableError:
+                raise
+            except CdpPageError:
+                pass  # navigation in progress destroys the execution context
+            if isinstance(href, str) and match_qlik_tab_url(href, self.base_url) is not None:
+                return
+            if loop.time() >= deadline:
+                raise CdpPageError(
+                    "Timed out waiting for the Chrome tab to reach the Qlik Hub; "
+                    "finish sign-in in that tab and retry."
+                )
+            await asyncio.sleep(0.5)
 
     async def _select_or_open_target(self) -> str:
         target_id = await self._find_matching_target()
@@ -263,25 +310,23 @@ class CdpPage:
             return target_id
         if not self.open_if_missing:
             raise CdpPageError("No signed-in Chrome tab matches this Qlik URL.")
-        hub_url = f"{self.base_url}/hub/"
+        hub_url = self.hub_url or f"{self.base_url}/hub/"
         created = await self._send("Target.createTarget", {"url": hub_url}, timeout=15)
         created_id = created.get("targetId")
         if not isinstance(created_id, str) or not created_id:
             raise CdpPageError("Chrome CDP could not open a Hub tab.")
-        deadline = asyncio.get_running_loop().time() + self.sso_timeout_seconds
-        while asyncio.get_running_loop().time() < deadline:
-            matched = await self._find_matching_target(preferred_id=created_id)
-            if matched is not None:
-                return matched
-            await asyncio.sleep(0.5)
-        raise CdpPageError("Timed out waiting for Chrome sign-in to reach the Qlik Hub.")
+        # Only attach to the tab we created, even if other tabs navigate to the
+        # same Hub while this one is still signing in.
+        return created_id
 
-    async def _find_matching_target(self, *, preferred_id: str | None = None) -> str | None:
+    async def _find_matching_target(self) -> str | None:
         result = await self._send("Target.getTargets", {}, timeout=10)
         infos = result.get("targetInfos")
         if not isinstance(infos, list):
             return None
-        candidates: list[tuple[tuple[int, int], str]] = []
+        exact: list[str] = []
+        candidates: list[tuple[int, str]] = []
+        hub_path = urlsplit(self.hub_url).path.rstrip("/") if self.hub_url else None
         for info in infos:
             if not isinstance(info, dict) or info.get("type") != "page":
                 continue
@@ -290,13 +335,21 @@ class CdpPage:
             if not isinstance(target_id, str) or not isinstance(tab_url, str):
                 continue
             rank = match_qlik_tab_url(tab_url, self.base_url)
-            if rank is None or (preferred_id is not None and target_id != preferred_id):
+            if rank is None:
                 continue
-            pref = 0 if preferred_id is not None and target_id == preferred_id else 1
-            candidates.append(((pref, rank), target_id))
+            candidates.append((rank, target_id))
+            if hub_path is not None and rank == 0:
+                tab = urlsplit(tab_url)
+                if tab.path.rstrip("/") == hub_path and not (tab.query or tab.fragment):
+                    exact.append(target_id)
         if not candidates:
             return None
-        candidates.sort(key=lambda item: item[0])
+        if self.hub_url is not None:
+            if len(exact) == 1:
+                return exact[0]
+            if len(candidates) > 1 and self.open_if_missing:
+                return None
+        candidates.sort()
         if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
             raise CdpPageError("Multiple matching Chrome tabs; keep one intended Hub tab open.")
         return candidates[0][1]

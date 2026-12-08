@@ -593,8 +593,8 @@ def test_setup_rejects_bad_urls_before_browser(config, monkeypatch, capsys, url)
 def test_setup_reports_the_selected_cdp_candidate(config, monkeypatch, capsys):
     from qlix import inventory_setup
 
-    url = "https://example.invalid/azure/hub/"
-    started: list[tuple[str | None, str | None]] = []
+    url = "https://example.invalid/azure/hub/my/work"
+    started = []
     monkeypatch.setattr(broker, "connections", lambda: [])
     monkeypatch.setattr(inventory_setup, "_discover_terminal_browser", lambda _u: None)
     monkeypatch.setattr(
@@ -612,15 +612,18 @@ def test_setup_reports_the_selected_cdp_candidate(config, monkeypatch, capsys):
         browser=None,
         target=None,
         chrome_cdp_url=None,
+        chrome_hub_url=None,
     ):
-        started.append((backend, chrome_cdp_url))
+        started.append((endpoint, backend, chrome_cdp_url, chrome_hub_url))
         return {"name": name, "state": "ready", "backend": backend}
 
     monkeypatch.setattr(broker, "start", fake_start)
     assert main(["setup", url]) == 0
     captured = capsys.readouterr()
     assert "Connecting with chrome-cdp (selected candidate: Microsoft Edge)" in captured.err
-    assert started == [("chrome-cdp", "ws://127.0.0.1:1/devtools/browser/x")]
+    assert started == [
+        ("https://example.invalid/azure", "chrome-cdp", "ws://127.0.0.1:1/devtools/browser/x", url)
+    ]
     assert json.loads(captured.out) == {"transport": "broker", "name": "default"}
 
 
@@ -654,6 +657,7 @@ def test_setup_names_a_derived_connection_in_the_call_that_attaches_chrome(
         browser=None,
         target=None,
         chrome_cdp_url=None,
+        chrome_hub_url=None,
     ):
         started.append(
             {
@@ -664,6 +668,7 @@ def test_setup_names_a_derived_connection_in_the_call_that_attaches_chrome(
                 "browser": browser,
                 "target": target,
                 "chrome_cdp_url": chrome_cdp_url,
+                "chrome_hub_url": chrome_hub_url,
             }
         )
         return {"name": name, "state": "ready", "backend": backend}
@@ -682,6 +687,7 @@ def test_setup_names_a_derived_connection_in_the_call_that_attaches_chrome(
             "browser": None,
             "target": None,
             "chrome_cdp_url": "ws://127.0.0.1:1/devtools/browser/x",
+            "chrome_hub_url": "https://example.invalid/azure/hub/",
         }
     ]
     assert discoveries == ["Microsoft Edge"]

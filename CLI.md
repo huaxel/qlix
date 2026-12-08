@@ -17,8 +17,11 @@ guidance when several of them are running. A browser started with
 `--remote-debugging-port` is used only when you point `QLIX_CHROME_CDP_URL` at its
 loopback `ws://` or `http://` endpoint; qlix does not probe 9222 or other
 conventional ports unless you set that variable.
-Approve Chrome’s attachment prompt if shown; if no matching Chrome tab is open,
-finish sign-in in the new Hub tab.
+Paste the Hub URL from the tab you want, including a path like `/hub/my/work`.
+Chrome setup prefers a unique exact URL match, then a lone tab for that server
+and proxy. If no tab matches or several remain, qlix opens the pasted Hub URL
+in a new tab instead of guessing. Approve Chrome’s attachment prompt and finish
+sign-in in the new tab if needed.
 Setup stops on an attachment error instead of disconnecting an existing broker or
 trying another identity. Cookies and certificate keys stay in the browser.
 A new connection is named `default` when that name is free, otherwise after the

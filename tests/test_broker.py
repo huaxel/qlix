@@ -961,6 +961,13 @@ class Lifecycle(unittest.TestCase):
                     }
                 elif method == "Target.attachToTarget":
                     reply = {"id": msg["id"], "result": {"sessionId": "S1"}}
+                elif (
+                    method == "Runtime.evaluate" and msg["params"]["expression"] == "location.href"
+                ):
+                    reply = {
+                        "id": msg["id"],
+                        "result": {"result": {"value": "https://example.invalid/proxy/hub/"}},
+                    }
                 elif method == "Runtime.evaluate":
                     reply = {
                         "id": msg["id"],

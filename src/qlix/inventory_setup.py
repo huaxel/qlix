@@ -128,19 +128,19 @@ def _discover_chrome_cdp() -> tuple[str, str] | None:
     return discover_chrome_cdp()
 
 
-def _normalize_setup_url(url: str) -> str:
-    # Accept a pasted Hub URL only here. Keep endpoint validation (including
-    # credential and parameter refusal) and broker binding checks in connect.
-    base = url.rstrip("/")
-    parsed = urlsplit(base)
-    if (
-        parsed.path.lower().endswith("/hub")
-        and not parsed.query
-        and not parsed.fragment
-        and base.lower().endswith("/hub")
-    ):
-        base = base[:-4]
-    return broker.endpoint(base)
+def _setup_urls(url: str) -> tuple[str, str]:
+    # The proxy binds the broker; the Hub path only helps pick a browser tab.
+    if any(char.isspace() or ord(char) < 32 for char in url):
+        raise ValueError("use a Qlik HTTPS URL without whitespace")
+    parsed = urlsplit(url)
+    hub = re.fullmatch(r"(.*?)/hub((?:/[A-Za-z0-9_-]+)*/?)", parsed.path, re.IGNORECASE)
+    if "?" in url or "#" in url:
+        raise ValueError("use a Qlik HTTPS URL without parameters or fragments")
+    if hub is None:
+        endpoint = broker.endpoint(url)
+        return endpoint, f"{endpoint}/hub/"
+    endpoint = broker.endpoint(url[: -len(parsed.path)] + hub[1])
+    return endpoint, f"{endpoint}/hub{hub[2] or '/'}"
 
 
 def _connection_slug(endpoint: str) -> str:
@@ -175,7 +175,7 @@ def _connection_name(endpoint: str, rows: list[dict[str, Any]]) -> str:
 def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, str]:
     if backend is not None and backend not in BACKENDS:
         raise ValueError(f"unsupported browser backend: {backend!r}")
-    endpoint = _normalize_setup_url(url)
+    endpoint, hub_url = _setup_urls(url)
     rows = broker.connections()
 
     if backend is None:
@@ -214,6 +214,11 @@ def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, 
         flush=True,
     )
     if chrome_cdp is not None:
+        print(
+            "If no single Chrome tab matches, qlix will open the Hub in a new tab; sign in there if needed.",
+            file=sys.stderr,
+            flush=True,
+        )
         # Carry the discovered endpoint to the broker child: it is a candidate for
         # the next attachment, not a proven Qlik identity of an existing broker.
         broker.start(
@@ -224,6 +229,7 @@ def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, 
             browser=browser,
             target=target,
             chrome_cdp_url=chrome_cdp[0],
+            chrome_hub_url=hub_url,
         )
     else:
         broker.start(name, endpoint, wait=True, backend=backend, browser=browser, target=target)
