@@ -945,8 +945,17 @@ async def serve(
                             await asyncio.wait_for(close_engine(), timeout=7)
                     else:
                         release_browser.set()
-                elif type(exc).__name__ == "TerminalPageUnavailableError" and not stop.is_set():
-                    state.update(state="disconnected", reason="terminal-browser target unavailable")
+                elif (
+                    type(exc).__name__
+                    in ("TerminalPageUnavailableError", "CdpPageUnavailableError")
+                    and not stop.is_set()
+                ):
+                    unavailable = (
+                        "chrome-cdp connection closed"
+                        if type(exc).__name__ == "CdpPageUnavailableError"
+                        else "terminal-browser target unavailable"
+                    )
+                    state.update(state="disconnected", reason=unavailable)
                     request_stop()
                 raise
             finally:
