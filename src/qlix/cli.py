@@ -354,6 +354,45 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="include bookmark IDs and titles, not saved selections",
     )
+    app_scaffold = app_ops.add_parser(
+        "scaffold",
+        help="turn a saved export into starter sheet YAML for a new app (offline)",
+        description=(
+            "Convert a local JSON artifact written by 'qlix app export' into a "
+            "starter sheet YAML. By default generates IDs for a new app. Offline "
+            "only: no connection, broker, credential, or Engine call. The result is "
+            "best effort, not lossless, and not a backup. To adopt an app qlix did "
+            "not create, use 'qlix app scaffold-sheet' instead."
+        ),
+        epilog=(
+            "Prints a JSON report by default. Unsupported objects are reported in "
+            "its 'unsupported' array and as TODO comments in the YAML."
+        ),
+    )
+    app_scaffold.add_argument("export", type=Path, metavar="EXPORT_JSON")
+    app_scaffold.add_argument(
+        "--existing-app",
+        metavar="LOGICAL_NAME",
+        help="preserve deterministic qlix IDs and require an exact match to the export",
+    )
+    app_scaffold.add_argument(
+        "--output", type=Path, help="write the YAML to a new private file (mode 0600)"
+    )
+    app_audit = app_ops.add_parser(
+        "audit",
+        help="audit a local export read-only for unused masters and broken references",
+        description=(
+            "Read-only, offline audit of one 'qlix app export' JSON artifact. Reports "
+            "unused master dimensions and measures, duplicate sheet and master-item "
+            "titles, references the export cannot resolve, and what the artifact "
+            "cannot support. Advisory only: it never connects to Qlik and never "
+            "deletes, repairs, or saves anything. Deletion is out of scope, and a "
+            "successful Destroy* call is not proof of zero inbound references. "
+            "Exits 0 when no findings, 2 when findings are present, and 1 for a "
+            "missing, unreadable, or invalid export."
+        ),
+    )
+    app_audit.add_argument("export", type=Path, metavar="EXPORT_JSON", help="export JSON file")
     app_adopt = app_ops.add_parser(
         "adopt",
         help="claim existing objects declared in the sheet YAML (read-only)",
@@ -759,6 +798,10 @@ def _run(args: argparse.Namespace) -> Any:
         from .app_create import run as run_app_create
 
         return run_app_create(args)
+    if args.op == "app" and args.app_op == "scaffold":
+        from .app_scaffold import run as run_app_scaffold
+
+        return run_app_scaffold(args)
     if args.op == "direct":
         import asyncio
 
@@ -897,6 +940,10 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, ValueError) as exc:
                 print(json.dumps({"error": str(exc)}), file=sys.stderr)
                 return 1
+        if args.op == "app" and args.app_op == "audit":
+            from .app_audit import run as run_app_audit
+
+            return run_app_audit(args)
         if args.op == "app" and args.app_op == "adopt":
             from .app_adopt import run as run_app_adopt
 
