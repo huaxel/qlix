@@ -155,6 +155,31 @@ async def test_malformed_or_nonterminal_evidence_is_uncertain(engine_options):
     assert_no_writes(engine)
 
 
+@pytest.mark.parametrize("failure", [None, {}, {"qErrors": []}])
+async def test_empty_failure_data_allows_terminal_success(failure):
+    engine = Engine(result={"qResult": {"qSuccess": True, "qFailureData": failure}})
+    await reload_open_document(engine, 7)
+    assert engine.calls == ["ConfigureReload", "DoReloadEx", "GetProgress"]
+    assert_no_writes(engine)
+
+
+@pytest.mark.parametrize("known_errors", [{}, {"qErrors": []}])
+async def test_unrecognized_failure_data_never_proves_success(known_errors):
+    engine = Engine(
+        result={
+            "qResult": {
+                "qSuccess": True,
+                "qFailureData": {**known_errors, "otherDiagnostic": "synthetic private detail"},
+            }
+        }
+    )
+    with pytest.raises(ReloadUncertainError, match="post-load diagnostics") as error:
+        await reload_open_document(engine, 7)
+    assert "synthetic private detail" not in str(error.value)
+    assert engine.calls == ["ConfigureReload", "DoReloadEx", "GetProgress"]
+    assert_no_writes(engine)
+
+
 async def test_partial_progress_without_an_error_inventory_is_never_terminal():
     engine = Engine(intermediate={"qFinished": False})
     observed = []

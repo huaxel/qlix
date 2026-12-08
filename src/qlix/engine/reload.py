@@ -97,11 +97,16 @@ async def reload_open_document(
     result = reply["qResult"]
     failure = result.get("qFailureData")
     memory = result.get("qEndedWithMemoryConstraint", False)
+    # FailureData documents qErrors only. An unknown diagnostic is not proof
+    # of a clean reload, even when the recognized error list is empty.
     if failure is not None and (
         not isinstance(failure, dict)
+        or failure.keys() - {"qErrors"}
         or ("qErrors" in failure and not isinstance(failure["qErrors"], list))
     ):
-        raise ReloadUncertainError("Engine returned malformed post-load diagnostics.")
+        raise ReloadUncertainError(
+            "Engine returned malformed or unrecognized post-load diagnostics."
+        )
     if type(result.get("qSuccess")) is not bool or type(memory) is not bool:
         raise ReloadUncertainError("Engine did not return valid reload status flags.")
     if not result["qSuccess"] or memory or (failure and failure.get("qErrors")) or errors_seen:
