@@ -395,6 +395,7 @@ def test_setup_explicit_backend_playwright_skips_reuse_fallbacks(
     url = "https://qlik.example.test/azure/hub/"
     started: list[str | None] = []
 
+    monkeypatch.setattr(broker, "connections", lambda: [])
     monkeypatch.setattr(
         inventory_setup, "_discover_terminal_browser", lambda _u: pytest.fail("should not probe")
     )

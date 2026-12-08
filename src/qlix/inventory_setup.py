@@ -2,11 +2,12 @@
 
 import json
 import os
+import re
 import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -142,13 +143,43 @@ def _normalize_setup_url(url: str) -> str:
     return broker.endpoint(base)
 
 
+def _connection_slug(endpoint: str) -> str:
+    """A name stem from a normalized endpoint: its host labels and proxy path."""
+    parsed = urlsplit(endpoint)
+    parts = [parsed.hostname or "", *(s for s in parsed.path.split("/") if s)]
+    slug = re.sub(r"[^a-z0-9]", "-", "-".join(parts).lower())
+    return re.sub(r"-+", "-", slug).strip("-") or "qlix"
+
+
+def _connection_name(endpoint: str, rows: list[dict[str, Any]]) -> str:
+    """Name a new broker: the name serving this endpoint, else `default`, else derived.
+
+    A name is bound to one endpoint, so never propose a name a running broker
+    already serves elsewhere; suffix a taken derived name instead.
+    """
+    for row in rows:
+        if row.get("url") == endpoint:
+            return checked_name(row["name"])
+    bound = {row.get("name"): row.get("url") for row in rows}
+    if "default" not in bound:
+        return "default"
+    base = _connection_slug(endpoint)
+    for attempt in range(10):
+        suffix = "" if attempt == 0 else f"-{attempt + 1}"
+        name = checked_name(base[: 32 - len(suffix)].rstrip("-") + suffix)
+        if name not in bound or bound[name] == endpoint:
+            return name
+    raise ValueError("No free connection name; pass --connection or disconnect one.")
+
+
 def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, str]:
     if backend is not None and backend not in BACKENDS:
         raise ValueError(f"unsupported browser backend: {backend!r}")
     endpoint = _normalize_setup_url(url)
+    rows = broker.connections()
 
     if backend is None:
-        matches = [row for row in broker.connections() if row.get("url") == endpoint]
+        matches = [row for row in rows if row.get("url") == endpoint]
         if matches:
             if len(matches) != 1 or matches[0].get("state") != "ready":
                 raise ValueError(
@@ -176,8 +207,9 @@ def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, 
     # A label names the candidate picked for the attachment about to happen; it is
     # not proof of which browser holds the Qlik session.
     candidate = f" (selected candidate: {chrome_cdp[1]})" if chrome_cdp is not None else ""
+    name = _connection_name(endpoint, rows)
     print(
-        f"Connecting with {backend}{candidate}; approve sign-in or attachment in the browser if prompted.",
+        f"Connecting with {backend}{candidate} as {name!r}; approve sign-in or attachment in the browser if prompted.",
         file=sys.stderr,
         flush=True,
     )
@@ -185,7 +217,7 @@ def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, 
         # Carry the discovered endpoint to the broker child: it is a candidate for
         # the next attachment, not a proven Qlik identity of an existing broker.
         broker.start(
-            "default",
+            name,
             endpoint,
             wait=True,
             backend=backend,
@@ -194,10 +226,8 @@ def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, 
             chrome_cdp_url=chrome_cdp[0],
         )
     else:
-        broker.start(
-            "default", endpoint, wait=True, backend=backend, browser=browser, target=target
-        )
-    return "broker", "default"
+        broker.start(name, endpoint, wait=True, backend=backend, browser=browser, target=target)
+    return "broker", name
 
 
 def _prompt() -> tuple[Transport, str]:
