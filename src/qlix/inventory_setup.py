@@ -153,11 +153,14 @@ def _connection_slug(endpoint: str) -> str:
 
 
 def _connection_name(endpoint: str, rows: list[dict[str, Any]]) -> str:
-    """Name a new broker: `default` while free, else after the endpoint it serves.
+    """Name a new broker: the name serving this endpoint, else `default`, else derived.
 
     A name is bound to one endpoint, so never propose a name a running broker
     already serves elsewhere; suffix a taken derived name instead.
     """
+    for row in rows:
+        if row.get("url") == endpoint:
+            return checked_name(row["name"])
     bound = {row.get("name"): row.get("url") for row in rows}
     if "default" not in bound:
         return "default"

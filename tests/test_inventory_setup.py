@@ -493,6 +493,23 @@ def _record_start(monkeypatch) -> list[tuple[str, str]]:
     return started
 
 
+def test_setup_url_keeps_the_name_already_serving_the_endpoint(config, monkeypatch):
+    (config / "config.toml").unlink()
+    started = _record_start(monkeypatch)
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [{"name": "default", "url": "https://example.invalid/azure", "state": "ready"}],
+    )
+    monkeypatch.setattr(
+        inventory_setup, "_discover_terminal_browser", lambda _u: ("123-1", "A" * 32)
+    )
+    assert (
+        main(["setup", "https://example.invalid/azure/hub/", "--backend", "terminal-browser"]) == 0
+    )
+    assert started == [("default", "https://example.invalid/azure")]
+
+
 def test_setup_url_names_second_endpoint_without_rebinding_default(config, monkeypatch, capsys):
     (config / "config.toml").unlink()
     started = _record_start(monkeypatch)
@@ -566,6 +583,7 @@ def test_setup_url_derived_name_is_valid_for_long_hosts(config, monkeypatch, cap
     ],
 )
 def test_setup_rejects_bad_urls_before_browser(config, monkeypatch, capsys, url):
+    monkeypatch.setattr(broker, "connections", lambda: [])
     monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("opened browser"))
     assert main(["setup", url]) == 1
     assert "secret" not in capsys.readouterr().err
