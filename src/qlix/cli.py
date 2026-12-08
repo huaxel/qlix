@@ -24,6 +24,7 @@ from .inventory_cli import (
     inventory_table,
     selected_app,
 )
+from .progress import PROGRESS_MODES
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -48,12 +49,20 @@ def _parser() -> argparse.ArgumentParser:
         "setup",
         help="choose the default connection for read-only commands",
         description=(
-            "Choose an existing PEM profile or name a browser broker. No sign-in or "
-            "connection is opened. --show reports the effective default and its source; "
+            "Paste your Qlik HTTPS URL to reuse an existing session without launching Playwright "
+            "(checks ready qlix connections, terminal-browser tabs, and "
+            "Chrome remote debugging in order). Pass --backend to choose one explicitly. "
+            "--profile and --connection only save a preference. --show reports its source; "
             "--clear removes a saved default."
         ),
     )
     setup_choice = setup.add_mutually_exclusive_group()
+    setup_choice.add_argument(
+        "url",
+        nargs="?",
+        metavar="URL",
+        help="Qlik server or Hub URL of an existing session",
+    )
     setup_choice.add_argument("--profile", help="existing PEM profile name")
     setup_choice.add_argument("--connection", help="browser SSO broker name")
     setup_choice.add_argument(
@@ -61,6 +70,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     setup_choice.add_argument(
         "--clear", action="store_true", help="remove the saved default connection"
+    )
+    setup.add_argument(
+        "--backend",
+        choices=broker.BACKENDS,
+        default=None,
+        help="explicit browser backend when setting up a URL",
     )
     commands.add_parser("skill", help="print this build's bundled agent guide (offline)")
     direct = commands.add_parser(
@@ -279,9 +294,18 @@ def _parser() -> argparse.ArgumentParser:
         help="check or perform an explicitly authorized operation on a Qlikfile target",
         description=(
             "Qlikfile workflow: check offline, then add --target for live preflight. "
-            "Use export/adopt to review an existing app (PEM or browser SSO). "
             "For PEM deployments, use plan --explain and apply one separately approved phase. "
             "For browser-SSO frontend writes, use inspect and dsl plan/apply with a write-scoped broker."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Adopt an existing app:\n"
+            "  1. export (live read): save the visible frontend to JSON.\n"
+            "  2. Choose one offline route, then review the generated YAML:\n"
+            "     scaffold --adopt        propose YAML for the whole export\n"
+            "     scaffold-sheet --sheet  start with one sheet by ID or exact title\n"
+            "  3. Point your Qlikfile at the reviewed YAML. Run adopt (live read) to\n"
+            "     compare it with Qlik and save a local ownership baseline on a match."
         ),
     )
     app_ops = app.add_subparsers(dest="app_op", required=True)
@@ -356,24 +380,34 @@ def _parser() -> argparse.ArgumentParser:
     )
     app_scaffold = app_ops.add_parser(
         "scaffold",
-        help="turn a saved export into starter sheet YAML for a new app (offline)",
+        help="turn a saved export into starter sheet YAML (offline)",
         description=(
             "Convert a local JSON artifact written by 'qlix app export' into a "
-            "starter sheet YAML. By default generates IDs for a new app. Offline "
-            "only: no connection, broker, credential, or Engine call. The result is "
-            "best effort, not lossless, and not a backup. To adopt an app qlix did "
-            "not create, use 'qlix app scaffold-sheet' instead."
+            "starter sheet YAML. By default generates IDs for a new app. With "
+            "--adopt, pins live sheet and object IDs, references existing library "
+            "masters with mirrors, keeps non-library members inline, and marks "
+            "objects qlix cannot reproduce as unmanaged so the app can be adopted "
+            "from the first run. Offline only: no connection, broker, credential, "
+            "or Engine call. The result is best effort, not lossless, and not a backup."
         ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "Prints a JSON report by default. Unsupported objects are reported in "
-            "its 'unsupported' array and as TODO comments in the YAML."
+            "Without --output, prints a JSON report only; no YAML file is written.\n"
+            "To save the YAML as well:\n"
+            "  qlix app scaffold frontend.json --adopt --output sheets.yaml"
         ),
     )
     app_scaffold.add_argument("export", type=Path, metavar="EXPORT_JSON")
-    app_scaffold.add_argument(
+    scaffold_mode = app_scaffold.add_mutually_exclusive_group()
+    scaffold_mode.add_argument(
         "--existing-app",
         metavar="LOGICAL_NAME",
         help="preserve deterministic qlix IDs and require an exact match to the export",
+    )
+    scaffold_mode.add_argument(
+        "--adopt",
+        action="store_true",
+        help="pin live IDs, reference existing masters, keep inline members, and mark unsupported objects unmanaged",
     )
     app_scaffold.add_argument(
         "--output", type=Path, help="write the YAML to a new private file (mode 0600)"
@@ -436,6 +470,12 @@ def _parser() -> argparse.ArgumentParser:
     app_reload = app_ops.add_parser(
         "reload", help="reload and save an explicitly authorized PEM target"
     )
+    for progress_parser in (app_plan, app_apply, app_reload, app_export, app_adopt):
+        progress_parser.add_argument(
+            "--progress",
+            choices=PROGRESS_MODES,
+            help="phase feedback on stderr: auto (terminal only), plain (also in logs), or never; overrides QLIX_PROGRESS (default: auto)",
+        )
     app_reload.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
     app_reload.add_argument("--target", required=True)
     app_reload.add_argument(
@@ -781,10 +821,14 @@ def _run(args: argparse.Namespace) -> Any:
         from .inventory_setup import clear, configure, describe
 
         if args.show:
+            if args.backend is not None:
+                raise ValueError("--backend cannot be combined with --show.")
             return describe()
         if args.clear:
+            if args.backend is not None:
+                raise ValueError("--backend cannot be combined with --clear.")
             return clear()
-        return configure(args.profile, args.connection)
+        return configure(args.profile, args.connection, args.url, backend=args.backend)
     if args.op in INVENTORY_HELP:
         return _inventory(args)
     if args.op == "use":

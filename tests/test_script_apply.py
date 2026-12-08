@@ -158,3 +158,32 @@ async def test_noop_does_not_save_or_back_up(tmp_path, monkeypatch):
     result = await script_apply._apply(BEFORE.encode(), plan(BEFORE), tmp_path)
     assert not calls and not result["saved"]
     assert not (tmp_path / "before.qvs").exists()
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_script_progress_tracks_readback_without_disclosing_qvs(tmp_path, monkeypatch, stale):
+    calls = fake_engine(monkeypatch, tmp_path, stale_reopen=stale)
+    messages = []
+
+    def progress(message):
+        messages.append((message, tuple(calls)))
+
+    work = script_apply.apply_with_sessions(
+        AFTER.encode(),
+        plan(),
+        tmp_path,
+        lambda: script_apply.engine_session(TARGET, str(APP)),
+        progress=progress,
+    )
+    if stale:
+        with pytest.raises(ValueError, match="Reopened app script"):
+            await work
+    else:
+        assert (await work)["status"] == "verified"
+    assert messages == [
+        ("Checking candidate script syntax in a temporary session app", ()),
+        ("Checking live script against the review", ()),
+        ("Previous script backed up; setting the reviewed script", ()),
+        ("Script readback matched; saving the app", ("SetScript",)),
+        ("Save acknowledged; reopening the app to verify the script", ("SetScript", "DoSave")),
+    ]

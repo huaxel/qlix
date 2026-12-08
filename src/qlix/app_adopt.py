@@ -11,6 +11,7 @@ those objects. Objects not declared in the YAML stay unmanaged.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from typing import Any
 
 from .artifacts import durable_json
@@ -40,6 +41,7 @@ from .policy import (
     open_direct_session,
     resolve_target,
 )
+from .progress import Progress
 from .stoppable import StopRequested, run_stoppable
 
 
@@ -210,21 +212,27 @@ def validate_broker_adoption(
     return report
 
 
-async def adopt(target: ResolvedTarget, spec: FrontendSpec) -> dict[str, Any]:
+async def adopt(
+    target: ResolvedTarget, spec: FrontendSpec, *, progress: Callable[[str], None] = lambda _: None
+) -> dict[str, Any]:
     target.require_operation(READ)
     app = str(target.app_id)
     if target.transport == "sso":
+        progress("Requesting read-only comparison from the SSO broker")
         adapter = await open_broker_read_only(target)
         return await adapter.adopt_frontend(spec)
 
+    progress("Opening the app for read-only comparison")
     async with open_direct_session(target, READ) as session:
-        state = await capture_live(await session.open_doc(app))
+        state = await capture_live(await session.open_doc(app), progress=progress)
+    progress("Comparing declared entities with the live inventory")
     return _adoption_report(spec, state, app)
 
 
 def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     if args.output.exists() or args.output.is_symlink():
         raise FileExistsError(f"Artifact already exists: {args.output}")
+    progress = Progress(args.progress)
     manifest = load_manifest(args.manifest)
     requested = manifest.targets.get(args.target)
     if requested is None:
@@ -237,7 +245,7 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         manifest_path=args.manifest,
     )
     try:
-        report = run_stoppable(adopt(target, spec))
+        report = run_stoppable(adopt(target, spec, progress=progress))
     except (ApplyError, PlanningError) as exc:
         raise ValueError(f"The live inventory could not be compared: {exc}") from exc
     except QlikEngineError as exc:
@@ -246,6 +254,14 @@ def run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         raise ValueError(str(exc)) from exc
     summary = {key: report[key] for key in ("appId", "status", "objects", "unmanaged")}
     if report["status"] != "adoptable":
+        unmatched = sum(row["status"] != "matches" for row in report["objects"])
+        missing = sum(row["status"] != "present" for row in report["unmanaged"])
+        progress(
+            f"Adoption blocked: {unmatched} unmatched declared, {missing} missing unmanaged; no baseline written"
+        )
         return summary | {"output": None}, EXIT_CHECK_FAILED
     durable_json(args.output, report["baseline"])
+    progress(
+        f"Ownership baseline written: {len(report['objects'])} matched, {len(report['unmanaged'])} left unmanaged"
+    )
     return summary | {"output": str(args.output)}, EXIT_OK

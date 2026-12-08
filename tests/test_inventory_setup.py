@@ -433,3 +433,66 @@ def test_an_invalid_remembered_app_is_reported_not_ignored(saved, config, capsys
     (config / "inventory.json").write_text(json.dumps(saved))
     assert main(["setup", "--show"]) == 1
     assert "Invalid inventory preference" in json.loads(capsys.readouterr().err)["error"]
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_setup_hub_url_reuses_ready_session_without_launching(
+    config, monkeypatch, capsys, interactive
+):
+    url = "https://example.invalid/azure/hub/"
+    (config / "config.toml").unlink()
+    monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("opened browser"))
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [
+            {"url": "https://example.invalid/azure", "state": "ready", "name": "office"},
+            {"url": "https://example.invalid/other", "state": "ready", "name": "other"},
+        ],
+    )
+    monkeypatch.setattr("sys.stdin.isatty", lambda: interactive)
+    monkeypatch.setattr("builtins.input", lambda: url if interactive else pytest.fail("prompted"))
+    assert main(["setup"] if interactive else ["setup", url]) == 0
+    captured = capsys.readouterr()
+    assert "Reusing" in captured.err and "Broker name" not in captured.err
+    assert (
+        json.loads(captured.out)
+        == json.loads((config / "inventory.json").read_bytes())
+        == {"transport": "broker", "name": "office"}
+    )
+
+
+def test_failed_setup_login_preserves_previous_preference(config, monkeypatch, capsys):
+    assert main(["setup", "--profile", "work"]) == 0
+    before = (config / "inventory.json").read_bytes()
+    capsys.readouterr()
+
+    from qlix import inventory_setup
+
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [{"url": "https://example.invalid", "state": "signing-in", "name": "office"}],
+    )
+    monkeypatch.setattr(inventory_setup, "_discover_terminal_browser", lambda _u: None)
+    monkeypatch.setattr(inventory_setup, "_discover_chrome_cdp", lambda: None)
+    monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("opened browser"))
+    assert main(["setup", "https://example.invalid/hub/"]) == 1
+    assert "No ready qlix connection" in capsys.readouterr().err
+    assert (config / "inventory.json").read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.invalid/hub/",
+        "https://user:secret@example.invalid/hub/",
+        "https://example.invalid/azure/hub/?token=secret",
+        "https://example.invalid/sense/app/id",
+    ],
+)
+def test_setup_rejects_bad_urls_before_browser(config, monkeypatch, capsys, url):
+    monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("opened browser"))
+    assert main(["setup", url]) == 1
+    assert "secret" not in capsys.readouterr().err
+    assert not (config / "inventory.json").exists()

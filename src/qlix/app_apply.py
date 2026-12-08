@@ -28,6 +28,7 @@ from .policy import (
     direct_endpoint,
     resolve_target,
 )
+from .progress import Progress
 from .stoppable import run_stoppable
 
 _OPERATION = {"script": SCRIPT_SAVE, "reload": RELOAD, "frontend": FRONTEND_APPLY}
@@ -108,6 +109,8 @@ def _transition(
 
 
 def run(args: argparse.Namespace) -> int:
+    progress = Progress(args.progress)
+    progress("Checking reviewed plan, target and permissions")
     directory: Path | None = None
     lock: int | None = None
     try:
@@ -174,9 +177,12 @@ def run(args: argparse.Namespace) -> int:
         record = {**origin, "phase": phase, "status": "started", "planHash": args.confirm_plan}
         durable_json(state_path, record, replace=previous is not None)
 
+        progress(f"Running approved {phase} phase; recovery journal started")
         if phase == "script":
             result = run_stoppable(
-                script_apply._apply_direct(script, script_plan, phase_directory, target)
+                script_apply._apply_direct(
+                    script, script_plan, phase_directory, target, progress=progress
+                )
             )
         elif phase == "reload":
             fields = tuple(sorted({use.name for use in collect_fields(spec)}))
@@ -188,11 +194,14 @@ def run(args: argparse.Namespace) -> int:
                     phase_directory,
                     expected_before=stamp,
                     first_reload_claim=claim,
+                    progress=progress,
                 )
             )
         else:
             assert isinstance(frontend, dict)
-            result = run_stoppable(app_frontend._apply(target, spec, frontend, phase_directory))
+            result = run_stoppable(
+                app_frontend._apply(target, spec, frontend, phase_directory, progress=progress)
+            )
         if result.get("status") != "verified":
             raise RuntimeError("The phase did not report a verified result.")
         durable_json(
@@ -200,6 +209,7 @@ def run(args: argparse.Namespace) -> int:
             {**record, "status": "verified", "lastReloadTime": result.get("lastReloadTime")},
             replace=True,
         )
+        progress(f"Verified {phase} phase; " + ("saved" if result["saved"] else "no save needed"))
         print(
             json.dumps(
                 {

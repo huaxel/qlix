@@ -21,12 +21,18 @@ from .dsl.spec import QlikSpecError, parse_spec
 
 #: Engine visualization type -> DSL object type, for shapes this converter handles.
 _DECLARABLE = {
+    "barchart": "bar",
+    "linechart": "line",
+    "piechart": "pie",
     "text-image": "text",
     "table": "table",
     "filterpane": "filter",
     "pivot-table": "pivot",
     "kpi": "kpi",
 }
+
+#: Bar grouping as stored by the compiler/native client -> DSL grouping preset.
+_BAR_GROUPING = {"grouped": "grouped", "stacked": "stacked", "percentStacked": "percent"}
 
 #: qlix preset number formats, keyed by the qType/decimal/shape it produces.
 _FORMAT_BY_VALUE = {json.dumps(value, sort_keys=True): name for name, value in FORMAT_MAP.items()}
@@ -136,9 +142,9 @@ class ObjectBuilder:
             meta = properties.get("qMetaDef") or {}
             measure = properties.get("qMeasure") or {}
             preset, override = _number_format(measure)
-            # Qlik copies the master's format into the referencing object, so the
-            # declaration must state it verbatim rather than rely on a preset.
-            if isinstance(measure.get("qNumFormat"), dict) and measure["qNumFormat"]:
+            # Keep custom master formats verbatim. Reconciliation demotes the chart
+            # if its local representation cannot express the same format.
+            if definition.get("qNumFormat") and measure.get("qNumFormat"):
                 override = measure["qNumFormat"]
             specification = {
                 "library_id": library_id,
@@ -396,6 +402,54 @@ def _kpi_declaration(
     return declaration
 
 
+def _axis_declaration(
+    dsl_type: str,
+    builder: ObjectBuilder,
+    properties: dict[str, Any],
+    library: dict[str, Any],
+) -> dict[str, Any]:
+    cube = properties.get("qHyperCubeDef") or {}
+    dimensions, measures = _cube_arguments(builder, cube, library)
+    if dsl_type == "bar":
+        if len(dimensions) != 1 or not measures:
+            raise _Skip(
+                f"bar chart shape ({len(dimensions)} dimensions, {len(measures)} measures) "
+                "is not representable"
+            )
+    elif dsl_type == "line":
+        if not 1 <= len(dimensions) <= 2 or not measures:
+            raise _Skip(
+                f"line chart shape ({len(dimensions)} dimensions, {len(measures)} measures) "
+                "is not representable"
+            )
+        if len(dimensions) == 2 and len(measures) != 1:
+            raise _Skip("a two-dimension line chart requires exactly one measure")
+    elif dsl_type == "pie" and (len(dimensions) != 1 or len(measures) != 1):
+        raise _Skip(
+            f"pie chart shape ({len(dimensions)} dimensions, {len(measures)} measures) "
+            "is not representable"
+        )
+    declaration: dict[str, Any] = {"type": dsl_type}
+    if len(dimensions) == 1:
+        declaration["dimension"] = dimensions[0]
+    else:
+        declaration["dimensions"] = dimensions
+    if len(measures) == 1:
+        declaration["measure"] = measures[0]
+    else:
+        declaration["measures"] = measures
+    if dsl_type == "bar" and len(measures) >= 2:
+        declared = properties.get("barGrouping")
+        raw = declared.get("grouping") if isinstance(declared, dict) else None
+        grouping = _BAR_GROUPING.get(raw) if isinstance(raw, str) else None
+        if grouping is None and cube.get("qMode") == "S":
+            grouping = "stacked"
+        if grouping is not None:
+            declaration["grouping"] = grouping
+    _common(declaration, properties, emits_show_details=False)
+    return declaration
+
+
 def _declaration_for(
     builder: ObjectBuilder,
     cell: dict[str, Any],
@@ -408,7 +462,9 @@ def _declaration_for(
     dsl_type = _DECLARABLE.get(kind) if isinstance(kind, str) else None
     if dsl_type is None:
         raise _Skip(f"unsupported object type {kind!r}")
-    if dsl_type == "text":
+    if dsl_type in ("bar", "line", "pie"):
+        declaration = _axis_declaration(dsl_type, builder, properties, library)
+    elif dsl_type == "text":
         declaration = _text_properties(properties)
     elif dsl_type == "filter":
         declaration = _filter_declaration(builder, properties, live.get("children") or [], library)
@@ -475,6 +531,17 @@ def _compiled_objects(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return objects
 
 
+def _unmanaged_entry(object_id: str, live: dict[str, dict[str, Any]]) -> dict[str, str]:
+    entry: dict[str, str] = {"id": object_id}
+    actual = live.get(object_id)
+    if isinstance(actual, dict):
+        info = actual.get("qInfo")
+        kind = info.get("qType") if isinstance(info, dict) else None
+        if isinstance(kind, str) and kind:
+            entry["type"] = kind
+    return entry
+
+
 def _demote_failures(
     spec: dict[str, Any],
     live: dict[str, dict[str, Any]],
@@ -489,7 +556,7 @@ def _demote_failures(
         demoted_any = False
         for sheet in spec["sheets"].values():
             for key, declaration in list(sheet["objects"].items()):
-                sheet["unmanaged"].append({"id": declaration["id"]})
+                sheet["unmanaged"].append(_unmanaged_entry(declaration["id"], live))
                 report[declaration["id"]] = f"invalid: {exc}"
                 del sheet["objects"][key]
                 demoted_any = True
@@ -510,7 +577,7 @@ def _demote_failures(
                 continue
             else:
                 reason = "does not reproduce the live object"
-            sheet["unmanaged"].append({"id": object_id})
+            sheet["unmanaged"].append(_unmanaged_entry(object_id, live))
             report[object_id] = reason
             del sheet["objects"][key]
             demoted = True
@@ -527,6 +594,7 @@ def _prune(spec: dict[str, Any]) -> None:
                 used_dimensions.add(declaration["dimension"])
             if isinstance(declaration.get("measure"), str):
                 used_measures.add(declaration["measure"])
+            used_measures.update(declaration.get("measures") or [])
             for field in ("dimensions", "row_dimensions", "column_dimensions"):
                 used_dimensions.update(declaration.get(field) or [])
             for field in (

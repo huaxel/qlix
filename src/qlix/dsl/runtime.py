@@ -174,7 +174,7 @@ def _info(value: Any) -> tuple[str, str]:
 
 
 async def _walk_object_graph(
-    doc: EngineDocument, expected: dict[str, str]
+    doc: EngineDocument, expected: dict[str, str], progress: Callable[[str], None] | None = None
 ) -> tuple[dict[str, Any], dict[str, list[str]], dict[str, str]]:
     """Walk the persistent generic inventory depth-first, returning its graph.
 
@@ -211,6 +211,8 @@ async def _walk_object_graph(
             child_ids.append(child)
             pending.append(child)
         children[key] = sorted(child_ids)
+        if progress is not None and len(objects) % 25 == 0:
+            progress(f"Read {len(objects)} frontend objects ({len(expected)} discovered so far)")
     return objects, children, parents
 
 
@@ -352,7 +354,9 @@ async def _read_model_fields(doc: EngineDocument) -> list[str]:
     return model_fields
 
 
-async def capture_live(doc: EngineDocument) -> dict[str, Any]:
+async def capture_live(
+    doc: EngineDocument, *, progress: Callable[[str], None] | None = None
+) -> dict[str, Any]:
     """Read all persistent generics, recursively hidden children, and Engine masters.
 
     Never stores GetLayout hypercube pages or requests GetHyperCubeData.
@@ -366,8 +370,12 @@ async def capture_live(doc: EngineDocument) -> dict[str, Any]:
         if key in expected:
             raise ApplyError(f"Duplicate generic inventory ID: {key}.")
         expected[key] = kind
-    objects, children, parents = await _walk_object_graph(doc, expected)
+    if progress is not None:
+        progress(f"Reading frontend objects ({len(expected)} initially listed)")
+    objects, children, parents = await _walk_object_graph(doc, expected, progress)
     _require_acyclic_parents(parents)
+    if progress is not None:
+        progress(f"Read {len(objects)} frontend objects; checking the library and fields")
     masters = await _read_master_inventory(doc, objects)
     _require_library_references(objects, masters)
     model_fields = await _read_model_fields(doc)
@@ -899,6 +907,7 @@ async def apply_frontend(
     checkpoint: Callable[[dict[str, Any]], None],
     baseline: dict[str, Any] | None = None,
     library_snapshot: dict[str, Any] | None = None,
+    progress: Callable[[str], None] | None = None,
     before_save: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Apply ONLY a regenerated conflict-free plan explicitly confirmed by its hash.
@@ -924,12 +933,18 @@ async def apply_frontend(
         except PlanningError:
             # plan_frontend already validated the released compiler evidence.
             legacy_baseline = True
-    if legacy_baseline and any(e["action"] != "noop" for e in computed["entities"]):
+    preserve_legacy = (
+        legacy_baseline
+        and baseline is not None
+        and canonical_json(parse_spec(baseline["spec"]).model_dump())
+        == canonical_json(spec.model_dump())
+    )
+    if preserve_legacy and any(e["action"] != "noop" for e in computed["entities"]):
         raise ApplyError(
             "Historical baselines support no-op verification only; no write attempted."
         )
     try:
-        state = await capture_live(doc)
+        state = await capture_live(doc, progress=progress)
     except ApplyError as exc:
         raise PreflightError(
             "Live frontend inventory is incomplete or inconsistent; inspect the app before retrying. "
@@ -975,7 +990,7 @@ async def apply_frontend(
 
     operations = sorted(work, key=operation_order)
     try:
-        initial = await capture_live(doc)
+        initial = await capture_live(doc, progress=progress)
         if canonical_json(initial) != canonical_json(state):
             _raise_state_drift(
                 "Live state changed while writing the recovery backup.", state, initial
@@ -988,13 +1003,13 @@ async def apply_frontend(
                 doc, entity, final_sheet, state, indexed, record, checkpoint
             )
         declared = _target_index(compile_spec(spec))
-        if legacy_baseline:
+        if preserve_legacy:
             _resolve_baseline(baseline, app_id, spec, declared)
         await _require_final_target(doc, state, declared, entities, spec)
         record["status"] = "pending-save"
         record["saveAttempted"] = bool(record["attempts"])
         checkpoint(copy.deepcopy(record))
-        pre_save = await capture_live(doc)
+        pre_save = await capture_live(doc, progress=progress)
         if canonical_json(pre_save) != canonical_json(state):
             _raise_state_drift("Live state changed immediately before save.", state, pre_save)
         if record["attempts"]:
@@ -1002,7 +1017,7 @@ async def apply_frontend(
                 await before_save()
             await doc.do_save()
             record["saved"] = True
-        post = await capture_live(doc)
+        post = await capture_live(doc, progress=progress)
         if canonical_json(post) != canonical_json(state):
             _raise_state_drift("Properties/inventory changed across DoSave.", state, post)
         for entity in entities:
@@ -1015,7 +1030,7 @@ async def apply_frontend(
             post=copy.deepcopy(post),
             baseline=(
                 copy.deepcopy(baseline)
-                if legacy_baseline
+                if preserve_legacy
                 else ownership_baseline(spec, app_id, {key: live[key] for key in declared})
             ),
         )

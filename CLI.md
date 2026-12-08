@@ -4,11 +4,20 @@ Run `qlix` with no arguments for the command overview and starting points. Use `
 
 ## Choose a connection
 
-Run `qlix setup` once to choose an existing PEM profile or name a browser
-broker. For unattended setup, use `qlix setup --profile work` or
-`qlix setup --connection work`. Setup saves only that choice locally; it does not
-connect, sign in, store certificates, or change deployment policy. Run it again
-to change the choice.
+For browser SSO, paste your Qlik URL: `qlix setup https://HOST/PROXY/hub/`.
+Setup first reuses a ready qlix connection for the same server and virtual proxy.
+If none exists, it looks for a matching terminal-browser tab, then tries an enabled
+local Chrome remote-debugging connection. Approve Chrome’s attachment prompt if
+shown; if no matching Chrome tab is open, finish sign-in in the new Hub tab.
+Setup stops on an attachment error instead of disconnecting an existing broker or
+trying another identity. Cookies and certificate keys stay in the browser.
+
+To choose a backend explicitly, pass `--backend terminal-browser`, `--backend chrome-cdp`
+(requires the `direct` extra for WebSockets), or `--backend playwright` (managed browser).
+
+Bare `qlix setup` prompts for the URL or an existing PEM profile. To save only a
+preference without connecting, use `qlix setup --profile work` or
+`qlix setup --connection work`.
 
 `qlix setup --show` prints the connection those commands will actually use and
 where it came from: `setup` for a saved choice, `environment` for
@@ -64,7 +73,7 @@ qlix direct --profile work fields "$APP_ID"
 | `inventory --app UUID --profile NAME` or `inventory --app UUID --connection NAME` | JSON of what the app declares: sheets, master dimensions, master measures, and variable definitions, with `counts` and explicit unknowns. No row reads, no evaluated variable value, no object properties. |
 | `app check [QLIKFILE] [--target NAME]` | JSON report with `passed`, `failed`, and `not_verified` checks, plus static `lineage` per target. Offline checks on a valid manifest also report `qvdLineage`: literal QVD producer/consumer candidates, excluded paths, and incomplete targets (informational only). `--target` uses [trusted policy](README.md#targets-policy-and-read-only-preflight). |
 | `app scaffold-sheet EXPORT_JSON --app NAME (--sheet ID_OR_TITLE \| --all) [--declare] --output FILE` | Offline: turn a saved `app export` artifact into sheet YAML that pins each live sheet ID. By default every live cell is declared `unmanaged`, so the specification adopts immediately. With `--declare` it also proposes a declaration for each object it can reproduce, verified by compiling it and comparing with the export; anything else stays unmanaged with a reason. No connection, credential, or write. Promote an object yourself by moving its ID into `objects` with its real type and position. |
-| `app scaffold EXPORT_JSON [--existing-app LOGICAL_NAME] [--output FILE]` | JSON report (`schemaVersion`, `appId`, `appTitle`, `counts`, `unsupported`, `outputPath`) for a starter sheet YAML built from a saved `app export` file. Offline; best effort, not lossless, not a backup. `--existing-app` adds `frontendMatchesExport: true` on success. `--output` writes a new private file (mode 0600) and refuses an existing path. Exit **1** for a missing/unreadable file, malformed JSON, unknown export schema version, existing output, bad arguments, or refusal of the existing-app match. |
+| `app scaffold EXPORT_JSON [--existing-app LOGICAL_NAME or --adopt] [--output FILE]` | JSON report (`schemaVersion`, `appId`, `appTitle`, `counts`, `unsupported`, `outputPath`) for a starter sheet YAML built from a saved `app export` file. Offline; best effort, not lossless, not a backup. `--existing-app` adds `frontendMatchesExport: true` on success. `--output` writes a new private file (mode 0600) and refuses an existing path. Exit **1** for a missing/unreadable file, malformed JSON, unknown export schema version, existing output, bad arguments, or refusal of the existing-app match. |
 | `app audit EXPORT_JSON` | JSON audit of one local `app export` artifact: unused master items, duplicate titles, unresolved references, and what the artifact cannot support. Offline, read-only, advisory. |
 | `app export [QLIKFILE] --target NAME --output FILE` | Summary pointing to a private JSON export of visible sheets, objects, and master items (direct PEM or ready browser-SSO broker; trusted `read` grant). Variable definitions and the bookmark inventory are opt-in, direct PEM only. Load script and data rows are not exported. The summary's `inspectionConflicts` count is non-zero when the app has an ownership/type mismatch that blocks planning. |
 | `app plan [QLIKFILE] --target NAME --output FILE` | Read-only summary and private combined app review. Exit **2** when blocked; otherwise inspect the phase statuses. |
@@ -152,7 +161,26 @@ qlix app plan Qlikfile.toml --target dev --output "$work/review.json" --explain
 `--explain` prints the binding, phase status, change counts, the **combined**
 review hash, and a phase command when the plan and policy support one. It writes
 only to stderr; JSON and exit status stay unchanged. Set `RUN` to the required
-private run directory before using the suggested command. A script deployment
+private run directory before using the suggested command. For reviewable frontend
+updates, the explanation names each entity and distinguishes YAML edits from
+changes introduced by compiling the old YAML with the current compiler.
+
+`app plan`, `app apply`, `app reload`, `app export`, and `app adopt` also print elapsed-time stage messages on stderr as
+they run. `--progress auto` (default) shows them only on a terminal. Use
+`--progress plain` for CI logs or `--progress never` to suppress progress, not
+errors or the requested `--explain` output. Set `QLIX_PROGRESS` to any of these
+three modes to choose a default for a shell session or CI job. An explicit
+`--progress` overrides it, including `--progress auto`. During `app apply --phase script`,
+progress shows the syntax check, backup, readback, save and reopen checks
+without printing script text. Direct exports report object counts as children are
+discovered; brokered exports show the request and artifact-writing stages, not
+an object count during the broker read. Adoption reports how many declared entities
+failed to match and how many unmanaged entries were missing, or confirms the
+local ownership baseline was written. During a reload, existing Engine
+progress polls report running/finished and an error count, never raw diagnostic
+text. During `app apply --phase frontend`, progress distinguishes planned entities
+from individual writes that passed readback; a sheet can require more than one
+write. Reopen verification is reported separately. A finished reload poll is not proof of success: save and verification follow. A script deployment
 must keep the same run directory through save, reload, and frontend review.
 The explanation does not inspect that directory or approve a write; a clean
 plan does not prove which script produced the loaded model or that the browser
@@ -186,9 +214,11 @@ ownership baseline (exit 0). Otherwise it writes nothing and exits 2: edit the
 YAML until it describes the live objects exactly, then adopt again. Objects the
 YAML does not declare stay unmanaged and are never claimed.
 
-**Upgrade limitation:** the DSL compiler changed after qlix 0.5.2. qlix can check
-an unchanged specification against recognized 0.5.2 baselines, but cannot yet
-apply edits against them. A verified no-op preserves the original baseline and performs
+**Upgrading a 0.5.2 baseline:** the first property edit plans the entire frontend
+with the current compiler. Review compiler-generated changes (including other
+objects) as well as your edit before confirming the plan hash. The upgrade must
+keep the same entities, parents, references and sheet cell order. Successful
+apply returns a current baseline; use it for subsequent plans. A verified no-op preserves the original baseline and performs
 no Engine write. Keep the original qlix version and reviewed artifacts available;
 do not edit the baseline to bypass a refusal. Re-adoption of older compiler
 payloads may also be blocked. Sheets with hidden/non-cell children are reported
@@ -214,7 +244,10 @@ Supported: base sheets with their cells, `bar`, `line`, `pie`, `kpi`, and
 measures backed by one plain field or a literal expression. The conversion is
 **best effort, not lossless, and not a backup**: logical keys replace live object
 IDs by default, so the default YAML is a new-app starter, not input to `app adopt`; for an app
-qlix did not create, use `app scaffold-sheet`.
+qlix did not create, use `app scaffold EXPORT_JSON --adopt --output sheet.yaml`.
+This mode pins IDs, mirrors referenced masters and keeps inline members inline.
+Objects it cannot reproduce stay unmanaged; the report counts references and
+unmanaged objects. Review the YAML and run `app adopt` before planning edits.
 Chart-level dimensions and measures become master items, a number format
 with no DSL preset falls back to `decimal`, and layout is synthesized when the
 export carries no consistent cell bounds.

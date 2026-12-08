@@ -650,6 +650,7 @@ def _resolve_baseline(
                 raise PlanningError("Baseline references differ from the previous spec.")
         if "observedProperties" in baseline:
             observations = _mapping(baseline["observedProperties"], "observedProperties")
+            upgrading = False
             try:
                 verified = ownership_baseline(old_spec, app_id, observations)["observedProperties"]
             except PlanningError as exc:
@@ -659,12 +660,33 @@ def _resolve_baseline(
                         "different compiler version; verify it with the original qlix version "
                         "before proceeding."
                     ) from exc
-                if canonical_json(old_spec.model_dump()) != canonical_json(
+                upgrading = canonical_json(old_spec.model_dump()) != canonical_json(
                     spec.model_dump()
-                ) or canonical_json(previous) != canonical_json(desired):
+                )
+                # Upgrade property edits only. Moving, reordering, or taking ownership
+                # of entities is a different operation and needs separate evidence.
+                if (
+                    previous.keys() != desired.keys()
+                    or any(
+                        (old["kind"], _parent(old), old["sheetId"], old["properties"]["qInfo"])
+                        != (
+                            desired[k]["kind"],
+                            _parent(desired[k]),
+                            desired[k]["sheetId"],
+                            desired[k]["properties"]["qInfo"],
+                        )
+                        or (
+                            old["kind"] == "sheet"
+                            and [c["name"] for c in old["properties"]["cells"]]
+                            != [c["name"] for c in desired[k]["properties"]["cells"]]
+                        )
+                        for k, old in previous.items()
+                    )
+                    or unmanaged_sheet_ids(spec) != unmanaged_sheet_ids(old_spec)
+                    or reference_mirrors(spec) != reference_mirrors(old_spec)
+                ):
                     raise PlanningError(
-                        "The baseline matches qlix 0.5.2; edits are not yet supported. "
-                        "Only unchanged specifications can be checked safely."
+                        "A released baseline upgrade must preserve ownership and sheet cell order."
                     ) from exc
                 verified = observations
             if canonical_json(observations) != canonical_json(verified):
@@ -682,7 +704,7 @@ def _resolve_baseline(
                             observed.get(marker), dict
                         ):
                             observed[marker] = _project_owned(declared_marker, observed[marker])
-                if key in desired:
+                if key in desired and not upgrading:
                     desired[key]["properties"] = _normalized_target(
                         desired[key]["properties"], entity["properties"], observed
                     )
@@ -1167,3 +1189,48 @@ def plan_frontend(
     }
     plan["planHash"] = _hash(plan)
     return plan
+
+
+def explain_update_causes(review: dict[str, Any]) -> dict[str, str]:
+    """Explain updates from an already generated review; never modify its hashed plan.
+
+    Compare two transitions: live -> current compiler with old YAML -> reviewed result.
+    Reuse planning's ownership-aware merge rather than diffing raw compiler defaults.
+    """
+    updates = [row for row in review["plan"]["entities"] if row["action"] == "update"]
+    if not updates:
+        return {}
+    baseline = review["baseline"]
+    app = review["plan"]["appId"]
+    spec = parse_spec(baseline["spec"])
+    compiled = _target_index(compile_spec(spec))
+    # Validation overlays historical observations on the target for unchanged YAML.
+    # Keep a separate, unmodified current target for the upgrade counterfactual.
+    normalized = copy.deepcopy(compiled)
+    previous = _resolve_baseline(baseline, app, spec, normalized)
+    historical = False
+    if "observedProperties" in baseline:
+        try:
+            ownership_baseline(spec, app, baseline["observedProperties"])
+        except PlanningError:
+            # _resolve_baseline accepted this evidence via the frozen compiler.
+            historical = True
+    intermediate = compiled if historical else normalized
+    live, complete = _snapshot_index(review["snapshot"], review["library"], app)
+    unmanaged = unmanaged_sheet_ids(spec)
+    _apply_unmanaged_cells(intermediate, live, unmanaged)
+    rows = {e["id"]: e for e in _plan_entities(intermediate, previous, live, complete, unmanaged)}
+    causes = {}
+    for update in updates:
+        key = update["id"]
+        old = rows.get(key, {})
+        if old.get("action") == "noop":
+            cause = "YAML edit"
+        elif old.get("action") == "update":
+            cause = "compiler upgrade" if historical else "baseline reconciliation"
+            if _changes(old["properties"], update["properties"]):
+                cause += " + YAML edit"
+        else:
+            cause = "cannot isolate cause; inspect the review"
+        causes[key] = cause
+    return causes

@@ -161,7 +161,8 @@ Keep the export out of Git and store the private key in a private directory on t
 repeating `direct --profile work` or `--connection NAME`:
 
 ```sh
-qlix setup                       # pick an existing PEM profile or name a broker
+qlix setup https://HOST/PROXY/hub/  # reuse a ready connection or attach through a browser
+# Or choose an existing connection without signing in:
 qlix setup --profile work
 qlix setup --connection work
 qlix apps --match vehicle --table
@@ -169,8 +170,8 @@ qlix sheets --app-name "Vehicle overview" --table
 ```
 
 Setup stores only the chosen name in `$XDG_CONFIG_HOME/qlix/inventory.json`
-(mode `0600`). It does not connect, sign in, copy certificates, or change any
-deployment policy. An explicit `--connection NAME` or `--profile NAME` overrides
+(mode `0600`). URL setup prefers a matching ready connection, then terminal-browser, then Chrome with local remote debugging enabled; `--connection` and `--profile` do not connect. Neither form
+copies certificates or changes deployment policy. An explicit `--connection NAME` or `--profile NAME` overrides
 it, and a failure never falls back to another identity. With a PEM default,
 `sheets` and `fields` need an app UUID or exact `--app-name`, and `--source qrs`
 needs a broker. The same default covers the broker-only `use`, `inspect`,

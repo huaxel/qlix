@@ -84,3 +84,43 @@ def test_explain_plan_cli_stays_additive(
             assert args.run_dir == Path("$RUN")
             assert args.target == target.name and args.confirm_plan == HASH
             assert args.review_plan == output and args.manifest == FIXTURE
+
+
+def test_upgrade_explanation_separates_compiler_yaml_and_combined_updates():
+    import asyncio
+    import copy
+
+    from test_frontend_runtime import FakeDocument
+
+    from qlix.app_frontend import build_frontend_review
+    from qlix.dsl.planner import canonical_json, explain_update_causes
+    from qlix.dsl.runtime import capture_live, inspection_documents
+    from qlix.dsl.spec import parse_spec
+
+    baseline = json.loads(
+        (Path(__file__).parent / "fixtures/baseline-0.5.2-table.json").read_text()
+    )
+    doc = FakeDocument()
+    doc.props = copy.deepcopy(baseline["observedProperties"])
+    sheet = "native_contract__sheet__pilot"
+    doc.parents.update({k: sheet for k in doc.props if "__obj__" in k})
+    snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), baseline["appId"])
+    data = copy.deepcopy(baseline["spec"])
+    data["sheets"]["pilot"]["title"] = "New sheet title"
+    data["sheets"]["pilot"]["objects"]["total"]["title"] = "New KPI title"
+    review = build_frontend_review(
+        parse_spec(data),
+        {"appId": baseline["appId"], "endpoint": ENDPOINT},
+        HASH,
+        "stamp",
+        snapshot,
+        library,
+        baseline,
+    )
+    original = canonical_json(review)
+    assert explain_update_causes(review) == {
+        sheet: "YAML edit",
+        sheet + "__obj__rows": "compiler upgrade",
+        sheet + "__obj__total": "compiler upgrade + YAML edit",
+    }
+    assert canonical_json(review) == original

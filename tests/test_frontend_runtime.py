@@ -1020,16 +1020,26 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
             review["reviewHash"],
         )
     app_frontend._verify(spec, target, digest, review, review["reviewHash"])
+    messages = []
     if drift is not None:
         with pytest.raises(app_frontend.ReviewError):
-            await app_frontend._apply(target, spec, review, tmp_path)
+            await app_frontend._apply(target, spec, review, tmp_path, progress=messages.append)
+        assert "Reopen check passed; ownership baseline written" not in messages
         assert doc.saves == (1 if drift == "after_save" else 0)
         assert not (tmp_path / "baseline.json").exists()
         if drift == "before_apply":
             assert not doc.calls
     else:
-        result = await app_frontend._apply(target, spec, review, tmp_path)
+        result = await app_frontend._apply(target, spec, review, tmp_path, progress=messages.append)
         assert result["saved"] and result["status"] == "verified"
+        assert "Recovery backup ready; planned entities: 3 to create, 0 to update" in messages
+        writes = [msg for msg in messages if msg.startswith("Write ")]
+        attempts = doc.records[-1]["attempts"]
+        assert writes == [
+            f"Write {i} passed readback ({a['action']} {a['kind']})"
+            for i, a in enumerate(attempts, 1)
+        ]
+        assert messages[-1] == "Reopen check passed; ownership baseline written"
         assert operations == ["read", "frontend_apply", "frontend_apply"]
         baseline = json.loads((tmp_path / "baseline.json").read_text())
         replay = await app_frontend._plan(target, spec, digest, baseline)
@@ -1122,10 +1132,10 @@ async def test_combined_read_only_plan_respects_reload_boundary(
     async def tables_and_keys():
         return {"qtr": [], "qk": []}
 
-    async def capture(document):
+    async def capture(document, *, progress):
         nonlocal model_reads
         model_reads += 1
-        return await capture_live(document)
+        return await capture_live(document, progress=progress)
 
     @asynccontextmanager
     async def session(selected, operation):
@@ -1265,12 +1275,22 @@ def test_qlikfile_export_is_private_repeatable_and_never_mutates(
     outputs = [tmp_path / f"export-{index}.json" for index in range(2)]
     for path in outputs:
         args = ["app", "export", str(manifest), "--target", "smoke", "--output", str(path)]
+        capsys.readouterr()
+        if path == outputs[1]:
+            args.extend(["--progress", "plain"])
         if include_variables:
             args.append("--include-variables")
         if include_bookmarks:
             args.append("--include-bookmarks")
         assert main(args) == 0
-        printed = capsys.readouterr().out
+        captured = capsys.readouterr()
+        printed = captured.out
+        if path == outputs[0]:
+            assert not captured.err
+        else:
+            assert "frontend objects; checking the library" in captured.err
+            assert "Export written: 2 visible sheets, 0 master items" in captured.err
+            assert "Private sheet title" not in captured.err
         assert "Private sheet title" not in printed
         assert json.loads(printed) == {
             "appId": APP,
@@ -1502,3 +1522,18 @@ def test_apply_preserves_declared_unmanaged_objects_and_foreign_cell_ids():
     assert any(cell["name"] == "foreignKpi" for cell in doc.props[sheet_id]["cells"])
     # The Engine's client cell ID is never rewritten by an apply qlix did not need.
     assert doc.props[kpi_id]["qHyperCubeDef"]["qMeasures"][0]["qDef"]["cId"] == "FOREIGN1"
+
+
+def test_inventory_progress_reports_counts_without_object_names():
+    doc = FakeDocument()
+    for i in range(26):
+        key = f"private-{i}"
+        doc.props[key] = {"qInfo": {"qId": key, "qType": "story"}}
+    messages = []
+    state = asyncio.run(capture_live(doc, progress=messages.append))
+    assert len(state["objects"]) == 26
+    assert messages == [
+        "Reading frontend objects (26 initially listed)",
+        "Read 25 frontend objects (26 discovered so far)",
+        "Read 26 frontend objects; checking the library and fields",
+    ]

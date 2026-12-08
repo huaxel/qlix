@@ -13,6 +13,7 @@ import math
 import os
 import pwd
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -44,7 +45,7 @@ MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_APP_READ_REPLY_BYTES = 16 * 1024 * 1024
 _BOUNDED_APP_READS = frozenset({"export_app", "adopt_app"})
 SESSION_LIMIT_BACKOFF_SECONDS = 300
-BACKENDS = ("playwright", "terminal-browser")
+BACKENDS = ("playwright", "terminal-browser", "chrome-cdp")
 
 
 class BrokerBusyError(ValueError):
@@ -67,10 +68,10 @@ def _parse_backend(
     selected = (backend or os.environ.get("QLIK_BROWSER_BACKEND") or "playwright").strip()
     if selected not in BACKENDS:
         raise ValueError(f"unsupported browser backend: {selected!r}")
-    if selected == "playwright":
+    if selected in ("playwright", "chrome-cdp"):
         if browser is not None or target is not None:
             raise ValueError("--browser and --target require --backend terminal-browser")
-        return ("playwright", None, None)
+        return (selected, None, None)
     if not browser or not target:
         raise ValueError("--browser and --target are required for --backend terminal-browser")
     if not re.fullmatch(r"[0-9]+-[0-9]+", browser):
@@ -83,7 +84,11 @@ def _parse_backend(
 def private_dir(path: Path) -> Path:
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     s = path.lstat()
-    if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid() or s.st_mode & 0o077:
+    if stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid() and s.st_mode & 0o077:
+        raise ValueError(
+            f"not a private directory: {path}; restrict it with chmod 700 {shlex.quote(str(path))}"
+        )
+    if not stat.S_ISDIR(s.st_mode) or s.st_uid != os.getuid():
         raise ValueError(f"not a private directory: {path}")
     return path
 
@@ -120,7 +125,12 @@ def runtime_root() -> Path:
 
 
 def root() -> Path:
-    return private_dir(runtime_root())
+    path = runtime_root()
+    if not os.environ.get(RUNTIME_DIR_ENV):
+        # mkdir(parents=True, mode=0o700) sets that mode only on the leaf.
+        # This parent also holds browser profiles and must itself be private.
+        private_dir(path.parent)
+    return private_dir(path)
 
 
 def socket_path(name: str) -> Path:
@@ -423,6 +433,8 @@ def start(
             if backend_name == "terminal-browser":
                 assert browser_id is not None and target_id is not None
                 cmd.extend([backend_name, browser_id, target_id])
+            elif backend_name == "chrome-cdp":
+                cmd.append(backend_name)
             if frontend_write_app is not None:
                 cmd.extend(["--frontend-write-app", str(frontend_write_app)])
             if script_write_app is not None:
@@ -675,10 +687,8 @@ async def serve(
         if engine is None:
             from qlix.engine.client import BrowserEngineTransport, EngineSession
 
-            new = EngineSession(
-                BrowserEngineTransport(page, rpc_timeout_ms=30000),
-                "wss://" + url[8:] + "/app/" + route,
-            )
+            ws_url = "wss://" + url[8:] + "/app/" + route
+            new = EngineSession(BrowserEngineTransport(page, rpc_timeout_ms=30000), ws_url)
             await new.connect()
             engine, engine_route = new, route
             socket_opens += 1
@@ -1011,6 +1021,23 @@ async def serve(
                 page = TerminalPage(_terminal_browser_executable(), browser, target, url)
                 await page.evaluate("() => location.origin")
                 await _hold_ready_session()
+            elif backend == "chrome-cdp":
+                from qlix.engine.chrome_cdp import CdpPage, discover_chrome_cdp_url
+
+                cdp_url = discover_chrome_cdp_url()
+                if cdp_url is None:
+                    raise RuntimeError(
+                        "Chrome remote debugging is not enabled; enable "
+                        "chrome://inspect/#remote-debugging in Chrome."
+                    )
+                cdp_page = CdpPage(cdp_url, url)
+                await cdp_page.connect()
+                try:
+                    page = cdp_page
+                    await _hold_ready_session()
+                finally:
+                    page = None
+                    await cdp_page.close()
             else:
                 from qlix.engine.client import _browser_page
 
@@ -1297,7 +1324,7 @@ if __name__ == "__main__":
     while len(sys.argv) >= 6 and sys.argv[-2] in {"--frontend-write-app", "--script-write-app"}:
         write_scopes[sys.argv[-2]] = UUID(sys.argv[-1])
         del sys.argv[-2:]
-    if len(sys.argv) in (4, 7):
+    if len(sys.argv) in (4, 5, 7):
         # Keep the deadline armed through asyncio.run's own task cancellation.
         # It must expire before the client's 20-second lease wait.
         # No I/O in the fallback. Closing the Playwright pipe hands Chromium
@@ -1306,7 +1333,7 @@ if __name__ == "__main__":
         shutdown_deadline.daemon = True
         try:
             name, url, timeout = sys.argv[1:4]
-            backend_arg = sys.argv[4] if len(sys.argv) == 7 else "playwright"
+            backend_arg = sys.argv[4] if len(sys.argv) in (5, 7) else "playwright"
             browser_arg = sys.argv[5] if len(sys.argv) == 7 else None
             target_arg = sys.argv[6] if len(sys.argv) == 7 else None
             asyncio.run(

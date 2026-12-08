@@ -2,15 +2,20 @@
 
 import json
 import os
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
+from . import broker
 from .artifacts import durable_json
-from .broker import checked_name
+from .broker import BACKENDS, checked_name
 from .direct_config import direct_config_path, direct_profile_names, load_direct_profile
+from .engine.chrome_cdp import discover_chrome_cdp_url
+from .engine.terminal_page import discover_terminal_browser_target
 
 Transport = Literal["direct", "broker"]
 
@@ -106,26 +111,107 @@ def clear() -> dict[str, object]:
     return {"removed": True, "path": str(path)}
 
 
+def _discover_terminal_browser(endpoint: str) -> tuple[str, str] | None:
+    found = shutil.which("terminal-browser")
+    if not found:
+        return None
+    path = Path(found).absolute()
+    if not path.is_absolute():
+        return None
+    return discover_terminal_browser_target(path, endpoint)
+
+
+def _discover_chrome_cdp() -> str | None:
+    try:
+        return discover_chrome_cdp_url()
+    except ValueError:
+        return None
+
+
+def _normalize_setup_url(url: str) -> str:
+    # Accept a pasted Hub URL only here. Keep endpoint validation (including
+    # credential and parameter refusal) and broker binding checks in connect.
+    base = url.rstrip("/")
+    parsed = urlsplit(base)
+    if (
+        parsed.path.lower().endswith("/hub")
+        and not parsed.query
+        and not parsed.fragment
+        and base.lower().endswith("/hub")
+    ):
+        base = base[:-4]
+    return broker.endpoint(base)
+
+
+def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, str]:
+    if backend is not None and backend not in BACKENDS:
+        raise ValueError(f"unsupported browser backend: {backend!r}")
+    endpoint = _normalize_setup_url(url)
+
+    if backend is None:
+        matches = [row for row in broker.connections() if row.get("url") == endpoint]
+        if matches:
+            if len(matches) != 1 or matches[0].get("state") != "ready":
+                raise ValueError(
+                    "No ready qlix connection can be selected unambiguously; inspect qlix connections."
+                )
+            name = checked_name(matches[0]["name"])
+            print(f"Reusing ready connection {name!r}.", file=sys.stderr)
+            return "broker", name
+    browser = target = None
+    if backend in (None, "terminal-browser"):
+        found = _discover_terminal_browser(endpoint)
+        if found:
+            backend = "terminal-browser"
+            browser, target = found
+        elif backend == "terminal-browser":
+            raise ValueError("No matching terminal-browser tab. Open the Hub there and retry.")
+    if backend in (None, "chrome-cdp"):
+        if _discover_chrome_cdp() is None:
+            raise ValueError(
+                "No ready qlix connection or matching browser available. Open the Hub in terminal-browser or enable remote debugging in Chrome."
+            )
+        backend = "chrome-cdp"
+    print(
+        f"Connecting with {backend}; approve sign-in or attachment in the browser if prompted.",
+        file=sys.stderr,
+        flush=True,
+    )
+    broker.start("default", endpoint, wait=True, backend=backend, browser=browser, target=target)
+    return "broker", "default"
+
+
 def _prompt() -> tuple[Transport, str]:
     if not sys.stdin.isatty():
-        raise ValueError("Run qlix setup in a terminal, or supply --profile or --connection.")
+        raise ValueError("Pass a Qlik HTTPS URL for SSO, --profile NAME, or --connection NAME.")
     profiles = direct_profile_names()
-    print("Choose the default connection for read-only commands:", file=sys.stderr)
-    for i, profile in enumerate(profiles, 1):
-        print(f"  {i}. PEM profile {profile!r}", file=sys.stderr)
-    print("  b. Named browser broker", file=sys.stderr)
     try:
-        print("Choice: ", end="", file=sys.stderr, flush=True)
-        choice = input().strip()
-        if choice.lower() == "b":
-            print("Broker name: ", end="", file=sys.stderr, flush=True)
-            return "broker", input().strip()
+        if profiles:
+            print(
+                "Paste your Qlik HTTPS URL to reuse a session, or choose a PEM profile:",
+                file=sys.stderr,
+            )
+            for i, profile in enumerate(profiles, 1):
+                print(f"  {i}. PEM profile {profile!r}", file=sys.stderr)
+            print("URL or profile number: ", end="", file=sys.stderr, flush=True)
+            choice = input().strip()
+            for i, profile in enumerate(profiles, 1):
+                if choice == str(i):
+                    return "direct", profile
+            if choice and choice.lower() != "b":
+                return _reuse_session(choice)
+        print(
+            "Paste your Qlik HTTPS URL to reuse an existing session: ",
+            end="",
+            file=sys.stderr,
+            flush=True,
+        )
+        url = input().strip()
+        if not url:
+            raise ValueError("Setup cancelled; no preference changed.")
+        return _reuse_session(url)
     except (EOFError, KeyboardInterrupt) as exc:
         raise ValueError("Setup cancelled; no preference changed.") from exc
-    for i, profile in enumerate(profiles, 1):
-        if choice == str(i):
-            return "direct", profile
-    raise ValueError("Invalid selection; no preference changed.")
 
 
 def _checked(transport: Transport, name: str) -> tuple[Transport, str]:
@@ -146,9 +232,19 @@ def _store(transport: Transport, name: str, app: UUID | None) -> dict[str, str]:
     return result
 
 
-def configure(profile: str | None, connection: str | None) -> dict[str, str]:
+def configure(
+    profile: str | None,
+    connection: str | None,
+    url: str | None = None,
+    *,
+    backend: str | None = None,
+) -> dict[str, str]:
+    if backend is not None and url is None:
+        raise ValueError("--backend can only be used when setting up a Qlik URL.")
     transport: Transport
-    if profile is not None:
+    if url is not None:
+        transport, name = _reuse_session(url, backend=backend)
+    elif profile is not None:
         transport, name = "direct", profile
     elif connection is not None:
         transport, name = "broker", connection

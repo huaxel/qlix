@@ -31,3 +31,34 @@ def test_invalid_commands_still_fail(capsys):
     missing_argument = capsys.readouterr()
     assert missing_argument.out == ""
     assert "required" in missing_argument.err
+
+
+@pytest.mark.parametrize(
+    ("args", "phrases"),
+    [
+        (
+            ["app"],
+            [
+                "export (live read)",
+                "offline route",
+                "scaffold --adopt",
+                "scaffold-sheet --sheet",
+                "adopt (live read)",
+            ],
+        ),
+        (
+            ["app", "scaffold"],
+            [
+                "no YAML file is written",
+                "qlix app scaffold frontend.json --adopt --output sheets.yaml",
+            ],
+        ),
+    ],
+)
+def test_adoption_help(args, phrases, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main([*args, "--help"])
+    assert exc.value.code == 0
+    output = capsys.readouterr().out
+    for phrase in phrases:
+        assert phrase in output

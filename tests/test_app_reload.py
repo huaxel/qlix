@@ -96,14 +96,18 @@ async def test_guarded_reload_phases(
         opens += 1
         yield SimpleNamespace(open_doc=open_doc, rpc=rpc)
 
-    async def reload(session, handle):
+    messages = []
+
+    async def reload(session, handle, *, on_progress):
         nonlocal timestamp
         assert json.loads(journal.read_text())["stage"] == "reload_attempted"
         if claim is not None:
             assert json.loads(claim.read_bytes())["status"] == "attempted"
         calls.append("reload")
+        on_progress(False, 0)
         if fault == "reload_lost":
             raise ReloadUncertainError("lost reply")
+        on_progress(True, 0)
         if fault != "no_timestamp":
             timestamp = "after"
 
@@ -120,14 +124,32 @@ async def test_guarded_reload_phases(
     monkeypatch.setattr(app_reload, "save_script", save)
     if error is None:
         report = await app_reload._execute(
-            target, plan, ("SmokeValue",), tmp_path, first_reload_claim=claim
+            target,
+            plan,
+            ("SmokeValue",),
+            tmp_path,
+            first_reload_claim=claim,
+            progress=messages.append,
+        )
+        assert (
+            messages.index("Engine reload: running (reported errors: 0)")
+            < messages.index("Engine reload: finished; checking result (reported errors: 0)")
+            < messages.index("Saving the reloaded app")
         )
         assert report["status"] == "verified" and report["saved"] and opens == 2
     else:
         with pytest.raises(error):
             await app_reload._execute(
-                target, plan, ("SmokeValue",), tmp_path, first_reload_claim=claim
+                target,
+                plan,
+                ("SmokeValue",),
+                tmp_path,
+                first_reload_claim=claim,
+                progress=messages.append,
             )
+    if fault == "unknown_diagnostics":
+        assert "Engine reload: finished; checking result (reported errors: 0)" in messages
+        assert not any("private" in msg or "Saving" in msg for msg in messages)
     if first_reload and fault == "reload_lost":
         another_run = tmp_path / "another-run"
         another_run.mkdir()
@@ -190,7 +212,7 @@ capabilities = ["OPERATION"]
     ]
     calls = []
 
-    async def execute(target, plan, fields, directory):
+    async def execute(target, plan, fields, directory, *, progress):
         calls.append((target.app_id, plan["planHash"], fields))
         assert (directory / "reviewed-plan.json").exists()
         return {"status": "verified"}
@@ -205,9 +227,12 @@ capabilities = ["OPERATION"]
     assert main([*args, changed["planHash"]]) == 2
     assert not calls
     review.write_text(json.dumps(reviewed))
-    assert main([*args, reviewed["planHash"]]) == 0
+    capsys.readouterr()
+    assert main([*args, reviewed["planHash"], "--progress", "plain"]) == 0
     assert calls == [(APP, reviewed["planHash"], ("SmokeValue",))]
-    assert json.loads(capsys.readouterr().out)["status"] == "verified"
+    captured = capsys.readouterr()
+    assert "Reload saved and verified" in captured.err
+    assert json.loads(captured.out)["status"] == "verified"
 
 
 EMPTY = {"qtr": [], "qk": []}

@@ -60,18 +60,20 @@ capabilities = ["script_save", "reload", "frontend_apply"]
         if name in failure:
             raise OSError("lost reply")
 
-    async def script_apply(candidate, plan, directory, target):
+    async def script_apply(candidate, plan, directory, target, *, progress):
         assert candidate == SCRIPT and target.app_id == APP and directory == run / "script"
         recorded("script", plan["planHash"])
         return {"status": "verified", "saved": True}
 
-    async def reload(target, plan, fields, directory, *, expected_before, first_reload_claim):
+    async def reload(
+        target, plan, fields, directory, *, expected_before, first_reload_claim, progress
+    ):
         assert target.app_id == APP and fields == ("SmokeValue",)
         assert expected_before == (None if first_reload_claim else "before")
         recorded("reload", plan["planHash"])
         return {"status": "verified", "saved": True, "lastReloadTime": "after"}
 
-    async def frontend(target, spec, review, directory):
+    async def frontend(target, spec, review, directory, *, progress):
         recorded("frontend", review["reviewHash"])
         return {"status": "verified", "saved": False}
 
@@ -79,7 +81,7 @@ capabilities = ["script_save", "reload", "frontend_apply"]
     monkeypatch.setattr(app_apply.app_reload, "_execute", reload)
     monkeypatch.setattr(app_apply.app_frontend, "_apply", frontend)
 
-    def invoke(phase, *, changed=False, stamp="before", mutate=None):
+    def invoke(phase, *, changed=False, stamp="before", mutate=None, extra=()):
         binding = {"appId": str(APP), "endpoint": ENDPOINT}
         digest = sha256(SCRIPT).hexdigest()
         observed = "0" * 64 if changed else digest
@@ -130,6 +132,7 @@ capabilities = ["script_save", "reload", "frontend_apply"]
                 review["planHash"],
                 "--run-dir",
                 str(run),
+                *extra,
             ]
         )
 
@@ -208,3 +211,50 @@ def test_first_reload_requires_matching_receipt_and_verified_script(workflow, pr
     else:
         # Receipt or ordering refusals are check failures, never an Engine call.
         assert code == 2 and "reload" not in calls
+
+
+@pytest.mark.parametrize(
+    ("mode", "tty", "visible"),
+    [("auto", True, True), ("auto", False, False), ("plain", False, True), ("never", True, False)],
+)
+def test_apply_progress_is_separate_from_result(workflow, monkeypatch, capsys, mode, tty, visible):
+    import sys
+
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: tty)
+    invoke, _, failures, *_ = workflow
+    assert invoke("script", changed=True, extra=("--progress", mode)) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out)["status"] == "verified"
+    assert ("Verified script phase; saved" in out.err) == visible
+    failures.add("reload")
+    assert invoke("reload", extra=("--progress", mode)) == 1
+    err = capsys.readouterr().err
+    assert ("Running approved reload phase" in err) == visible
+    assert "Verified reload" not in err and "lost reply" in err
+
+
+@pytest.mark.parametrize(
+    ("setting", "extra", "visible"),
+    [
+        ("plain", (), True),
+        ("never", ("--progress", "plain"), True),
+        ("plain", ("--progress", "auto"), False),
+        ("invalid", ("--progress", "never"), False),
+    ],
+)
+def test_progress_environment_is_a_default(workflow, monkeypatch, capsys, setting, extra, visible):
+    monkeypatch.setenv("QLIX_PROGRESS", setting)
+    invoke, *_ = workflow
+    assert invoke("script", changed=True, extra=extra) == 0
+    captured = capsys.readouterr()
+    assert ("Verified script phase; saved" in captured.err) == visible
+    assert json.loads(captured.out)["saved"] is True
+
+
+def test_invalid_progress_default_refuses_before_phase(workflow, monkeypatch, capsys):
+    invoke, calls, _, run, *_ = workflow
+    monkeypatch.setenv("QLIX_PROGRESS", "not-a-mode")
+    assert invoke("script", changed=True) == 1
+    captured = capsys.readouterr()
+    assert "QLIX_PROGRESS" in captured.err and not captured.out
+    assert calls == [] and not list(run.iterdir())

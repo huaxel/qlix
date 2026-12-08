@@ -52,7 +52,8 @@ still owns object-level conversion and its report.
 
 Steps 1, 2 and 4 are done: the primitives and `app scaffold-sheet` landed first,
 then `app scaffold` (unchanged, new-app mode plus `--existing-app`) and
-`app audit`. Step 3, an adoption mode for `app scaffold`, is still open.
+`app audit`. Step 3 is now implemented as `app scaffold --adopt`, sharing the verified
+object converter with `scaffold-sheet --declare`.
 
 
 The primitives must land first; the scaffold can then grow an adoption mode

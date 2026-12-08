@@ -509,6 +509,7 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
     created = False
     persisted_script = ""
     persisted_reload = False
+    reload_wait_displayed = asyncio.Event()
     persisted_objects = {}
     persisted_parents = {}
     stamp = "2026-01-02T03:04:05.000Z"
@@ -583,6 +584,8 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
                 assert handle == 7 and not pending_reload and persisted_script == script
                 claim = directory / "policy.toml.creation/blank.first-reload.json"
                 assert json.loads(claim.read_bytes())["status"] == "attempted"
+                # A line buffered until process exit cannot release this reply.
+                await asyncio.wait_for(reload_wait_displayed.wait(), timeout=10)
                 pending_reload = True
                 result = {"qResult": {"qSuccess": True}}
             elif method == "GetProgress":
@@ -699,7 +702,7 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
         os.environ, QLIX_POLICY_FILE=str(policy), QLIX_RUNTIME_DIR=str(directory / "runtime")
     )
 
-    async def cli(*args, expected=0):
+    async def cli(*args, expected=0, phase=None):
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
@@ -712,12 +715,29 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
+        prefix = b""
         try:
-            out, err = await asyncio.wait_for(process.communicate(), timeout=20)
-        except TimeoutError:
-            process.kill()
-            await process.communicate()
-            raise
+            async with asyncio.timeout(20):
+                if phase == "reload":
+                    assert process.stderr is not None
+                    prefix = await process.stderr.readuntil(
+                        b"Waiting for the Engine reload result\n"
+                    )
+                    reload_wait_displayed.set()
+                out, err = await process.communicate()
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.communicate()
+        if phase:
+            messages = (prefix + err).decode().splitlines()
+            assert messages[-1].endswith(f"Verified {phase} phase; saved")
+            milestone = {
+                "script": "Save acknowledged; reopening the app to verify the script",
+                "reload": "Engine reload: finished; checking result (reported errors: 0)",
+                "frontend": "Reopen check passed; ownership baseline written",
+            }[phase]
+            assert any(line.endswith(milestone) for line in messages[:-1])
         assert process.returncode == expected, (out, err)
         return json.loads(out if expected == 0 else err)
 
@@ -734,6 +754,9 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
             plan_hash,
             "--run-dir",
             str(run),
+            "--progress",
+            "plain",
+            phase=phase,
         )
 
     async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
