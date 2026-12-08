@@ -1,6 +1,8 @@
 """Exercise the real subprocess/socket lifecycle without a browser or credentials."""
 
+import asyncio
 import concurrent.futures
+import contextlib
 import errno
 import hashlib
 import json
@@ -11,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -862,6 +865,92 @@ class Lifecycle(unittest.TestCase):
                     self._call(env, "disconnect", "work")
 
             self.assertFalse((Path(tmp) / "proxy-logouts").exists())
+
+    @contextlib.contextmanager
+    def _fake_chrome_cdp(self):
+        import websockets
+
+        methods: list[str] = []
+
+        async def fake_cdp(websocket):
+            async for raw in websocket:
+                msg = json.loads(raw)
+                method = msg["method"]
+                methods.append(method)
+                if method == "Target.getTargets":
+                    reply = {
+                        "id": msg["id"],
+                        "result": {
+                            "targetInfos": [
+                                {
+                                    "targetId": "A" * 32,
+                                    "type": "page",
+                                    "url": "https://example.invalid/proxy/hub/",
+                                }
+                            ]
+                        },
+                    }
+                elif method == "Target.attachToTarget":
+                    reply = {"id": msg["id"], "result": {"sessionId": "S1"}}
+                elif method == "Runtime.evaluate":
+                    reply = {
+                        "id": msg["id"],
+                        "result": {
+                            "result": {
+                                "value": {
+                                    "__qlikCtlOk": True,
+                                    "value": "https://example.invalid",
+                                }
+                            }
+                        },
+                    }
+                elif method == "Target.detachFromTarget":
+                    reply = {"id": msg["id"], "result": {}}
+                else:
+                    reply = {"id": msg["id"], "error": {"message": f"unexpected {method}"}}
+                await websocket.send(json.dumps(reply))
+
+        started = threading.Event()
+        shutdown = threading.Event()
+        bound: dict[str, int] = {}
+
+        async def serve() -> None:
+            async with websockets.serve(fake_cdp, "127.0.0.1", 0) as server:
+                bound["port"] = server.sockets[0].getsockname()[1]
+                started.set()
+                await asyncio.get_running_loop().run_in_executor(None, shutdown.wait)
+
+        thread = threading.Thread(target=lambda: asyncio.run(serve()), daemon=True)
+        thread.start()
+        try:
+            self.assertTrue(started.wait(10), "fake Chrome CDP server did not start")
+            yield bound["port"], methods
+        finally:
+            shutdown.set()
+            thread.join(10)
+            self.assertFalse(thread.is_alive(), "fake Chrome CDP server thread leaked")
+
+    def test_chrome_cdp_backend_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp, self._fake_chrome_cdp() as (port, methods):
+            env = make_env(tmp, QLIX_CHROME_CDP_URL=f"ws://127.0.0.1:{port}/devtools/browser/test")
+            try:
+                status = self._call(
+                    env,
+                    "connect",
+                    "work",
+                    "--url",
+                    "https://example.invalid/proxy",
+                    "--wait",
+                    "--backend",
+                    "chrome-cdp",
+                )
+                self.assertEqual(status["state"], "ready")
+                self.assertEqual(status["backend"], "chrome-cdp")
+                self.assertEqual(len(self._call(env, "apps")), 2)
+            finally:
+                if self._call(env, "connections"):
+                    self._call(env, "disconnect", "work")
+            self.assertIn("Target.detachFromTarget", methods)
 
     def test_preflight_dispatch_refuses_wrong_endpoint_before_opening_engine(self):
         app = "00000000-0000-0000-0000-000000000001"
