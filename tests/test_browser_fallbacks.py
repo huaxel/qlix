@@ -7,7 +7,12 @@ import websockets
 
 from qlix import broker, inventory_setup
 from qlix.cli import main
-from qlix.engine.chrome_cdp import CdpPage, CdpPageError, discover_chrome_cdp_url
+from qlix.engine.chrome_cdp import (
+    CdpPage,
+    CdpPageError,
+    CdpPageUnavailableError,
+    discover_chrome_cdp_url,
+)
 from qlix.engine.terminal_page import discover_terminal_browser_target, match_qlik_tab_url
 
 TARGET_A = "A" * 32
@@ -134,6 +139,55 @@ async def test_cdp_page_attaches_and_evaluates_same_origin():
             await page.close()
     assert "Target.attachToTarget" in seen_methods
     assert "Target.detachFromTarget" in seen_methods
+
+
+async def test_cdp_page_reports_closed_connection_as_unavailable():
+    evaluations = [0]
+
+    async def fake_cdp(websocket):
+        async for raw in websocket:
+            msg = json.loads(raw)
+            method = msg["method"]
+            if method == "Target.getTargets":
+                reply = {
+                    "id": msg["id"],
+                    "result": {
+                        "targetInfos": [
+                            {
+                                "targetId": TARGET_A,
+                                "type": "page",
+                                "url": "https://qlik.example.test/azure/hub/",
+                            }
+                        ]
+                    },
+                }
+            elif method == "Target.attachToTarget":
+                reply = {"id": msg["id"], "result": {"sessionId": "S1"}}
+            elif method == "Runtime.evaluate":
+                evaluations[0] += 1
+                if evaluations[0] > 1:
+                    await websocket.close()
+                    return
+                reply = {
+                    "id": msg["id"],
+                    "result": {"result": {"value": {"__qlikCtlOk": True, "value": "ok"}}},
+                }
+            else:
+                reply = {"id": msg["id"], "result": {}}
+            await websocket.send(json.dumps(reply))
+
+    async with websockets.serve(fake_cdp, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        page = CdpPage(
+            f"ws://127.0.0.1:{port}/devtools/browser/test",
+            "https://qlik.example.test/azure",
+        )
+        await page.connect()
+        try:
+            with pytest.raises(CdpPageUnavailableError, match="connection closed"):
+                await page.evaluate("() => ({ ok: 42 })")
+        finally:
+            await page.close()
 
 
 async def test_cdp_page_surfaces_in_page_error():

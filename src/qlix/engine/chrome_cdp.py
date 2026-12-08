@@ -29,6 +29,10 @@ class CdpUnavailableError(CdpPageError):
     """No local Chrome remote-debugging endpoint is reachable."""
 
 
+class CdpPageUnavailableError(CdpPageError):
+    """The attached Chrome connection is gone."""
+
+
 def _is_loopback_ws(url: str) -> bool:
     parsed = urlsplit(url)
     return (
@@ -273,11 +277,11 @@ class CdpPage:
                     if future is not None and not future.done():
                         future.set_result(message)
         except Exception:
-            error = CdpPageError("Chrome CDP connection closed.")
+            error = CdpPageUnavailableError("Chrome CDP connection closed.")
             self._read_error = error
             for future in self._pending.values():
                 if not future.done():
-                    future.set_exception(CdpPageError(str(error)))
+                    future.set_exception(CdpPageUnavailableError(str(error)))
 
     async def _send(
         self,
@@ -297,9 +301,9 @@ class CdpPage:
             async with asyncio.timeout(timeout or self.timeout_seconds):
                 async with self._send_lock:
                     if self._read_error is not None:
-                        raise CdpPageError(str(self._read_error))
+                        raise CdpPageUnavailableError(str(self._read_error))
                     if self._socket is None:
-                        raise CdpPageError("Chrome CDP connection is not open.")
+                        raise CdpPageUnavailableError("Chrome CDP connection is not open.")
                     self._pending[msg_id] = future
                     await self._socket.send(json.dumps(payload))
                 reply = await future

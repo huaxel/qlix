@@ -187,6 +187,9 @@ class EngineSession:
             if os.environ.get('FAKE_TERMINAL_UNAVAILABLE'):
                 from qlix.engine.terminal_page import TerminalPageUnavailableError
                 raise TerminalPageUnavailableError('terminal-browser evaluation failed')
+            if os.environ.get('FAKE_CDP_UNAVAILABLE'):
+                from qlix.engine.chrome_cdp import CdpPageUnavailableError
+                raise CdpPageUnavailableError('Chrome CDP connection closed.')
             if os.environ.get('FAKE_SESSION_LIMIT'):
                 raise QlikSessionLimitError('session limit reached (code 1001)')
             if os.environ.get('FAKE_BLOCK_RPC'):
@@ -1452,6 +1455,32 @@ class Lifecycle(unittest.TestCase):
             err = self._call(env, "apps", ok=False)
             self.assertIn("TerminalPageUnavailableError", err["error"])
             self._wait_until(lambda: not self._call(env, "connections"))
+
+    def test_chrome_cdp_unavailable_disconnects_broker(self):
+        with tempfile.TemporaryDirectory() as tmp, self._fake_chrome_cdp() as (port, _methods):
+            env = make_env(
+                tmp,
+                QLIX_CHROME_CDP_URL=f"ws://127.0.0.1:{port}/devtools/browser/test",
+                FAKE_CDP_UNAVAILABLE="1",
+            )
+            try:
+                status = self._call(
+                    env,
+                    "connect",
+                    "work",
+                    "--url",
+                    "https://example.invalid/proxy",
+                    "--wait",
+                    "--backend",
+                    "chrome-cdp",
+                )
+                self.assertEqual(status["state"], "ready")
+                err = self._call(env, "apps", ok=False)
+                self.assertIn("CdpPageUnavailableError", err["error"])
+                self._wait_until(lambda: not self._call(env, "connections"))
+            finally:
+                if self._call(env, "connections"):
+                    self._call(env, "disconnect", "work")
 
 
 if __name__ == "__main__":
