@@ -6,13 +6,26 @@ import pytest
 from qlix.engine.client import _ENGINE_SHIM_JS
 
 
-@pytest.mark.parametrize("code", [1001, 1006])
-def test_failed_handshake_opens_at_most_one_socket_by_default(code):
+def _run_shim_check(setup: str, check: str) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node is required to exercise the in-page WebSocket shim")
+    # Module evaluation makes an unfinished top-level await fail even if Node's
+    # event loop drains. The watchdog also covers process startup on CI.
+    script = 'import assert from "node:assert/strict";\nglobalThis.window = globalThis;\n'
+    result = subprocess.run(
+        [node, "--input-type=module", "--eval", script + setup + _ENGINE_SHIM_JS + check],
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("code", [1001, 1006])
+def test_failed_handshake_opens_at_most_one_socket_by_default(code):
     setup = f"""
-globalThis.window = globalThis;
 window.__qlikShimConfig = {{retryBaseMs: 1, retryCapMs: 1, handshakeTimeoutMs: 100}};
 let sockets = 0;
 globalThis.WebSocket = class {{
@@ -23,29 +36,15 @@ globalThis.WebSocket = class {{
     close() {{}}
 }};
 """
-    check = """
-window.__qlikEngine.open('wss://example.invalid/app/').then(
-    () => { throw new Error('unexpected success'); },
-    () => { if (sockets !== 1) throw new Error(`expected one socket, got ${sockets}`); }
-).catch(error => { console.error(error.message); process.exitCode = 1; });
+    check = f"""
+await assert.rejects(window.__qlikEngine.open('wss://example.invalid/app/'), /code {code}/);
+assert.equal(sockets, 1);
 """
-    result = subprocess.run(
-        [node, "-"],
-        input=setup + _ENGINE_SHIM_JS + check,
-        text=True,
-        capture_output=True,
-        timeout=5,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
+    _run_shim_check(setup, check)
 
 
 def test_previous_closing_socket_blocks_replacement():
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("Node is required to exercise the in-page WebSocket shim")
     setup = """
-globalThis.window = globalThis;
 window.__qlikShimConfig = {closeTimeoutMs: 1};
 let sockets = 0;
 globalThis.WebSocket = class {
@@ -59,21 +58,10 @@ globalThis.WebSocket = class {
 };
 """
     check = """
-(async () => {
-    const shim = window.__qlikEngine;
-    await shim.open('wss://example.invalid/app/a');
-    await shim.close();  // Browser does not deliver a close event.
-    let error = null;
-    try { await shim.open('wss://example.invalid/app/b'); } catch (caught) { error = caught; }
-    if (sockets !== 1 || !error?.message.includes('not closed')) throw new Error('opened a replacement early');
-})().catch(error => { console.error(error.message); process.exitCode = 1; });
+const shim = window.__qlikEngine;
+await shim.open('wss://example.invalid/app/a');
+await shim.close();  // Browser does not deliver a close event.
+await assert.rejects(shim.open('wss://example.invalid/app/b'), /not closed/);
+assert.equal(sockets, 1);
 """
-    result = subprocess.run(
-        [node, "-"],
-        input=setup + _ENGINE_SHIM_JS + check,
-        text=True,
-        capture_output=True,
-        timeout=5,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
+    _run_shim_check(setup, check)
