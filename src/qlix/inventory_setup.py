@@ -173,9 +173,11 @@ def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, 
                 "No ready qlix connection or matching browser available. Open the Hub in terminal-browser or enable remote debugging in Chrome."
             )
         backend = "chrome-cdp"
-    attached = f" ({chrome_cdp[1]})" if chrome_cdp is not None else ""
+    # A label names the candidate picked for the attachment about to happen; it is
+    # not proof of which browser holds the Qlik session.
+    candidate = f" (selected candidate: {chrome_cdp[1]})" if chrome_cdp is not None else ""
     print(
-        f"Connecting with {backend}{attached}; approve sign-in or attachment in the browser if prompted.",
+        f"Connecting with {backend}{candidate}; approve sign-in or attachment in the browser if prompted.",
         file=sys.stderr,
         flush=True,
     )

@@ -498,7 +498,7 @@ def test_setup_rejects_bad_urls_before_browser(config, monkeypatch, capsys, url)
     assert not (config / "inventory.json").exists()
 
 
-def test_setup_names_the_attached_browser(config, monkeypatch, capsys):
+def test_setup_reports_the_selected_cdp_candidate(config, monkeypatch, capsys):
     from qlix import inventory_setup
 
     url = "https://example.invalid/azure/hub/"
@@ -527,7 +527,7 @@ def test_setup_names_the_attached_browser(config, monkeypatch, capsys):
     monkeypatch.setattr(broker, "start", fake_start)
     assert main(["setup", url]) == 0
     captured = capsys.readouterr()
-    assert "Connecting with chrome-cdp (Microsoft Edge)" in captured.err
+    assert "Connecting with chrome-cdp (selected candidate: Microsoft Edge)" in captured.err
     assert started == [("chrome-cdp", "ws://127.0.0.1:1/devtools/browser/x")]
     assert json.loads(captured.out) == {"transport": "broker", "name": "default"}
 

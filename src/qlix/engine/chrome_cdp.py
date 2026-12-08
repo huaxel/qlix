@@ -1,10 +1,11 @@
 """Attach to an existing local Chrome/Chromium browser via Chrome DevTools Protocol.
 
-Automatic discovery uses Chrome 136+'s built-in
-``chrome://inspect/#remote-debugging`` toggle, which writes ``DevToolsActivePort``
-into the browser's profile directory. A browser started with
+Automatic discovery reads the ``DevToolsActivePort`` file that a known browser
+profile keeps once its owner turns remote debugging on (Chrome offers that toggle
+at ``chrome://inspect/#remote-debugging``). A browser started with
 ``--remote-debugging-port`` is used only through an explicit
-``QLIX_CHROME_CDP_URL`` override. Only loopback CDP endpoints are accepted.
+``QLIX_CHROME_CDP_URL`` override, and qlix does not probe 9222 or other
+conventional ports on its own. Only loopback CDP endpoints are accepted.
 """
 
 from __future__ import annotations
@@ -127,9 +128,10 @@ def discover_chrome_cdp() -> tuple[str, str] | None:
     """Return a local browser's ``(loopback CDP WebSocket URL, label)``, or ``None``.
 
     Automatic discovery reads only the ``DevToolsActivePort`` files of known
-    browser profile directories, so it attaches to the browser that a human
-    enabled remote debugging in. Without an override qlix never probes a port on
-    its own: another local process may listen there and answer as Chrome.
+    browser profile directories, so the endpoint comes from a profile whose owner
+    turned remote debugging on. The label names that candidate; it does not prove
+    which browser holds the Qlik session. Without an override qlix probes no port:
+    another local process may listen on a conventional one and answer as Chrome.
     """
     override = os.environ.get("QLIX_CHROME_CDP_URL", "").strip()
     if override:

@@ -7,12 +7,15 @@ Run `qlix` with no arguments for the command overview and starting points. Use `
 For browser SSO, paste your Qlik URL: `qlix setup https://HOST/PROXY/hub/`.
 Setup first reuses a ready qlix connection for the same server and virtual proxy.
 If none exists, it looks for a matching terminal-browser tab, then attaches to a
-local Chrome, Chromium, Brave or Edge whose owner turned on remote debugging
-(`chrome://inspect/#remote-debugging`), which writes `DevToolsActivePort` into that
-browser's own profile. Setup names the browser it attached to, and refuses with
-override guidance when several of them are running. A browser started with
+local Chrome, Chromium, Brave or Edge that advertises remote debugging through a
+`DevToolsActivePort` file in its profile directory (Chrome offers that toggle at
+`chrome://inspect/#remote-debugging`). Setup prints `selected candidate: <profile>`
+before attaching: the label reports which profile file supplied the endpoint, not
+which browser holds your Qlik session. Setup refuses with override
+guidance when several of them are running. A browser started with
 `--remote-debugging-port` is used only when you point `QLIX_CHROME_CDP_URL` at its
-loopback `ws://` or `http://` endpoint; qlix never probes port 9222 on its own.
+loopback `ws://` or `http://` endpoint; qlix does not probe 9222 or other
+conventional ports unless you set that variable.
 Approve Chrome’s attachment prompt if shown; if no matching Chrome tab is open,
 finish sign-in in the new Hub tab.
 Setup stops on an attachment error instead of disconnecting an existing broker or
@@ -20,6 +23,10 @@ trying another identity. Cookies and certificate keys stay in the browser.
 
 To choose a backend explicitly, pass `--backend terminal-browser`, `--backend chrome-cdp`
 (requires the `direct` extra for WebSockets), or `--backend playwright` (managed browser).
+`--backend chrome-cdp` selects a browser again, even when a `chrome-cdp` broker already
+holds the name; because connection status reports no CDP endpoint, setup stops instead of
+assuming that broker attached to the same Chrome. Re-run without `--backend` to reuse it, or
+disconnect it deliberately and connect the browser you want.
 
 Bare `qlix setup` prompts for the URL or an existing PEM profile. To save only a
 preference without connecting, use `qlix setup --profile work` or
