@@ -5,7 +5,7 @@ from uuid import UUID
 
 import pytest
 
-from qlix import broker
+from qlix import broker, inventory_setup
 from qlix.cli import main
 from qlix.engine import certificate, inspection
 
@@ -480,6 +480,80 @@ def test_failed_setup_login_preserves_previous_preference(config, monkeypatch, c
     assert main(["setup", "https://example.invalid/hub/"]) == 1
     assert "No ready qlix connection" in capsys.readouterr().err
     assert (config / "inventory.json").read_bytes() == before
+
+
+def _record_start(monkeypatch) -> list[tuple[str, str]]:
+    started: list[tuple[str, str]] = []
+
+    def start(name, url, **_):
+        started.append((name, url))
+        return {"name": name, "state": "ready"}
+
+    monkeypatch.setattr(broker, "start", start)
+    return started
+
+
+def test_setup_url_names_second_endpoint_without_rebinding_default(config, monkeypatch, capsys):
+    (config / "config.toml").unlink()
+    started = _record_start(monkeypatch)
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [{"name": "default", "url": "https://example.invalid/other", "state": "ready"}],
+    )
+    monkeypatch.setattr(
+        inventory_setup, "_discover_terminal_browser", lambda _u: ("123-1", "A" * 32)
+    )
+    assert main(["setup", "https://example.invalid/azure/hub/"]) == 0
+    captured = capsys.readouterr()
+    assert started == [("example-invalid-azure", "https://example.invalid/azure")]
+    assert "example-invalid-azure" in captured.err
+    assert (
+        json.loads(captured.out)
+        == json.loads((config / "inventory.json").read_bytes())
+        == {"transport": "broker", "name": "example-invalid-azure"}
+    )
+
+
+def test_setup_url_suffixes_a_taken_derived_name(config, monkeypatch, capsys):
+    (config / "config.toml").unlink()
+    started = _record_start(monkeypatch)
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [
+            {"name": "default", "url": "https://example.invalid/other", "state": "ready"},
+            {"name": "example-invalid-azure", "url": "https://elsewhere.invalid", "state": "ready"},
+        ],
+    )
+    monkeypatch.setattr(
+        inventory_setup, "_discover_terminal_browser", lambda _u: ("123-1", "A" * 32)
+    )
+    assert main(["setup", "https://example.invalid/azure/hub/"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "transport": "broker",
+        "name": "example-invalid-azure-2",
+    }
+    assert started == [("example-invalid-azure-2", "https://example.invalid/azure")]
+
+
+def test_setup_url_derived_name_is_valid_for_long_hosts(config, monkeypatch, capsys):
+    (config / "config.toml").unlink()
+    started = _record_start(monkeypatch)
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [{"name": "default", "url": "https://example.invalid/other", "state": "ready"}],
+    )
+    monkeypatch.setattr(
+        inventory_setup, "_discover_terminal_browser", lambda _u: ("123-1", "A" * 32)
+    )
+    host = "a" * 60 + ".invalid"
+    assert main(["setup", f"https://{host}/azure/hub/"]) == 0
+    assert len(started) == 1
+    name = started[0][0]
+    assert name != "default"
+    assert broker.checked_name(name) == name
 
 
 @pytest.mark.parametrize(
