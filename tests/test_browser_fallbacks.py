@@ -247,6 +247,11 @@ async def test_cdp_page_attaches_and_evaluates_same_origin():
                 }
             elif method == "Target.attachToTarget":
                 reply = {"id": msg_id, "result": {"sessionId": "S1"}}
+            elif method == "Runtime.evaluate" and msg["params"]["expression"] == "location.href":
+                reply = {
+                    "id": msg["id"],
+                    "result": {"result": {"value": "https://qlik.example.test/azure/hub/"}},
+                }
             elif method == "Runtime.evaluate":
                 assert msg["sessionId"] == "S1"
                 assert (
@@ -299,6 +304,11 @@ async def test_cdp_page_reports_closed_connection_as_unavailable():
                 }
             elif method == "Target.attachToTarget":
                 reply = {"id": msg["id"], "result": {"sessionId": "S1"}}
+            elif method == "Runtime.evaluate" and msg["params"]["expression"] == "location.href":
+                reply = {
+                    "id": msg["id"],
+                    "result": {"result": {"value": "https://qlik.example.test/azure/hub/"}},
+                }
             elif method == "Runtime.evaluate":
                 evaluations[0] += 1
                 if evaluations[0] > 1:
@@ -346,6 +356,11 @@ async def test_cdp_page_surfaces_in_page_error():
                 }
             elif method == "Target.attachToTarget":
                 reply = {"id": msg["id"], "result": {"sessionId": "S1"}}
+            elif method == "Runtime.evaluate" and msg["params"]["expression"] == "location.href":
+                reply = {
+                    "id": msg["id"],
+                    "result": {"result": {"value": "https://qlik.example.test/azure/hub/"}},
+                }
             elif method == "Runtime.evaluate":
                 reply = {
                     "id": msg["id"],
@@ -366,6 +381,112 @@ async def test_cdp_page_surfaces_in_page_error():
             "https://qlik.example.test/azure",
         )
         with pytest.raises(CdpPageError, match="origin changed"):
+            await page.connect()
+
+
+async def test_cdp_page_waits_for_an_opened_tab_to_reach_qlik():
+    """A new tab is listed under its pending URL before its document loads."""
+    created = [False]
+    hrefs = iter(
+        [
+            "about:blank",
+            "https://login.microsoftonline.com/tenant/oauth2/authorize",
+            "https://qlik.example.test/azure/hub/my/work",
+        ]
+    )
+    guarded: list[str] = []
+
+    async def fake_cdp(websocket):
+        async for raw in websocket:
+            msg = json.loads(raw)
+            method = msg["method"]
+            if method == "Target.getTargets":
+                infos = (
+                    [
+                        {
+                            "targetId": TARGET_A,
+                            "type": "page",
+                            "url": "https://qlik.example.test/azure/hub/",
+                        }
+                    ]
+                    if created[0]
+                    else []
+                )
+                reply = {"id": msg["id"], "result": {"targetInfos": infos}}
+            elif method == "Target.createTarget":
+                created[0] = True
+                reply = {"id": msg["id"], "result": {"targetId": TARGET_A}}
+            elif method == "Target.attachToTarget":
+                reply = {"id": msg["id"], "result": {"sessionId": "S1"}}
+            elif method == "Runtime.evaluate" and msg["params"]["expression"] == "location.href":
+                href = next(hrefs, "https://qlik.example.test/azure/hub/my/work")
+                if href.startswith("https://login."):
+                    reply = {
+                        "id": msg["id"],
+                        "error": {"message": "Execution context was destroyed."},
+                    }
+                else:
+                    reply = {"id": msg["id"], "result": {"result": {"value": href}}}
+            elif method == "Runtime.evaluate":
+                guarded.append(msg["params"]["expression"])
+                reply = {
+                    "id": msg["id"],
+                    "result": {"result": {"value": {"__qlikCtlOk": True, "value": "ok"}}},
+                }
+            else:
+                reply = {"id": msg["id"], "result": {}}
+            await websocket.send(json.dumps(reply))
+
+    async with websockets.serve(fake_cdp, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        page = CdpPage(
+            f"ws://127.0.0.1:{port}/devtools/browser/test",
+            "https://qlik.example.test/azure",
+            sso_timeout_seconds=10,
+        )
+        await page.connect()
+        await page.close()
+    assert next(hrefs, None) is None
+    assert len(guarded) == 1
+
+
+async def test_cdp_page_times_out_when_the_tab_never_reaches_qlik():
+    async def fake_cdp(websocket):
+        async for raw in websocket:
+            msg = json.loads(raw)
+            method = msg["method"]
+            if method == "Target.getTargets":
+                reply = {
+                    "id": msg["id"],
+                    "result": {
+                        "targetInfos": [
+                            {
+                                "targetId": TARGET_A,
+                                "type": "page",
+                                "url": "https://qlik.example.test/azure/hub/",
+                            }
+                        ]
+                    },
+                }
+            elif method == "Target.attachToTarget":
+                reply = {"id": msg["id"], "result": {"sessionId": "S1"}}
+            elif method == "Runtime.evaluate":
+                assert msg["params"]["expression"] == "location.href", (
+                    "guarded evaluate before ready"
+                )
+                reply = {"id": msg["id"], "result": {"result": {"value": "about:blank"}}}
+            else:
+                reply = {"id": msg["id"], "result": {}}
+            await websocket.send(json.dumps(reply))
+
+    async with websockets.serve(fake_cdp, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        page = CdpPage(
+            f"ws://127.0.0.1:{port}/devtools/browser/test",
+            "https://qlik.example.test/azure",
+            sso_timeout_seconds=0,
+        )
+        with pytest.raises(CdpPageError, match="reach the Qlik Hub"):
             await page.connect()
 
 
@@ -414,19 +535,28 @@ def test_setup_explicit_backend_playwright_skips_reuse_fallbacks(
     assert json.loads(capsys.readouterr().out) == {"transport": "broker", "name": "default"}
 
 
-async def test_created_tab_wait_ignores_other_matching_tabs(monkeypatch):
-    page = CdpPage("ws://127.0.0.1:9222/devtools/browser/test", "https://qlik.example.test/azure")
+@pytest.mark.parametrize("exact_count", [0, 1, 2])
+async def test_setup_matches_the_pasted_hub_tab_or_opens_its_own(monkeypatch, exact_count):
+    base = "https://qlik.example.test/azure"
+    pasted = f"{base}/hub/my/work"
+    page = CdpPage("ws://127.0.0.1:9222/devtools/browser/test", base, hub_url=pasted)
+    created = []
 
-    async def targets(*args, **kwargs):
-        return {
-            "targetInfos": [
-                {
-                    "targetId": TARGET_B,
-                    "type": "page",
-                    "url": "https://qlik.example.test/azure/hub/",
-                }
-            ]
-        }
+    async def send(method, params, **kwargs):
+        if method == "Target.getTargets":
+            return {
+                "targetInfos": [
+                    {"targetId": target, "type": "page", "url": url}
+                    for target, url in (
+                        (TARGET_A, pasted if exact_count >= 1 else f"{base}/hub/a"),
+                        (TARGET_B, pasted if exact_count == 2 else f"{base}/hub/b"),
+                    )
+                ]
+            }
+        assert method == "Target.createTarget"
+        created.append(params)
+        return {"targetId": "NEW"}
 
-    monkeypatch.setattr(page, "_send", targets)
-    assert await page._find_matching_target(preferred_id=TARGET_A) is None
+    monkeypatch.setattr(page, "_send", send)
+    assert await page._select_or_open_target() == (TARGET_A if exact_count == 1 else "NEW")
+    assert created == ([] if exact_count == 1 else [{"url": pasted}])

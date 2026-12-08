@@ -366,6 +366,7 @@ def start(
     browser: str | None = None,
     target: str | None = None,
     chrome_cdp_url: str | None = None,
+    chrome_hub_url: str | None = None,
     frontend_write_app: UUID | None = None,
     script_write_app: UUID | None = None,
 ) -> dict[str, Any]:
@@ -376,6 +377,8 @@ def start(
     backend_name, browser_id, target_id = _parse_backend(backend, browser, target)
     if chrome_cdp_url is not None and backend_name != "chrome-cdp":
         raise ValueError("a Chrome CDP endpoint applies only to the chrome-cdp backend")
+    if chrome_hub_url is not None and chrome_cdp_url is None:
+        raise ValueError("a Chrome Hub URL requires a selected Chrome endpoint")
     if backend_name == "terminal-browser":
         _terminal_browser_executable()
     lock_path = path / (name + ".lock")
@@ -458,6 +461,8 @@ def start(
             child_env: dict[str, str] | None = None
             if chrome_cdp_url is not None:
                 child_env = {**os.environ, "QLIX_CHROME_CDP_URL": chrome_cdp_url}
+                if chrome_hub_url is not None:
+                    child_env["QLIX_CHROME_HUB_URL"] = chrome_hub_url
             with os.fdopen(log_fd, "wb") as log:
                 child = subprocess.Popen(
                     cmd,
@@ -1059,7 +1064,9 @@ async def serve(
                         "Chrome remote debugging is not enabled; enable "
                         "chrome://inspect/#remote-debugging in Chrome."
                     )
-                cdp_page = CdpPage(cdp_url, url)
+                cdp_page = CdpPage(
+                    cdp_url, url, hub_url=os.environ.pop("QLIX_CHROME_HUB_URL", None)
+                )
                 await cdp_page.connect()
                 try:
                     page = cdp_page

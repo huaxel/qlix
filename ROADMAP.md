@@ -1,6 +1,6 @@
 # qlix roadmap
 
-## Unreleased (0.5.3 candidate)
+## 0.5.3: Hub setup and remembered PEM apps (released)
 
 `qlix use APP_UUID --profile work`, or `qlix use APP_UUID` under a saved PEM
 default, stores the app beside the saved connection, so `qlix sheets` and
@@ -11,10 +11,10 @@ read. Browser SSO keeps remembering an app per context inside the broker, and
 `qlix setup --show` reports the saved app; `qlix setup --clear` removes it with
 the saved default.
 
-The rest of what is unreleased since 0.5.2 — `qlix setup` from a Hub URL,
+Other changes since 0.5.2 — `qlix setup` from a Hub URL,
 `--progress` stage messages, the `app plan --explain` update causes,
-`app scaffold --adopt`, and reload diagnostics that now report uncertainty — is
-listed under [Unreleased in the backlog](BACKLOG.md#unreleased).
+`app scaffold --adopt`, and reload diagnostics that now report uncertainty — are
+listed in the [0.5.3 release notes](BACKLOG.md#released-in-053).
 
 ## 0.5.2: one transport decision everywhere (released)
 
