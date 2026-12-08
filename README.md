@@ -267,6 +267,79 @@ The driver is executable local code, not a downloaded manifest dependency. It ex
 
 The legacy `dsl apply` command uses browser authentication. For policy-scoped PEM apply, use the target-aware workflow below. API-key transports and administrative QRS lifecycle commands are not implemented. The Python-only `qlix.engine.reload.reload_open_document` configures and monitors a full reload on a caller-owned, dedicated Engine session; it does not save, cancel, or retry. It requires positive Engine success, terminal progress, and no reported reload or indexing errors. Qlik documents that `GetProgress(0)` provides reduced information, so missing terminal evidence fails closed. A reload can already have written shared outputs even if no app save occurs. The caller must handle authorization, backups, domain checks, recovery, and saving. The existing transient-only monitor remains separate and can request cancellation of its owned temporary reload.
 
+### Scaffold tracked YAML from a saved export
+
+`qlix app scaffold` generates starter sheet YAML for a **new app** from a saved
+`qlix app export` artifact. Default output is not input to `qlix app adopt`: the compiler
+assigns new object IDs and adoption requires exact live IDs and properties.
+Review and compile the generated YAML before planning any deployment. To bring an
+app qlix did not create under Git management, use `qlix app scaffold-sheet`
+instead ([CLI guide](CLI.md#bring-existing-objects-under-git-management)).
+
+```sh
+qlix app export Qlikfile.toml --target prod --output "$WORK/frontend.json"
+qlix app scaffold "$WORK/frontend.json" --output sheet.yaml
+qlix dsl compile sheet.yaml --check
+```
+
+The command is offline: it reads only that local JSON file, and it never
+connects, saves, reloads, or asks for credentials. It converts base sheets with
+their cells, `bar`, `line`, `pie`, `kpi`, and `table` objects, chart dimensions
+and measures, and plain master dimensions and measures. It always prints a JSON
+report (`schemaVersion`, `appId`, `appTitle`, `counts`, `unsupported`,
+`outputPath`); `--output` writes the YAML to a new private file and refuses an
+existing path.
+
+This conversion is **best effort, not lossless, and not a backup**. Logical DSL
+keys replace the live object IDs, chart-level dimensions and measures become
+master items, a number format without a preset falls back to `decimal`, and
+layout is synthesized when the export has no consistent cell bounds. Anything
+that cannot be converted faithfully — containers, master visualization
+templates, calculated dimensions, variables, bookmarks, orphan objects, and
+charts that reference an unconverted master item — is kept visible as a `TODO`
+comment plus an entry in the report's `unsupported` array, with the object ID,
+type, title, and reason. Nothing is silently dropped and no expression or master
+reference is invented. A scaffold that would not compile is refused instead of
+written.
+
+For an app whose supported frontend already uses deterministic qlix IDs, use
+`--existing-app LOGICAL_NAME` to recover an adoption candidate. This mode writes
+only after the compiled IDs, ownership, and declared properties match the saved
+export. Review it and run `app adopt` against the original app to check the live
+state. Native IDs and unsupported frontend shapes are not recoverable in this mode.
+
+### Audit an exported app without writes
+
+`qlix app export` writes a private JSON artifact; `qlix app audit` reads one back
+offline. No connection, policy, or credential is needed, and nothing in the app
+is read again, changed, or saved.
+
+```sh
+umask 077
+qlix app audit "$WORK/frontend.json"
+```
+
+The report separates three finding categories with stable IDs: master
+dimensions and measures no exported object references, titles duplicated among
+sheets or among master items, and references the export cannot resolve — a
+`qLibraryId` the master library omits or lists under another kind, and a
+literal or bracketed field name the exported model does not list. `counts`
+totals each category, and `unknown` records what the artifact could not settle,
+including an incomplete master inventory, a missing model field inventory, an
+object with no exported properties, and a `masterobject` master visualization
+whose hypercube keeps local template placeholders (`d1`, `m17`). Those
+placeholders resolve inside the template rather than against the app-level
+master lists, so they are exempt exactly as the export is; without that
+exemption an ordinary published app reports false broken references.
+
+Exit **0** when there are no findings, **2** when any finding is present, and
+**1** for a missing, unreadable, or invalid export. **0** with a non-empty
+`unknown` list is not a clean bill of health: the audit did not look at those
+objects, and it only sees what the exporting identity could read. This is an
+audit, not a repair or deletion workflow. Keep the report out of Git and do not
+treat a finding, or its absence, as permission to destroy an object — a
+successful `Destroy*` call is not proof of zero inbound references.
+
 ## Targets, policy, and read-only preflight
 
 A tracked `Qlikfile.toml` pairs one load script with its sheet YAML per target. It carries intent only: a logical connection name and the tracked sources.

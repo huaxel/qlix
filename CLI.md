@@ -64,6 +64,8 @@ qlix direct --profile work fields "$APP_ID"
 | `inventory --app UUID --profile NAME` or `inventory --app UUID --connection NAME` | JSON of what the app declares: sheets, master dimensions, master measures, and variable definitions, with `counts` and explicit unknowns. No row reads, no evaluated variable value, no object properties. |
 | `app check [QLIKFILE] [--target NAME]` | JSON report with `passed`, `failed`, and `not_verified` checks, plus static `lineage` per target. Offline checks on a valid manifest also report `qvdLineage`: literal QVD producer/consumer candidates, excluded paths, and incomplete targets (informational only). `--target` uses [trusted policy](README.md#targets-policy-and-read-only-preflight). |
 | `app scaffold-sheet EXPORT_JSON --app NAME (--sheet ID_OR_TITLE \| --all) [--declare] --output FILE` | Offline: turn a saved `app export` artifact into sheet YAML that pins each live sheet ID. By default every live cell is declared `unmanaged`, so the specification adopts immediately. With `--declare` it also proposes a declaration for each object it can reproduce, verified by compiling it and comparing with the export; anything else stays unmanaged with a reason. No connection, credential, or write. Promote an object yourself by moving its ID into `objects` with its real type and position. |
+| `app scaffold EXPORT_JSON [--existing-app LOGICAL_NAME] [--output FILE]` | JSON report (`schemaVersion`, `appId`, `appTitle`, `counts`, `unsupported`, `outputPath`) for a starter sheet YAML built from a saved `app export` file. Offline; best effort, not lossless, not a backup. `--existing-app` adds `frontendMatchesExport: true` on success. `--output` writes a new private file (mode 0600) and refuses an existing path. Exit **1** for a missing/unreadable file, malformed JSON, unknown export schema version, existing output, bad arguments, or refusal of the existing-app match. |
+| `app audit EXPORT_JSON` | JSON audit of one local `app export` artifact: unused master items, duplicate titles, unresolved references, and what the artifact cannot support. Offline, read-only, advisory. |
 | `app export [QLIKFILE] --target NAME --output FILE` | Summary pointing to a private JSON export of visible sheets, objects, and master items (direct PEM or ready browser-SSO broker; trusted `read` grant). Variable definitions and the bookmark inventory are opt-in, direct PEM only. Load script and data rows are not exported. The summary's `inspectionConflicts` count is non-zero when the app has an ownership/type mismatch that blocks planning. |
 | `app plan [QLIKFILE] --target NAME --output FILE` | Read-only summary and private combined app review. Exit **2** when blocked; otherwise inspect the phase statuses. |
 | `app apply [QLIKFILE] --target NAME --phase PHASE` | Execute one [separately approved phase](README.md#apply-a-combined-plan-one-phase-at-a-time), with an exact review hash and private run directory. |
@@ -188,6 +190,123 @@ Pass the baseline to `app plan --baseline` so later YAML edits become reviewed
 updates instead of ownership conflicts. Adoption only claims objects; it does
 not convert an app to YAML for you.
 
+## Scaffold tracked YAML from a saved export
+
+```sh
+qlix app scaffold "$work/frontend.json" --output sheet.yaml
+```
+
+The input is the local JSON artifact written by `app export`; the output is a
+starter sheet YAML the offline compiler accepts. The command is offline: no
+connection, broker, credential, or Engine call, and it never saves or reloads.
+
+Supported: base sheets with their cells, `bar`, `line`, `pie`, `kpi`, and
+`table` objects, chart dimensions and measures, and master dimensions and
+measures backed by one plain field or a literal expression. The conversion is
+**best effort, not lossless, and not a backup**: logical keys replace live object
+IDs by default, so the default YAML is a new-app starter, not input to `app adopt`; for an app
+qlix did not create, use `app scaffold-sheet`.
+Chart-level dimensions and measures become master items, a number format
+with no DSL preset falls back to `decimal`, and layout is synthesized when the
+export carries no consistent cell bounds.
+
+Default stdout is a JSON report. `--output` writes a new private file (mode
+`0600`) and refuses an existing path; the report names the path and never dumps
+the YAML.
+
+```json
+{
+  "schemaVersion": 1,
+  "appId": "7ffadba7-72d3-4d69-9e3f-7ec8cb46e554",
+  "appTitle": null,
+  "counts": {"sheets": 1, "objects": 4, "dimensions": 2, "measures": 3, "unsupported": 8},
+  "unsupported": [
+    {
+      "objectId": "bar-2",
+      "objectType": "barchart",
+      "title": "Revenue by short region code",
+      "reason": "references master dimension dim-calc-master that is not converted"
+    }
+  ],
+  "outputPath": "sheet.yaml"
+}
+```
+
+`appTitle` is `null` because the export artifact does not carry the app name.
+`outputPath` is `null` without `--output`. Exit **0** means a scaffold was
+produced, `TODO`s allowed; **1** means a runtime or usage error (missing or
+unreadable file, malformed JSON, unknown export `schemaVersion`, existing
+output, bad arguments). A generated file that the offline compiler would reject
+is refused rather than written.
+
+Anything that cannot be converted faithfully stays visible: a `TODO` comment in
+the YAML plus an `unsupported` entry with object ID, type, title, and reason.
+That covers containers and other nested objects, master visualization templates
+(`masterobject`), calculated dimensions, drill-down and cyclic dimensions,
+unsupported chart types and shapes, orphan objects, inspection conflicts,
+variables, and bookmarks. A chart that references a master item which was not
+itself converted is reported as the referrer. Skipped charts do not leave behind
+generated master items. Expressions and master references
+are never invented, and bookmark selection state is never emitted.
+
+### Recover a supported existing qlix spec
+
+```sh
+qlix app scaffold "$work/frontend.json" --existing-app LOGICAL_NAME --output sheet.yaml
+```
+
+Supply the original logical DSL `app:` name. This mode preserves deterministic
+qlix IDs, not arbitrary native Qlik IDs. It refuses to write if the export has
+unsupported frontend objects, ownership conflicts, synthesized layout or masters,
+or if compiled IDs, ownership, or declared properties differ from the export.
+A successful report adds `frontendMatchesExport: true`. This compares a saved export,
+not the live app, and does not create an ownership baseline. Review the YAML,
+point the original Qlikfile target at it, and run `app adopt` against the
+original app. Adoption still checks the current live objects independently.
+Optional bookmark and variable metadata is not carried into the spec.
+
+## Audit an export for unused masters and broken references
+
+```sh
+qlix app audit "$WORK/frontend.json"
+```
+
+This reads one artifact from `qlix app export` and prints a JSON report. It needs
+no connection, no policy, and no credentials, and it never deletes, repairs,
+renames, or saves anything. Findings are advisory.
+
+| Category | Reports |
+| --- | --- |
+| `unusedMaster` | A master dimension or measure that no exported sheet, chart, list box, or template references. |
+| `duplicateTitle` | The same title on two or more sheets, or on two or more master items. Sheets and masters are grouped separately, and comparison ignores case and repeated whitespace. |
+| `brokenReference` | A `qLibraryId` the exported master library omits or lists under another kind, or a literal or bracketed field name the exported model does not list. |
+
+Each finding carries a stable `id`, a `code`, the object `objectId`/`objectType`,
+its `title` where the export records one (master item titles are not chart labels), the `property` path of an unresolved
+reference, and a `reason`. `counts` gives per-
+category totals, and `unknown` lists everything the artifact could not settle:
+an incomplete master inventory, a missing model field inventory, an object with
+no exported properties, and a `masterobject` master visualization whose
+hypercube keeps local template placeholders (`d1`, `m17`) that never appear in
+the app-level master lists. Those placeholders are exempt, so an ordinary
+published app is not reported as broken. A non-empty `unknown` means the
+audit could not verify part of the app. A `status` of `no_findings` means no
+findings within the audited scope; it is not an all-clear.
+
+Read the scope first. The export contains only objects the connected identity
+can read, so a sheet or master shared to someone else is outside the audit.
+Within sheet and master expressions only simple bracketed field names are checked.
+Expressions with set analysis, expansions, or comments are skipped. Bare
+identifiers are not interpreted. These limits are listed under `unknown`.
+
+Deletion is **out of scope**. Do not treat a finding, or the absence of one, as
+permission to destroy an object: a successful `Destroy*` call is not proof of
+zero inbound references, and the export cannot see what it was not allowed to
+read. Repair the app through a reviewed plan, not from this report.
+
+The report goes to stdout only and may contain object titles. Redirect it with a
+restrictive umask; do not commit it.
+
 ## Create a blank app (direct PEM only)
 
 Use a dedicated Qlikfile target with no app UUID, bound to a trusted local policy
@@ -227,6 +346,7 @@ normal fresh frontend plan; do not reuse the first-reload plan.
 
 - Invalid command syntax normally exits **2**. Handled config or connection failures normally exit **1** and report to stderr.
 - `app check` reserves **2** for a definite check failure or drift and uses **1** for runtime, policy, or usage errors. **0** means no definite failure, not that every check passed: always inspect `status` and `not_verified`.
+- `app audit` exits **0** when it reports no findings, **2** when any finding is present, and **1** for a missing, unreadable, or invalid export artifact. **0** with a non-empty `unknown` list means nothing was found among the objects it could read, not that the app is clean.
 - `dsl plan` prints the plan and exits **2** when its JSON `status` is `"conflicts"`, **0** when it is `"reviewable"`. Still require `status == "reviewable"` before considering apply. `dsl apply` in preview mode exits **2** for a matching but conflicting plan and **1** for a handled failure such as a changed reviewed plan.
 - `dsl validate-fields`, `dsl validate-expressions`, and `script check` can print a JSON report and still exit **1** when validation fails. `dsl ui-run` exits **1** for a failing report.
 - A lost reply from a write is not a rollback. Inspect recovery artifacts and live state before retrying. Do not retry session-limit refusals in a loop.

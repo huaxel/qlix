@@ -50,6 +50,11 @@ still owns object-level conversion and its report.
 
 ## Integration order
 
+Steps 1, 2 and 4 are done: the primitives and `app scaffold-sheet` landed first,
+then `app scaffold` (unchanged, new-app mode plus `--existing-app`) and
+`app audit`. Step 3, an adoption mode for `app scaffold`, is still open.
+
+
 The primitives must land first; the scaffold can then grow an adoption mode
 rather than being rewritten.
 
