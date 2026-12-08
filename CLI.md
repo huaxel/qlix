@@ -11,6 +11,8 @@ local Chrome remote-debugging connection. Approve Chrome’s attachment prompt i
 shown; if no matching Chrome tab is open, finish sign-in in the new Hub tab.
 Setup stops on an attachment error instead of disconnecting an existing broker or
 trying another identity. Cookies and certificate keys stay in the browser.
+A new connection is named `default` when that name is free, otherwise after the
+server and virtual proxy; setup never rebinds a connection serving another endpoint.
 
 To choose a backend explicitly, pass `--backend terminal-browser`, `--backend chrome-cdp`
 (requires the `direct` extra for WebSockets), or `--backend playwright` (managed browser).
