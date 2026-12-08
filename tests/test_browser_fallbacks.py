@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import websockets
 
 from qlix import broker, inventory_setup
 from qlix.cli import main
+from qlix.engine import chrome_cdp
 from qlix.engine.chrome_cdp import (
     CdpPage,
     CdpPageError,
@@ -85,6 +87,140 @@ def test_discover_chrome_cdp_rejects_non_loopback_env(monkeypatch):
     monkeypatch.setenv("QLIX_CHROME_CDP_URL", "ws://192.168.1.5:9222/devtools/browser/abc")
     with pytest.raises(ValueError, match="loopback"):
         discover_chrome_cdp_url()
+
+
+def _active_port(tmp_path: Path, name: str, port: int) -> Path:
+    path = tmp_path / name / "DevToolsActivePort"
+    path.parent.mkdir(parents=True)
+    path.write_text(f"{port}\n/devtools/browser/{name}\n", encoding="utf-8")
+    return path
+
+
+def test_discovery_ignores_port_9222_without_override(monkeypatch):
+    monkeypatch.delenv("QLIX_CHROME_CDP_URL", raising=False)
+    monkeypatch.setattr(chrome_cdp, "_devtools_active_port_candidates", lambda: [])
+    monkeypatch.setattr(chrome_cdp, "_probe_http_cdp", lambda *a, **k: pytest.fail("probed 9222"))
+    assert chrome_cdp.discover_chrome_cdp() is None
+    assert discover_chrome_cdp_url() is None
+
+
+def test_discovery_labels_the_matching_browser(tmp_path, monkeypatch):
+    monkeypatch.delenv("QLIX_CHROME_CDP_URL", raising=False)
+    active = _active_port(tmp_path, "chrome", 9333)
+    missing = tmp_path / "brave" / "DevToolsActivePort"
+    monkeypatch.setattr(
+        chrome_cdp,
+        "_devtools_active_port_candidates",
+        lambda: [("Brave", missing), ("Google Chrome", active)],
+    )
+    monkeypatch.setattr(chrome_cdp, "_port_open", lambda *a, **k: True)
+    assert chrome_cdp.discover_chrome_cdp() == (
+        "ws://127.0.0.1:9333/devtools/browser/chrome",
+        "Google Chrome",
+    )
+    assert discover_chrome_cdp_url() == "ws://127.0.0.1:9333/devtools/browser/chrome"
+
+
+def test_every_profile_candidate_is_labeled_and_unique():
+    candidates = chrome_cdp._devtools_active_port_candidates()
+    labels = [label for label, _path in candidates]
+    assert candidates
+    assert len(set(labels)) == len(labels)
+    assert all(path.name == "DevToolsActivePort" for _label, path in candidates)
+
+
+def test_ambiguous_discovery_demands_an_explicit_override(tmp_path, monkeypatch):
+    monkeypatch.delenv("QLIX_CHROME_CDP_URL", raising=False)
+    chrome = _active_port(tmp_path, "chrome", 9333)
+    brave = _active_port(tmp_path, "brave", 9334)
+    monkeypatch.setattr(
+        chrome_cdp,
+        "_devtools_active_port_candidates",
+        lambda: [("Google Chrome", chrome), ("Brave", brave)],
+    )
+    monkeypatch.setattr(chrome_cdp, "_port_open", lambda *a, **k: True)
+    with pytest.raises(chrome_cdp.AmbiguousChromeCdpError) as excinfo:
+        chrome_cdp.discover_chrome_cdp()
+    message = str(excinfo.value)
+    assert "Google Chrome" in message and "Brave" in message
+    assert "QLIX_CHROME_CDP_URL" in message
+    with pytest.raises(ValueError):
+        discover_chrome_cdp_url()
+
+
+def test_loopback_ws_override_skips_profile_discovery(monkeypatch):
+    monkeypatch.setenv("QLIX_CHROME_CDP_URL", "ws://127.0.0.1:9444/devtools/browser/abc")
+    monkeypatch.setattr(
+        chrome_cdp, "_devtools_active_port_candidates", lambda: pytest.fail("read profiles")
+    )
+    monkeypatch.setattr(chrome_cdp, "_probe_http_cdp", lambda *a, **k: pytest.fail("probed"))
+    assert chrome_cdp.discover_chrome_cdp() == (
+        "ws://127.0.0.1:9444/devtools/browser/abc",
+        "QLIX_CHROME_CDP_URL",
+    )
+
+
+def test_loopback_http_override_probes_only_the_requested_port(monkeypatch):
+    monkeypatch.setenv("QLIX_CHROME_CDP_URL", "http://127.0.0.1:9555")
+    monkeypatch.setattr(
+        chrome_cdp, "_devtools_active_port_candidates", lambda: pytest.fail("read profiles")
+    )
+    probed: list[int] = []
+
+    def fake_probe(port, **_kwargs):
+        probed.append(port)
+        return f"ws://127.0.0.1:{port}/devtools/browser/abc"
+
+    monkeypatch.setattr(chrome_cdp, "_probe_http_cdp", fake_probe)
+    assert chrome_cdp.discover_chrome_cdp() == (
+        "ws://127.0.0.1:9555/devtools/browser/abc",
+        "QLIX_CHROME_CDP_URL",
+    )
+    assert probed == [9555]
+
+
+def test_start_passes_the_cdp_url_only_in_the_child_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.delenv("QLIX_CHROME_CDP_URL", raising=False)
+    cdp_url = "ws://127.0.0.1:9666/devtools/browser/abc"
+    captured: dict[str, object] = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env")
+        raise Stop
+
+    monkeypatch.setattr(broker.subprocess, "Popen", fake_popen)
+    with pytest.raises(Stop):
+        broker.start(
+            "default",
+            "https://qlik.example.test/azure",
+            backend="chrome-cdp",
+            chrome_cdp_url=cdp_url,
+        )
+    cmd = captured["cmd"]
+    env = captured["env"]
+    assert isinstance(cmd, list) and isinstance(env, dict)
+    assert cdp_url not in " ".join(cmd)
+    assert env["QLIX_CHROME_CDP_URL"] == cdp_url
+    assert env["PATH"] == os.environ["PATH"]
+    assert "QLIX_CHROME_CDP_URL" not in os.environ
+    assert cdp_url not in (tmp_path / "run" / "default.log").read_text(encoding="utf-8")
+
+
+def test_start_rejects_a_cdp_url_for_another_backend(tmp_path, monkeypatch):
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setattr(broker.subprocess, "Popen", lambda *a, **k: pytest.fail("spawned"))
+    with pytest.raises(ValueError, match="chrome-cdp"):
+        broker.start(
+            "default",
+            "https://qlik.example.test/azure",
+            backend="playwright",
+            chrome_cdp_url="ws://127.0.0.1:1/devtools/browser/abc",
+        )
 
 
 async def test_cdp_page_attaches_and_evaluates_same_origin():

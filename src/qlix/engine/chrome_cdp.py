@@ -1,8 +1,10 @@
 """Attach to an existing local Chrome/Chromium browser via Chrome DevTools Protocol.
 
-Supports Chrome 136+'s built-in ``chrome://inspect/#remote-debugging`` toggle
-(via ``DevToolsActivePort``) as well as ``--remote-debugging-port``. Only
-loopback CDP endpoints are accepted.
+Automatic discovery uses Chrome 136+'s built-in
+``chrome://inspect/#remote-debugging`` toggle, which writes ``DevToolsActivePort``
+into the browser's profile directory. A browser started with
+``--remote-debugging-port`` is used only through an explicit
+``QLIX_CHROME_CDP_URL`` override. Only loopback CDP endpoints are accepted.
 """
 
 from __future__ import annotations
@@ -33,6 +35,10 @@ class CdpPageUnavailableError(CdpPageError):
     """The attached Chrome connection is gone."""
 
 
+class AmbiguousChromeCdpError(ValueError):
+    """Several distinct local browsers expose CDP, so no candidate can be attached."""
+
+
 def _is_loopback_ws(url: str) -> bool:
     parsed = urlsplit(url)
     return (
@@ -52,23 +58,26 @@ def _port_open(host: str, port: int, timeout: float = 0.3) -> bool:
         return False
 
 
-def _devtools_active_port_candidates() -> list[Path]:
+def _devtools_active_port_candidates() -> list[tuple[str, Path]]:
     home = Path.home()
     if sys.platform == "darwin":
         app_support = home / "Library/Application Support"
         return [
-            app_support / "Google/Chrome/DevToolsActivePort",
-            app_support / "Google/Chrome Canary/DevToolsActivePort",
-            app_support / "Chromium/DevToolsActivePort",
-            app_support / "BraveSoftware/Brave-Browser/DevToolsActivePort",
-            app_support / "Microsoft Edge/DevToolsActivePort",
+            ("Google Chrome", app_support / "Google/Chrome/DevToolsActivePort"),
+            ("Google Chrome Canary", app_support / "Google/Chrome Canary/DevToolsActivePort"),
+            ("Chromium", app_support / "Chromium/DevToolsActivePort"),
+            (
+                "Brave",
+                app_support / "BraveSoftware/Brave-Browser/DevToolsActivePort",
+            ),
+            ("Microsoft Edge", app_support / "Microsoft Edge/DevToolsActivePort"),
         ]
     config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
     return [
-        config / "google-chrome/DevToolsActivePort",
-        config / "chromium/DevToolsActivePort",
-        config / "BraveSoftware/Brave-Browser/DevToolsActivePort",
-        config / "microsoft-edge/DevToolsActivePort",
+        ("Google Chrome", config / "google-chrome/DevToolsActivePort"),
+        ("Chromium", config / "chromium/DevToolsActivePort"),
+        ("Brave", config / "BraveSoftware/Brave-Browser/DevToolsActivePort"),
+        ("Microsoft Edge", config / "microsoft-edge/DevToolsActivePort"),
     ]
 
 
@@ -94,7 +103,7 @@ def _read_devtools_active_port(path: Path) -> str | None:
     return url if _is_loopback_ws(url) else None
 
 
-def _probe_http_cdp(port: int = 9222, timeout: float = 0.4) -> str | None:
+def _probe_http_cdp(port: int, timeout: float = 0.4) -> str | None:
     if not _port_open("127.0.0.1", port, timeout=timeout):
         return None
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
@@ -114,25 +123,51 @@ def _probe_http_cdp(port: int = 9222, timeout: float = 0.4) -> str | None:
     return None
 
 
-def discover_chrome_cdp_url() -> str | None:
-    """Return a local loopback CDP WebSocket URL for a running Chrome, or None."""
+def discover_chrome_cdp() -> tuple[str, str] | None:
+    """Return a local browser's ``(loopback CDP WebSocket URL, label)``, or ``None``.
+
+    Automatic discovery reads only the ``DevToolsActivePort`` files of known
+    browser profile directories, so it attaches to the browser that a human
+    enabled remote debugging in. Without an override qlix never probes a port on
+    its own: another local process may listen there and answer as Chrome.
+    """
     override = os.environ.get("QLIX_CHROME_CDP_URL", "").strip()
     if override:
         if _is_loopback_ws(override):
-            return override
+            return override, "QLIX_CHROME_CDP_URL"
         parsed = urlsplit(override)
         if (
             parsed.scheme == "http"
             and parsed.hostname in {"127.0.0.1", "localhost"}
             and parsed.port is not None
         ):
-            return _probe_http_cdp(parsed.port)
+            found = _probe_http_cdp(parsed.port)
+            return None if found is None else (found, "QLIX_CHROME_CDP_URL")
         raise ValueError("QLIX_CHROME_CDP_URL must be a loopback ws:// or http:// URL.")
-    for candidate in _devtools_active_port_candidates():
-        found = _read_devtools_active_port(candidate)
+    running: list[tuple[str, str]] = []
+    for label, path in _devtools_active_port_candidates():
+        found = _read_devtools_active_port(path)
         if found is not None:
-            return found
-    return _probe_http_cdp(9222)
+            running.append((label, found))
+    if not running:
+        return None
+    if len({url for _label, url in running}) > 1:
+        # A label names a candidate for the next attachment; it is not proof of
+        # which browser holds the Qlik session, so never pick one here.
+        labels = ", ".join(label for label, _url in running)
+        raise AmbiguousChromeCdpError(
+            f"Several local browsers expose Chrome remote debugging ({labels}). "
+            "Open chrome://inspect/#remote-debugging in the browser you want and set "
+            "QLIX_CHROME_CDP_URL to its ws:// endpoint, or close the other browsers."
+        )
+    label, url = running[0]
+    return url, label
+
+
+def discover_chrome_cdp_url() -> str | None:
+    """Return a local loopback CDP WebSocket URL for a running Chrome, or None."""
+    found = discover_chrome_cdp()
+    return None if found is None else found[0]
 
 
 class CdpPage:

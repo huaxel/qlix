@@ -6,9 +6,15 @@ Run `qlix` with no arguments for the command overview and starting points. Use `
 
 For browser SSO, paste your Qlik URL: `qlix setup https://HOST/PROXY/hub/`.
 Setup first reuses a ready qlix connection for the same server and virtual proxy.
-If none exists, it looks for a matching terminal-browser tab, then tries an enabled
-local Chrome remote-debugging connection. Approve Chrome’s attachment prompt if
-shown; if no matching Chrome tab is open, finish sign-in in the new Hub tab.
+If none exists, it looks for a matching terminal-browser tab, then attaches to a
+local Chrome, Chromium, Brave or Edge whose owner turned on remote debugging
+(`chrome://inspect/#remote-debugging`), which writes `DevToolsActivePort` into that
+browser's own profile. Setup names the browser it attached to, and refuses with
+override guidance when several of them are running. A browser started with
+`--remote-debugging-port` is used only when you point `QLIX_CHROME_CDP_URL` at its
+loopback `ws://` or `http://` endpoint; qlix never probes port 9222 on its own.
+Approve Chrome’s attachment prompt if shown; if no matching Chrome tab is open,
+finish sign-in in the new Hub tab.
 Setup stops on an attachment error instead of disconnecting an existing broker or
 trying another identity. Cookies and certificate keys stay in the browser.
 
