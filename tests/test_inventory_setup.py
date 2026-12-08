@@ -7,7 +7,7 @@ import pytest
 
 from qlix import broker
 from qlix.cli import main
-from qlix.engine import certificate, inspection
+from qlix.engine import certificate, chrome_cdp, inspection
 
 APP = UUID("00000000-0000-4000-8000-000000000001")
 PROFILE = b"""[direct.work]
@@ -495,4 +495,87 @@ def test_setup_rejects_bad_urls_before_browser(config, monkeypatch, capsys, url)
     monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("opened browser"))
     assert main(["setup", url]) == 1
     assert "secret" not in capsys.readouterr().err
+    assert not (config / "inventory.json").exists()
+
+
+def test_setup_names_the_attached_browser(config, monkeypatch, capsys):
+    from qlix import inventory_setup
+
+    url = "https://example.invalid/azure/hub/"
+    started: list[tuple[str | None, str | None]] = []
+    monkeypatch.setattr(broker, "connections", lambda: [])
+    monkeypatch.setattr(inventory_setup, "_discover_terminal_browser", lambda _u: None)
+    monkeypatch.setattr(
+        inventory_setup,
+        "_discover_chrome_cdp",
+        lambda: ("ws://127.0.0.1:1/devtools/browser/x", "Microsoft Edge"),
+    )
+
+    def fake_start(
+        name,
+        endpoint,
+        *,
+        wait=False,
+        backend=None,
+        browser=None,
+        target=None,
+        chrome_cdp_url=None,
+    ):
+        started.append((backend, chrome_cdp_url))
+        return {"name": name, "state": "ready", "backend": backend}
+
+    monkeypatch.setattr(broker, "start", fake_start)
+    assert main(["setup", url]) == 0
+    captured = capsys.readouterr()
+    assert "Connecting with chrome-cdp (Microsoft Edge)" in captured.err
+    assert started == [("chrome-cdp", "ws://127.0.0.1:1/devtools/browser/x")]
+    assert json.loads(captured.out) == {"transport": "broker", "name": "default"}
+
+
+def _two_running_browsers(tmp_path, monkeypatch):
+    from qlix.engine import chrome_cdp
+
+    paths = []
+    for name, port in (("chrome", 9701), ("brave", 9702)):
+        path = tmp_path / name / "DevToolsActivePort"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"{port}\n/devtools/browser/{name}\n", encoding="utf-8")
+        paths.append(path)
+    monkeypatch.setattr(
+        chrome_cdp,
+        "_devtools_active_port_candidates",
+        lambda: [("Google Chrome", paths[0]), ("Brave", paths[1])],
+    )
+    monkeypatch.setattr(chrome_cdp, "_port_open", lambda *a, **k: True)
+
+
+def test_setup_asks_for_an_override_when_discovery_is_ambiguous(
+    config, monkeypatch, capsys, tmp_path
+):
+    from qlix import inventory_setup
+
+    monkeypatch.setattr(broker, "connections", lambda: [])
+    monkeypatch.setattr(inventory_setup, "_discover_terminal_browser", lambda _u: None)
+    monkeypatch.delenv("QLIX_CHROME_CDP_URL", raising=False)
+    _two_running_browsers(tmp_path, monkeypatch)
+    monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("picked a browser"))
+    assert main(["setup", "https://example.invalid/azure/hub/"]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "Google Chrome" in error and "Brave" in error
+    assert "QLIX_CHROME_CDP_URL" in error
+    assert not (config / "inventory.json").exists()
+
+
+def test_setup_reports_an_invalid_cdp_override(config, monkeypatch, capsys):
+    from qlix import inventory_setup
+
+    monkeypatch.setattr(broker, "connections", lambda: [])
+    monkeypatch.setattr(inventory_setup, "_discover_terminal_browser", lambda _u: None)
+    monkeypatch.setattr(
+        chrome_cdp, "_devtools_active_port_candidates", lambda: pytest.fail("read profiles")
+    )
+    monkeypatch.setenv("QLIX_CHROME_CDP_URL", "ws://192.0.2.10:9222/devtools/browser/abc")
+    monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("attached anyway"))
+    assert main(["setup", "https://example.invalid/azure/hub/"]) == 1
+    assert "loopback" in json.loads(capsys.readouterr().err)["error"]
     assert not (config / "inventory.json").exists()

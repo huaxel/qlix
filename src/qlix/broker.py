@@ -365,6 +365,7 @@ def start(
     backend: str | None = None,
     browser: str | None = None,
     target: str | None = None,
+    chrome_cdp_url: str | None = None,
     frontend_write_app: UUID | None = None,
     script_write_app: UUID | None = None,
 ) -> dict[str, Any]:
@@ -373,6 +374,8 @@ def start(
     url = endpoint(url)
     idle_timeout = _parse_idle_timeout(idle_timeout)
     backend_name, browser_id, target_id = _parse_backend(backend, browser, target)
+    if chrome_cdp_url is not None and backend_name != "chrome-cdp":
+        raise ValueError("a Chrome CDP endpoint applies only to the chrome-cdp backend")
     if backend_name == "terminal-browser":
         _terminal_browser_executable()
     lock_path = path / (name + ".lock")
@@ -439,6 +442,11 @@ def start(
                 cmd.extend(["--frontend-write-app", str(frontend_write_app)])
             if script_write_app is not None:
                 cmd.extend(["--script-write-app", str(script_write_app)])
+            # The discovered endpoint travels in the child's environment only: it
+            # stays out of argv, the log, and the connection status.
+            child_env: dict[str, str] | None = None
+            if chrome_cdp_url is not None:
+                child_env = {**os.environ, "QLIX_CHROME_CDP_URL": chrome_cdp_url}
             with os.fdopen(log_fd, "wb") as log:
                 child = subprocess.Popen(
                     cmd,
@@ -447,6 +455,7 @@ def start(
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=log,
+                    env=child_env,
                 )
         finally:
             os.close(server_fd)

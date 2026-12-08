@@ -14,7 +14,7 @@ from . import broker
 from .artifacts import durable_json
 from .broker import BACKENDS, checked_name
 from .direct_config import direct_config_path, direct_profile_names, load_direct_profile
-from .engine.chrome_cdp import discover_chrome_cdp_url
+from .engine.chrome_cdp import discover_chrome_cdp
 from .engine.terminal_page import discover_terminal_browser_target
 
 Transport = Literal["direct", "broker"]
@@ -121,11 +121,10 @@ def _discover_terminal_browser(endpoint: str) -> tuple[str, str] | None:
     return discover_terminal_browser_target(path, endpoint)
 
 
-def _discover_chrome_cdp() -> str | None:
-    try:
-        return discover_chrome_cdp_url()
-    except ValueError:
-        return None
+def _discover_chrome_cdp() -> tuple[str, str] | None:
+    # An invalid QLIX_CHROME_CDP_URL or several distinct local browsers must reach
+    # the user: attaching to some other browser could act as another Qlik identity.
+    return discover_chrome_cdp()
 
 
 def _normalize_setup_url(url: str) -> str:
@@ -159,6 +158,7 @@ def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, 
             print(f"Reusing ready connection {name!r}.", file=sys.stderr)
             return "broker", name
     browser = target = None
+    chrome_cdp: tuple[str, str] | None = None
     if backend in (None, "terminal-browser"):
         found = _discover_terminal_browser(endpoint)
         if found:
@@ -167,17 +167,34 @@ def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, 
         elif backend == "terminal-browser":
             raise ValueError("No matching terminal-browser tab. Open the Hub there and retry.")
     if backend in (None, "chrome-cdp"):
-        if _discover_chrome_cdp() is None:
+        chrome_cdp = _discover_chrome_cdp()
+        if chrome_cdp is None:
             raise ValueError(
                 "No ready qlix connection or matching browser available. Open the Hub in terminal-browser or enable remote debugging in Chrome."
             )
         backend = "chrome-cdp"
+    attached = f" ({chrome_cdp[1]})" if chrome_cdp is not None else ""
     print(
-        f"Connecting with {backend}; approve sign-in or attachment in the browser if prompted.",
+        f"Connecting with {backend}{attached}; approve sign-in or attachment in the browser if prompted.",
         file=sys.stderr,
         flush=True,
     )
-    broker.start("default", endpoint, wait=True, backend=backend, browser=browser, target=target)
+    if chrome_cdp is not None:
+        # Carry the discovered endpoint to the broker child: it is a candidate for
+        # the next attachment, not a proven Qlik identity of an existing broker.
+        broker.start(
+            "default",
+            endpoint,
+            wait=True,
+            backend=backend,
+            browser=browser,
+            target=target,
+            chrome_cdp_url=chrome_cdp[0],
+        )
+    else:
+        broker.start(
+            "default", endpoint, wait=True, backend=backend, browser=browser, target=target
+        )
     return "broker", "default"
 
 
