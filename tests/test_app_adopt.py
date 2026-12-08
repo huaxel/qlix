@@ -89,7 +89,8 @@ def test_adopted_baseline_turns_conflicts_into_reviewed_updates():
 
 
 @pytest.mark.parametrize("drift", [False, True])
-def test_pem_cli_adoption_contract(tmp_path, monkeypatch, capsys, drift):
+@pytest.mark.parametrize("plain", [False, True])
+def test_pem_cli_adoption_contract(tmp_path, monkeypatch, capsys, drift, plain):
     doc, deployed = _deployed()
     sheet = "bi_as_code_pilot__sheet__pilot"
     if drift:
@@ -126,9 +127,20 @@ def test_pem_cli_adoption_contract(tmp_path, monkeypatch, capsys, drift):
     monkeypatch.setattr(app_adopt, "open_direct_session", session)
     output = tmp_path / "baseline.json"
     argv = ["app", "adopt", str(manifest), "--target", "smoke", "--output", str(output)]
+    if plain:
+        argv.extend(["--progress", "plain"])
     assert main(argv) == (2 if drift else 0)
     captured = capsys.readouterr()
-    assert not captured.err
+    if plain:
+        assert "Comparing declared entities" in captured.err
+        assert sheet not in captured.err and "Manual edit" not in captured.err
+        if drift:
+            assert "1 unmatched declared, 0 missing unmanaged; no baseline written" in captured.err
+            assert "Ownership baseline written" not in captured.err
+        else:
+            assert "Ownership baseline written: 3 matched, 0 left unmanaged" in captured.err
+    else:
+        assert not captured.err
     report = json.loads(captured.out)
     assert set(report) == {"appId", "status", "objects", "unmanaged", "output"}
     assert report["unmanaged"] == []
@@ -211,12 +223,22 @@ def test_0_5_2_baseline_planning_preserves_ownership(scenario):
     if scenario == "drift":
         doc.props[obj]["title"] = "Unreviewed title"
     snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), APP)
-    from qlix.dsl.planner import PlanningError
-
     spec = parse_spec(spec_data)
     if scenario == "edit":
-        with pytest.raises(PlanningError, match="edits are not yet supported"):
-            plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library, baseline=baseline)
+        plan = plan_frontend(
+            spec, snapshot, app_id=APP, library_snapshot=library, baseline=baseline
+        )
+        assert plan["summary"] == {"create": 0, "update": 1, "noop": 2, "conflict": 0}
+        result = run_apply(doc, (spec, snapshot, library, plan), baseline=baseline)
+        assert doc.saves == 1 and doc.props[obj]["title"] == "Reviewed title"
+        snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), APP)
+        assert (
+            plan_frontend(
+                spec, snapshot, app_id=APP, library_snapshot=library, baseline=result["baseline"]
+            )["summary"]["noop"]
+            == 3
+        )
+        return
     else:
         plan = plan_frontend(
             spec, snapshot, app_id=APP, library_snapshot=library, baseline=baseline

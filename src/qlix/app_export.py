@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from typing import Any
 
 from .artifacts import durable_bytes
@@ -21,6 +22,7 @@ from .policy import (
     open_direct_session,
     resolve_target,
 )
+from .progress import Progress
 from .stoppable import StopRequested, run_stoppable
 
 
@@ -168,28 +170,40 @@ def validate_broker_export(reply: Any, app: str, endpoint: str) -> dict[str, Any
 
 
 async def export_app(
-    target: ResolvedTarget, *, include_variables: bool = False, include_bookmarks: bool = False
+    target: ResolvedTarget,
+    *,
+    include_variables: bool = False,
+    include_bookmarks: bool = False,
+    progress: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
     target.require_operation(READ)
     if target.transport == "sso":
         if include_variables or include_bookmarks:
             raise UnsupportedOperationError("Variable and bookmark inventories require direct PEM.")
+        progress("Requesting the visible frontend from the SSO broker")
         adapter = await open_broker_read_only(target)
         return await adapter.export_frontend()
 
     endpoint = direct_endpoint(target)
     app = str(target.app_id)
+    progress("Opening the app for read-only export")
     async with open_direct_session(target, READ) as session:
         doc = await session.open_doc(app)
-        projection = _project_frontend(await capture_live(doc), app)
-        variables = await list_variables(session, doc) if include_variables else None
-        bookmarks = await _bookmark_inventory(session, doc) if include_bookmarks else None
+        projection = _project_frontend(await capture_live(doc, progress=progress), app)
+        variables = bookmarks = None
+        if include_variables:
+            progress("Reading variable definitions")
+            variables = await list_variables(session, doc)
+        if include_bookmarks:
+            progress("Reading bookmark inventory")
+            bookmarks = await _bookmark_inventory(session, doc)
     return _export_bundle(projection, app, endpoint, variables=variables, bookmarks=bookmarks)
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
     if args.output.exists() or args.output.is_symlink():
         raise FileExistsError(f"Artifact already exists: {args.output}")
+    progress = Progress(args.progress)
     manifest = load_manifest(args.manifest)
     requested = manifest.targets.get(args.target)
     if requested is None:
@@ -204,6 +218,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 target,
                 include_variables=args.include_variables,
                 include_bookmarks=args.include_bookmarks,
+                progress=progress,
             )
         )
     except ApplyError as exc:
@@ -215,10 +230,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     except StopRequested as exc:
         raise ValueError(str(exc)) from exc
     # Canonical key ordering without reordering arrays whose order may be meaningful.
+    progress("Writing private export")
     payload = (
         json.dumps(bundle, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     )
     durable_bytes(args.output, payload.encode("utf-8"))
+    progress(
+        f"Export written: {len(bundle['snapshot']['sheets'])} visible sheets, {len(bundle['library']['masters'])} master items"
+    )
     return {
         "appId": str(target.app_id),
         "output": str(args.output),

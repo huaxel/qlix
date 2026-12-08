@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import uuid
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from .policy import (
     open_direct_session,
     resolve_target,
 )
+from .progress import Progress
 from .script_apply import verify_review
 from .stoppable import run_stoppable
 
@@ -89,6 +91,7 @@ async def _execute(
     *,
     expected_before: str | None = None,
     first_reload_claim: Path | None = None,
+    progress: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
     target.require_operation(RELOAD)
     endpoint = direct_endpoint(target)
@@ -102,6 +105,10 @@ async def _execute(
 
     def checkpoint(stage: str) -> None:
         durable_json(journal, {**record, "stage": stage}, replace=journal.exists())
+
+    def on_progress(finished: bool, errors: int) -> None:
+        state = "finished; checking result" if finished else "running"
+        progress(f"Engine reload: {state} (reported errors: {errors})")
 
     lease = broker.lock_endpoint(endpoint)
     try:
@@ -122,16 +129,20 @@ async def _execute(
             checkpoint("reload_attempted")
             if first_reload_claim is not None:
                 durable_json(first_reload_claim, {**record, "status": "attempted"})
-            await reload_open_document(session, document.handle)
+            progress("Waiting for the Engine reload result")
+            await reload_open_document(session, document.handle, on_progress=on_progress)
             checkpoint("reload_acknowledged")
+            progress("Reload acknowledged; checking fields and reload time")
             await _check_fields(document, fields)
             after = await _reload_time(document)
             if after == before:
                 raise ReloadCheckError("Reload time did not advance; no save attempted.")
             checkpoint("save_attempted")
             await _check_script(session, document, expected)
+            progress("Saving the reloaded app")
             await save_script(session, document.handle)
             checkpoint("save_acknowledged")
+        progress("Reopening the saved app for verification")
         async with open_direct_session(target, RELOAD) as session:
             document = await session.open_doc(app)
             await _check_script(session, document, expected)
@@ -155,6 +166,8 @@ async def _execute(
 
 
 def run(args: argparse.Namespace) -> int:
+    progress = Progress(args.progress)
+    progress("Checking reviewed reload plan and target")
     directory: Path | None = None
     try:
         manifest = load_manifest(args.manifest)
@@ -186,7 +199,8 @@ def run(args: argparse.Namespace) -> int:
         finally:
             os.close(fd)
         durable_json(directory / "reviewed-plan.json", plan)
-        report = run_stoppable(_execute(target, plan, fields, directory))
+        report = run_stoppable(_execute(target, plan, fields, directory, progress=progress))
+        progress("Reload saved and verified")
         print(json.dumps({**report, "artifacts": str(directory)}, indent=2))
         return EXIT_OK
     except ReloadCheckError as exc:

@@ -62,7 +62,12 @@ async def _apply(candidate: bytes, plan: dict[str, Any], directory: Path) -> dic
 
 
 async def _apply_direct(
-    candidate: bytes, plan: dict[str, Any], directory: Path, target: ResolvedTarget
+    candidate: bytes,
+    plan: dict[str, Any],
+    directory: Path,
+    target: ResolvedTarget,
+    *,
+    progress: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
     target.require_operation(SCRIPT_SAVE)
     endpoint = direct_endpoint(target)
@@ -71,7 +76,11 @@ async def _apply_direct(
     lease = broker.lock_endpoint(endpoint)
     try:
         return await apply_with_sessions(
-            candidate, plan, directory, lambda: open_direct_session(target, SCRIPT_SAVE)
+            candidate,
+            plan,
+            directory,
+            lambda: open_direct_session(target, SCRIPT_SAVE),
+            progress=progress,
         )
     except QlikSessionLimitError:
         broker.note_session_limit(endpoint)
@@ -102,6 +111,8 @@ async def apply_with_sessions(
     plan: dict[str, Any],
     directory: Path,
     session_context: Callable[[], AbstractAsyncContextManager[EngineSession]],
+    *,
+    progress: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
     app = plan["target"]["appId"]
     observed, desired = plan["observedScriptSha256"], plan["candidateScriptSha256"]
@@ -113,11 +124,13 @@ async def apply_with_sessions(
         durable_json(journal, {**record, "stage": stage}, replace=journal.exists())
 
     if plan["status"] == "changed":
+        progress("Checking candidate script syntax in a temporary session app")
         # Use the reviewed route, but don't open the persistent app in this session.
         async with session_context() as session:
             syntax = await check_script(session, script)
             if syntax.get("valid") is not True or syntax.get("scriptSha256") != desired:
                 raise ValueError("Transient syntax check did not validate the reviewed candidate.")
+    progress("Checking live script against the review")
     async with session_context() as session:
         doc = await session.open_doc(app)
         before = await get_script(session, doc.handle)
@@ -130,14 +143,17 @@ async def apply_with_sessions(
         checkpoint("set_script_attempted")
         if _digest(await get_script(session, doc.handle)) != observed:
             raise ValueError("Live script changed during backup; no SetScript call sent.")
+        progress("Previous script backed up; setting the reviewed script")
         await set_script(session, doc.handle, script)
         if _digest(await get_script(session, doc.handle)) != desired:
             raise ValueError("Engine script readback did not match; save not attempted.")
         checkpoint("save_attempted")
         if _digest(await get_script(session, doc.handle)) != desired:
             raise ValueError("Engine script changed before save; save not attempted.")
+        progress("Script readback matched; saving the app")
         await save_script(session, doc.handle)
         checkpoint("save_acknowledged")
+    progress("Save acknowledged; reopening the app to verify the script")
     async with session_context() as session:
         doc = await session.open_doc(app)
         if _digest(await get_script(session, doc.handle)) != desired:

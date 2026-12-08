@@ -111,6 +111,7 @@ def test_export_refusal_names_the_underlying_reason(tmp_path, monkeypatch):
         output=tmp_path / "export.json",
         include_variables=False,
         include_bookmarks=False,
+        progress="never",
     )
     with pytest.raises(ValueError) as caught:
         app_export.run(args)
@@ -163,9 +164,25 @@ def test_sso_export_rejects_bad_reply_before_artifact(tmp_path, monkeypatch, cap
     monkeypatch.setattr(app_export, "resolve_target", lambda *a, **k: target)
     monkeypatch.setattr(broker, "ask", ask)
     output = tmp_path / "export.json"
-    assert main(["app", "export", str(manifest), "--target", "smoke", "--output", str(output)]) == 1
+    assert (
+        main(
+            [
+                "app",
+                "export",
+                str(manifest),
+                "--target",
+                "smoke",
+                "--output",
+                str(output),
+                "--progress",
+                "plain",
+            ]
+        )
+        == 1
+    )
     assert calls == ["status", "export_app"]
     assert not output.exists()
     captured = capsys.readouterr()
     assert not captured.out and "no export written" in captured.err
+    assert "SSO broker" in captured.err and "Export written" not in captured.err
     assert "do not log" not in captured.err

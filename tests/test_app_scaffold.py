@@ -522,3 +522,195 @@ def test_omitted_chart_does_not_leave_generated_master_items(tmp_path, capsys):
     compiled = compile_spec(parse_spec(destination))
     assert compiled["masterDimensions"] == compiled["masterMeasures"] == []
     assert "became master items" not in destination.read_text()
+
+
+def test_adopt_and_existing_app_are_mutually_exclusive(tmp_path):
+    from qlix.app_scaffold import scaffold
+
+    source = write_export(tmp_path)
+    assert main(["app", "scaffold", str(source), "--adopt", "--existing-app", "sales"]) == 1
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        scaffold(export_bundle(), existing_app="sales", adopt=True)
+
+
+def test_adopt_mode_pins_ids_mirrors_library_inlines_members_marks_unmanaged_and_adopts(
+    tmp_path, capsys
+):
+    from qlix.app_adopt import _adoption_report
+    from qlix.dsl.compiler import FORMAT_MAP
+    from qlix.dsl.planner import plan_frontend
+
+    # Start from a compiled spec with a foreign sheet ID, one referenced master
+    # dimension, one referenced master measure, one inline KPI measure, one bar
+    # chart, and one unsupported foreign extension object on the same sheet.
+    seed_spec = parse_spec(
+        {
+            "version": 1,
+            "app": "foreign_seed",
+            "dimensions": {
+                "region": {
+                    "library_id": "dimRegion01",
+                    "field": "Region",
+                    "label": "Region",
+                },
+            },
+            "measures": {
+                "revenue": {
+                    "library_id": "measRev01",
+                    "expression": "Sum(Revenue)",
+                    "label": "Revenue",
+                    "format": "currency",
+                },
+                "inline_kpi": {
+                    "expression": "Count(OrderID)",
+                    "label": "Orders",
+                    "format": "integer",
+                    "inline": True,
+                },
+            },
+            "sheets": {
+                "overview": {
+                    "id": "shForeign01",
+                    "description": "Reviewed executive dashboard",
+                    "title": "Executive Overview",
+                    "grid": [24, 12],
+                    "objects": {
+                        "orders_kpi": {
+                            "id": "kpiForeign01",
+                            "type": "kpi",
+                            "title": "Orders",
+                            "measure": "inline_kpi",
+                            "position": [0, 0, 12, 4],
+                        },
+                        "rev_bar": {
+                            "id": "barForeign01",
+                            "type": "bar",
+                            "title": "Revenue by region",
+                            "dimension": "region",
+                            "measure": "revenue",
+                            "position": [12, 0, 12, 8],
+                        },
+                    },
+                    "unmanaged": [{"id": "extForeign01", "type": "custom-ext"}],
+                }
+            },
+        }
+    )
+    compiled = compile_spec(seed_spec)
+    sheet_props = copy.deepcopy(compiled["sheets"][0]["properties"])
+    sheet_props["cells"].append(
+        {
+            "name": "extForeign01",
+            "type": "custom-ext",
+            "col": 0,
+            "row": 4,
+            "colspan": 12,
+            "rowspan": 8,
+        }
+    )
+    objects: dict[str, Any] = {
+        "shForeign01": sheet_props,
+        "extForeign01": {
+            "qInfo": _info("extForeign01", "custom-ext"),
+            "qMetaDef": {"title": "Third-party widget"},
+        },
+    }
+    for child in compiled["sheets"][0]["children"]:
+        objects[child["id"]] = copy.deepcopy(child["properties"])
+    masters = {
+        "dimRegion01": {
+            "qInfo": _info("dimRegion01", "dimension"),
+            "qMetaDef": {"title": "Region", "description": "", "tags": []},
+            "qDim": {
+                "qGrouping": "N",
+                "qFieldDefs": ["Region"],
+                "qFieldLabels": ["Region"],
+            },
+        },
+        "measRev01": {
+            "qInfo": _info("measRev01", "measure"),
+            "qMetaDef": {"title": "Revenue", "description": "", "tags": []},
+            "qMeasure": {
+                "qDef": "Sum(Revenue)",
+                "qLabel": "Revenue",
+                "qGrouping": "N",
+                "qExpressions": [],
+                "qActiveExpression": 0,
+                "qNumFormat": copy.deepcopy(FORMAT_MAP["currency"]),
+            },
+        },
+    }
+    state = {
+        "objects": objects,
+        "masters": masters,
+        "children": {"shForeign01": ["kpiForeign01", "barForeign01", "extForeign01"]},
+        "parents": {
+            "kpiForeign01": "shForeign01",
+            "barForeign01": "shForeign01",
+            "extForeign01": "shForeign01",
+        },
+        "modelFields": ["Region", "Revenue", "OrderID"],
+    }
+    snapshot, library = inspection_documents(state, APP)
+    bundle = {
+        "kind": "qlix/frontend-export",
+        "schemaVersion": 1,
+        "target": {"appId": APP, "endpoint": "wss://engine.example:4747"},
+        "snapshot": snapshot,
+        "library": library,
+    }
+    source = write_export(tmp_path, bundle)
+    destination = tmp_path / "adopted.yaml"
+    assert main(["app", "scaffold", str(source), "--adopt", "--output", str(destination)]) == 0
+    report = json.loads(capsys.readouterr().out)
+
+    assert report["counts"] == {
+        "sheets": 1,
+        "objects": 2,
+        "dimensions": 1,
+        "measures": 2,
+        "references": 2,
+        "unmanaged": 1,
+        "unsupported": 1,
+    }
+    assert report["unsupported"] == [
+        {
+            "objectId": "extForeign01",
+            "objectType": "custom-ext",
+            "title": "Third-party widget",
+            "reason": "unsupported object type 'custom-ext'",
+        }
+    ]
+    assert report["outputPath"] == str(destination)
+
+    parsed = parse_spec(destination)
+    sheet = next(iter(parsed.sheets.values()))
+    assert sheet.id == "shForeign01"
+    assert {obj.id for obj in sheet.objects.values()} == {"kpiForeign01", "barForeign01"}
+    assert [u.id for u in sheet.unmanaged] == ["extForeign01"]
+    assert all(d.library_id == "dimRegion01" for d in parsed.dimensions.values())
+    referenced_measures = [m for m in parsed.measures.values() if m.library_id]
+    inline_measures = [m for m in parsed.measures.values() if m.inline]
+    assert len(referenced_measures) == 1 and referenced_measures[0].library_id == "measRev01"
+    assert len(inline_measures) == 1 and inline_measures[0].expression == "Count(OrderID)"
+
+    # Adopting the scaffolded YAML against the exact same live state succeeds
+    # and produces a no-op plan.
+    adoption = _adoption_report(parsed, state, APP)
+    assert adoption["status"] == "adoptable"
+    plan = plan_frontend(
+        parsed,
+        snapshot,
+        app_id=APP,
+        baseline=adoption["baseline"],
+        library_snapshot=library,
+    )
+    assert plan["status"] == "reviewable"
+    assert plan["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+
+
+def test_adopt_without_library_returns_cli_error(tmp_path, capsys):
+    bundle = export_bundle()
+    del bundle["library"]
+    assert main(["app", "scaffold", str(write_export(tmp_path, bundle)), "--adopt"]) == 1
+    assert "library" in json.loads(capsys.readouterr().err)["error"]

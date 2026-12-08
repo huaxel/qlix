@@ -42,6 +42,24 @@ def test_runtime_root_ignores_tmpdir_xdg_and_home(
     assert expected.parts[-4:] == (".local", "state", "qlix", "run")
 
 
+def test_first_run_creates_private_state_parent(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("QLIX_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(broker.pwd, "getpwuid", lambda _: SimpleNamespace(pw_dir=str(tmp_path)))
+    mask = os.umask(0o022)
+    try:
+        run = broker.root()
+    finally:
+        os.umask(mask)
+    assert run.parent.stat().st_mode & 0o777 == 0o700
+    assert run.stat().st_mode & 0o777 == 0o700
+    run.parent.chmod(0o755)
+    with pytest.raises(ValueError, match="chmod 700"):
+        broker.root()
+    assert run.parent.stat().st_mode & 0o777 == 0o755
+
+
 def test_runtime_root_override_must_be_absolute_and_short(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

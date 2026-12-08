@@ -10,9 +10,110 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+
+def canonical_origin(url: str) -> str | None:
+    parsed = urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or not parsed.hostname:
+        return None
+    if port is not None and not 1 <= port <= 65535:
+        return None
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{port}" if port not in (None, 443) else host
+    return f"https://{netloc}"
+
+
+def match_qlik_tab_url(tab_url: str, base_url: str) -> int | None:
+    """Return match priority (0=hub, 1=sense) if tab_url belongs to base_url's proxy."""
+    expected_origin = canonical_origin(base_url)
+    tab_origin = canonical_origin(tab_url)
+    if expected_origin is None or tab_origin != expected_origin:
+        return None
+    vproxy = urlsplit(base_url).path.rstrip("/")
+    path = urlsplit(tab_url).path
+    hub_prefix = f"{vproxy}/hub"
+    if path == hub_prefix or path.startswith(f"{hub_prefix}/"):
+        return 0
+    sense_prefix = f"{vproxy}/sense"
+    if path == sense_prefix or path.startswith(f"{sense_prefix}/"):
+        return 1
+    return None
+
+
+def discover_terminal_browser_target(
+    executable: Path,
+    base_url: str,
+    *,
+    timeout_seconds: float = 5.0,
+) -> tuple[str, str] | None:
+    """Find an open terminal-browser tab matching base_url, preferring active Hub tabs."""
+    if not executable.is_absolute():
+        return None
+    try:
+        completed = subprocess.run(
+            [str(executable), "ls", "--all", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        payload = json.loads(completed.stdout)
+    except ValueError:
+        return None
+    browsers = payload.get("browsers") if isinstance(payload, dict) else None
+    if not isinstance(browsers, list):
+        return None
+    candidates: list[tuple[tuple[int, int, int], str, str]] = []
+    for entry in browsers:
+        if not isinstance(entry, dict):
+            continue
+        key = entry.get("key")
+        tabs = entry.get("tabs")
+        if (
+            not isinstance(key, str)
+            or not re.fullmatch(r"[0-9]+-[0-9]+", key)
+            or not isinstance(tabs, list)
+        ):
+            continue
+        in_current = 0 if entry.get("inCurrentTab") is True else 1
+        for tab in tabs:
+            if not isinstance(tab, dict):
+                continue
+            tab_url = tab.get("url")
+            target_id = tab.get("targetId")
+            if (
+                not isinstance(tab_url, str)
+                or not isinstance(target_id, str)
+                or not re.fullmatch(r"[A-Fa-f0-9]{32}", target_id)
+            ):
+                continue
+            rank = match_qlik_tab_url(tab_url, base_url)
+            if rank is None:
+                continue
+            active = 0 if tab.get("active") is True else 1
+            candidates.append(((rank, in_current, active), key, target_id))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
+        raise ValueError("Multiple matching terminal-browser tabs; select one with qlix connect.")
+    _, browser_key, target_id = candidates[0]
+    return browser_key, target_id
 
 
 class TerminalPageError(RuntimeError):

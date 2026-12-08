@@ -1358,5 +1358,5 @@ def test_0_5_2_reordered_desired_objects_refused_before_planning():
     objects = data["sheets"]["pilot"]["objects"]
     data["sheets"]["pilot"]["objects"] = dict(reversed(list(objects.items())))
     spec = parse_spec(data)
-    with pytest.raises(PlanningError, match="edits are not yet supported"):
+    with pytest.raises(PlanningError, match="sheet cell order"):
         _resolve_baseline(baseline, baseline["appId"], spec, _target_index(compile_spec(spec)))

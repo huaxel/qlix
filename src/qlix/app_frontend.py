@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import uuid
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -126,10 +127,30 @@ def _verify(
 
 
 async def _apply(
-    target: ResolvedTarget, spec: FrontendSpec, review: dict[str, Any], directory: Path
+    target: ResolvedTarget,
+    spec: FrontendSpec,
+    review: dict[str, Any],
+    directory: Path,
+    *,
+    progress: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
     binding = _binding(target)
     journal = RecoveryJournal(directory, binding["endpoint"])
+
+    def checkpoint(record: dict[str, Any]) -> None:
+        journal.checkpoint(record)
+        if record["status"] == "prepared":
+            counts = review["plan"]["summary"]
+            progress(
+                f"Recovery backup ready; planned entities: {counts['create']} to create, {counts['update']} to update"
+            )
+        elif record["status"] == "mutating":
+            attempts = record["attempts"]
+            last = attempts[-1]
+            if last["status"] == "verified":
+                progress(f"Write {len(attempts)} passed readback ({last['action']} {last['kind']})")
+
+    progress("Checking live frontend against the reviewed plan")
     lease = broker.lock_endpoint(binding["endpoint"])
     try:
         async with open_direct_session(target, FRONTEND_APPLY) as session:
@@ -151,17 +172,21 @@ async def _apply(
                 app_id=binding["appId"],
                 reviewed_plan=review["plan"],
                 confirm_plan=review["plan"]["planHash"],
-                checkpoint=journal.checkpoint,
+                checkpoint=checkpoint,
                 baseline=review["baseline"],
                 library_snapshot=review["library"],
                 before_save=check_before_save,
+                progress=progress,
             )
+        progress("Reopening the app to verify the frontend against the plan")
         # Verify the reviewed outcome from a new session before publishing ownership evidence.
         async with open_direct_session(target, FRONTEND_APPLY) as session:
             doc = await session.open_doc(binding["appId"])
             if await _model_state(session, doc, review["scriptSha256"]) != review["lastReloadTime"]:
                 raise ReviewError("The app data model changed before frontend reopen verification.")
-            snapshot, library = inspection_documents(await capture_live(doc), binding["appId"])
+            snapshot, library = inspection_documents(
+                await capture_live(doc, progress=progress), binding["appId"]
+            )
             if await _model_state(session, doc, review["scriptSha256"]) != review["lastReloadTime"]:
                 raise ReviewError("The app data model changed during frontend reopen verification.")
             replay = plan_frontend(
@@ -178,6 +203,7 @@ async def _apply(
                     "Reopened app did not match the saved frontend; inspect recovery artifacts."
                 )
         durable_json(directory / "baseline.json", result["baseline"])
+        progress("Reopen check passed; ownership baseline written")
         return {"status": "verified", "saved": result["saved"], "reviewHash": review["reviewHash"]}
     except QlikSessionLimitError:
         broker.note_session_limit(binding["endpoint"])

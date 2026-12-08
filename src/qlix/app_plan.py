@@ -6,6 +6,7 @@ import argparse
 import json
 import shlex
 import sys
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from .app_reload import require_blank_model
 from .artifacts import durable_json
 from .dsl.compiler import compile_spec_to_dict
 from .dsl.field_audit import collect_fields
-from .dsl.planner import canonical_json, load_plan_json
+from .dsl.planner import canonical_json, explain_update_causes, load_plan_json
 from .dsl.runtime import capture_live, inspection_documents, require_live_supported
 from .dsl.spec import parse_spec
 from .engine.client import Document, EngineSession, QlikEngineError
@@ -34,6 +35,7 @@ from .policy import (
     open_direct_session,
     resolve_target,
 )
+from .progress import Progress
 from .script_plan import plan_script
 from .stoppable import StopRequested, run_stoppable
 
@@ -51,6 +53,7 @@ async def plan_app(
     baseline: dict[str, Any] | None,
     *,
     first_reload_from: str | None = None,
+    progress: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
     spec = parse_spec(sheet_source.decode("utf-8"))
     compile_spec_to_dict(spec)
@@ -65,8 +68,10 @@ async def plan_app(
         raise ReviewError("First reload does not accept a frontend ownership baseline.")
     frontend = None
     missing: list[str] = []
+    progress("Connecting to Qlik for read-only planning")
     async with open_direct_session(target, READ) as session:
         doc = await session.open_doc(app)
+        progress("Checking script and reload state")
         observed, timestamp = await _observe(session, doc)
         script_plan = plan_script(script, target.app_id, {**binding, "sha256": observed})
         if first_reload is not None:
@@ -83,7 +88,10 @@ async def plan_app(
         elif timestamp is None:
             status, reload_step, frontend_step = "blocked", "unverified", "no_reload_marker"
         else:
-            snapshot, library = inspection_documents(await capture_live(doc), app)
+            progress("Reading frontend objects and master items")
+            snapshot, library = inspection_documents(
+                await capture_live(doc, progress=progress), app
+            )
             if await _observe(session, doc) != (observed, timestamp):
                 raise ReviewError(
                     "Script or reload time changed while planning; re-inspect before review."
@@ -95,6 +103,7 @@ async def plan_app(
             if missing:
                 status, reload_step, frontend_step = "blocked", "unverified", "missing_fields"
             else:
+                progress("Comparing frontend with the desired YAML")
                 frontend = build_frontend_review(
                     spec, binding, observed, timestamp, snapshot, library, baseline
                 )
@@ -147,6 +156,9 @@ def explain_plan(
             "Frontend: "
             + ", ".join(f"{counts[key]} {key}" for key in ("create", "update", "noop", "conflict"))
         )
+        if counts["update"] and phases["frontend"] == "reviewable":
+            for key, cause in explain_update_causes(report["frontendReview"]).items():
+                lines.append(f"  {ascii(key)}: {cause}")
     lines.append(
         "Not verified by this plan: browser rendering or which script produced the loaded model."
     )
@@ -208,6 +220,8 @@ def explain_plan(
 def run(args: argparse.Namespace) -> int:
     if args.output.exists() or args.output.is_symlink():
         raise FileExistsError(f"Artifact already exists: {args.output}")
+    progress = Progress(args.progress)
+    progress("Reading manifest and target binding")
     manifest = load_manifest(args.manifest)
     requested = manifest.targets.get(args.target)
     if requested is None:
@@ -225,11 +239,13 @@ def run(args: argparse.Namespace) -> int:
                 requested.sheets.read_bytes(),
                 baseline,
                 first_reload_from=args.first_reload_from,
+                progress=progress,
             )
         )
     except (QlikEngineError, ReviewError, StopRequested) as exc:
         raise ValueError(str(exc)) from exc
     durable_json(args.output, report)
+    progress(f"Review written: {report['status']}")
     print(
         json.dumps(
             {key: report[key] for key in ("status", "phases", "planHash")}

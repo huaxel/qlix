@@ -192,6 +192,9 @@ def scaffold(
             "objects": {},
             "unmanaged": unmanaged,
         }
+        description = (properties.get("qMetaDef") or {}).get("description")
+        if isinstance(description, str) and description:
+            spec_sheets[key]["description"] = description
         rows.append({"key": key, "id": sheet_id, "title": title, "unmanaged": len(unmanaged)})
     spec = {
         "version": 1,
