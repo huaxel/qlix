@@ -578,6 +578,40 @@ def _unmanaged_consumers(
     return consumers
 
 
+def _validate_released_baseline(
+    raw_spec: dict[str, Any],
+    observations: dict[str, Any],
+    current: dict[str, dict[str, Any]],
+) -> bool:
+    """Validate 0.5.2 evidence using only its released compiler, never for writes."""
+    from .released.v0_5_2.compiler import compile_spec as compile_released
+    from .released.v0_5_2.spec import QlikSpecError as ReleasedSpecError
+    from .released.v0_5_2.spec import parse_spec as parse_released
+
+    try:
+        released = _target_index(compile_released(parse_released(raw_spec)))
+        if set(released) != set(current) or set(observations) != set(released):
+            return False
+        for key, old in released.items():
+            now = current[key]
+            if (old["kind"], old["sheetId"], _parent(old)) != (
+                now["kind"],
+                now["sheetId"],
+                _parent(now),
+            ):
+                return False
+            expected, actual = old["properties"], observations[key]
+            if not matches_declared(expected, actual) and not (
+                old["kind"] == "object" and _matches_stacked_mode_migration(expected, actual)
+            ):
+                return False
+            if canonical_json(_project_owned(expected, actual)) != canonical_json(actual):
+                return False
+    except (ReleasedSpecError, PlanningError, KeyError, TypeError, ValueError):
+        return False
+    return True
+
+
 def _resolve_baseline(
     baseline: dict[str, Any] | None,
     app_id: str,
@@ -616,15 +650,43 @@ def _resolve_baseline(
                 raise PlanningError("Baseline references differ from the previous spec.")
         if "observedProperties" in baseline:
             observations = _mapping(baseline["observedProperties"], "observedProperties")
-            verified = ownership_baseline(old_spec, app_id, observations)["observedProperties"]
+            try:
+                verified = ownership_baseline(old_spec, app_id, observations)["observedProperties"]
+            except PlanningError as exc:
+                if not _validate_released_baseline(baseline["spec"], observations, previous):
+                    raise PlanningError(
+                        f"{exc} The baseline may be invalid or may have been produced by a "
+                        "different compiler version; verify it with the original qlix version "
+                        "before proceeding."
+                    ) from exc
+                if canonical_json(old_spec.model_dump()) != canonical_json(
+                    spec.model_dump()
+                ) or canonical_json(previous) != canonical_json(desired):
+                    raise PlanningError(
+                        "The baseline matches qlix 0.5.2; edits are not yet supported. "
+                        "Only unchanged specifications can be checked safely."
+                    ) from exc
+                verified = observations
             if canonical_json(observations) != canonical_json(verified):
                 raise PlanningError("Observed baseline widens dictionary ownership.")
             for key, entity in previous.items():
+                observed = copy.deepcopy(observations[key])
+                if entity["kind"] == "sheet":
+                    # These markers can be required to revalidate recorded Engine
+                    # bounds, but are not owned unless the old spec declared them.
+                    for marker in ("layoutOptions", "gridResolution", "height"):
+                        declared_marker = entity["properties"].get(marker)
+                        if marker not in entity["properties"]:
+                            observed.pop(marker, None)
+                        elif isinstance(declared_marker, dict) and isinstance(
+                            observed.get(marker), dict
+                        ):
+                            observed[marker] = _project_owned(declared_marker, observed[marker])
                 if key in desired:
                     desired[key]["properties"] = _normalized_target(
-                        desired[key]["properties"], entity["properties"], observations[key]
+                        desired[key]["properties"], entity["properties"], observed
                     )
-                entity["properties"] = observations[key]
+                entity["properties"] = observed
     return previous
 
 
@@ -766,17 +828,20 @@ def adopt_engine_bounds(
     """Copy live percent bounds onto declared cells that the Engine re-projects."""
     if not sheet_bounds_are_engine_owned(live_properties):
         return
-    live_bounds = {
-        cell.get("name"): cell.get("bounds")
+    live_by_name = {
+        cell.get("name"): cell
         for cell in live_cells
         if isinstance(cell, dict) and isinstance(cell.get("bounds"), dict)
     }
     for cell in declared_cells:
         if not isinstance(cell, dict):
             continue
-        bounds = live_bounds.get(cell.get("name"))
-        if bounds is not None:
-            cell["bounds"] = copy.deepcopy(bounds)
+        live = live_by_name.get(cell.get("name"))
+        if live is not None and all(
+            field in cell and field in live and cell[field] == live[field]
+            for field in ("col", "row", "colspan", "rowspan")
+        ):
+            cell["bounds"] = copy.deepcopy(live["bounds"])
 
 
 def preserve_unmanaged_cells(
@@ -818,7 +883,9 @@ def preserve_unmanaged_cells(
             ordered.append(copy.deepcopy(live_cell))
             preserved += 1
     if not preserved:
-        return desired_properties
+        # Unmanaged sheet children need not have a cell, but declared cells may
+        # still carry engine-owned geometry.
+        return preserve_unmanaged_cells(desired_properties, live_properties, set())
     ordered.extend(
         declared[cell["name"]]
         for cell in cells
@@ -949,6 +1016,21 @@ def _plan_entities(
                     "target sheet contains children not declared by desired spec"
                 )
                 item["unmanagedChildren"] = extra_children
+            live_cells = {cell["name"] for cell in live["properties"].get("cells", [])}
+            hidden_children = sorted(
+                child_id
+                for child_id, child in actual.items()
+                if child["kind"] == "object"
+                and _parent(child) == key
+                and child_id not in live_cells
+            )
+            if hidden_children:
+                item.update(action="conflict")
+                item.pop("properties", None)
+                item["reasons"].append(
+                    "target sheet has hidden/non-cell children; apply refuses it"
+                )
+                item["hiddenChildren"] = hidden_children
         if want is not None and want["kind"] == "object" and live is not None:
             declared_children = {k for k, e in desired.items() if _parent(e) == key}
             extra_children = sorted(

@@ -990,6 +990,7 @@ class Lifecycle(unittest.TestCase):
                         "appId": app,
                         "status": "adoptable",
                         "output": str(baseline),
+                        "unmanaged": [],
                         "objects": [
                             {"id": "pilot__sheet__existing", "kind": "sheet", "status": "matches"}
                         ],

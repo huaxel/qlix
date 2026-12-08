@@ -2165,7 +2165,7 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
             if obj_spec.show_others:
                 if obj_spec.others_label_expression:
                     dimension_obj["qOtherLabel"] = {"qExpr": obj_spec.others_label_expression}
-                else:
+                elif obj_spec.others_label is not None:
                     dimension_obj["qOtherLabel"] = {"qv": obj_spec.others_label}
         dim_objs.append(dimension_obj)
 

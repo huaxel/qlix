@@ -1133,3 +1133,230 @@ def test_partial_number_format_preserves_zero_value():
     source["measures"]["total"]["number_format"] = {"qnDec": 0}
     spec = parse_spec(_with_pinned_sheet(source))
     assert reference_mirrors(spec)["measure"][MEAS_ID]["qMeasure"]["qNumFormat"] == {"qnDec": 0}
+
+
+def test_top_n_others_label_is_omitted_unless_declared():
+    source = _spec()
+    source["sheets"]["main"]["objects"] = {
+        "t": {
+            "type": "table",
+            "dimension": "region",
+            "measure": "total",
+            "position": [0, 0, 6, 4],
+            "top_n": 5,
+            "sort_by": "total",
+            "show_others": True,
+        }
+    }
+
+    def dimension():
+        return compile_spec(parse_spec(source))["sheets"][0]["children"][0]["properties"][
+            "qHyperCubeDef"
+        ]["qDimensions"][0]
+
+    assert "qOtherLabel" not in dimension()
+    source["sheets"]["main"]["objects"]["t"]["others_label"] = "Other"
+    assert dimension()["qOtherLabel"] == {"qv": "Other"}
+
+
+def test_engine_bounds_are_not_copied_after_cell_moves():
+    from qlix.dsl.planner import adopt_engine_bounds
+
+    live = [
+        {"name": "obj", "col": 0, "row": 0, "colspan": 6, "rowspan": 2, "bounds": {"x": 0, "y": 1}}
+    ]
+    declared = [
+        {
+            "name": "obj",
+            "col": 0,
+            "row": 10,
+            "colspan": 6,
+            "rowspan": 2,
+            "bounds": {"x": 0, "y": 40},
+        }
+    ]
+    adopt_engine_bounds(declared, live, {"height": 600})
+    assert declared[0]["bounds"]["y"] == 40
+
+
+def test_hidden_unmanaged_child_does_not_disable_engine_bounds():
+    declared = {
+        "cells": [
+            {"name": "obj", "col": 0, "row": 0, "colspan": 6, "rowspan": 2, "bounds": {"y": 5}}
+        ]
+    }
+    live = {
+        "height": 600,
+        "cells": [
+            {"name": "obj", "col": 0, "row": 0, "colspan": 6, "rowspan": 2, "bounds": {"y": 7}}
+        ],
+    }
+    result = preserve_unmanaged_cells(declared, live, {"hidden1"})
+    assert result["cells"][0]["bounds"] == {"y": 7}
+    assert declared["cells"][0]["bounds"] == {"y": 5}
+
+
+def test_undeclared_layout_marker_changes_do_not_claim_ownership():
+    import copy
+
+    spec = parse_spec(_sheet_spec())
+    state = _live_sheet_state()
+    state["objects"][SHEET]["height"] = 600
+    observed = {
+        key: copy.deepcopy(state["objects"][key]) for key in matched_adoption_properties(spec)
+    }
+    baseline = ownership_baseline(spec, LIVE_APP, observed)
+    changed = copy.deepcopy(state)
+    changed["objects"][SHEET]["height"] = 700
+    plan = plan_frontend(spec, _snapshot_for(changed), app_id=LIVE_APP, baseline=baseline)
+    sheet = next(item for item in plan["entities"] if item["kind"] == "sheet")
+    assert sheet["action"] == "noop"
+
+
+def test_explicit_grid_resolution_remains_owned():
+    import copy
+
+    source = _sheet_spec()
+    source["sheets"]["budget"]["grid_resolution"] = "large"
+    spec = parse_spec(source)
+    state = _live_sheet_state()
+    state["objects"][SHEET]["gridResolution"] = "large"
+    observed = {
+        key: copy.deepcopy(state["objects"][key]) for key in matched_adoption_properties(spec)
+    }
+    baseline = ownership_baseline(spec, LIVE_APP, observed)
+    state["objects"][SHEET]["gridResolution"] = "small"
+    plan = plan_frontend(spec, _snapshot_for(state), app_id=LIVE_APP, baseline=baseline)
+    sheet = next(item for item in plan["entities"] if item["kind"] == "sheet")
+    assert sheet["action"] == "conflict"
+    assert any("drift" in reason for reason in sheet["reasons"])
+
+
+def test_undeclared_layout_options_remain_unowned_when_mobile_layout_is_declared():
+    import copy
+
+    source = _sheet_spec()
+    source["sheets"]["budget"]["mobile_layout"] = "grid"
+    spec = parse_spec(source)
+    state = _live_sheet_state()
+    state["objects"][SHEET]["layoutOptions"] = {"mobileLayout": "GRID", "sheetMode": "RESPONSIVE"}
+    observed = {
+        key: copy.deepcopy(state["objects"][key]) for key in matched_adoption_properties(spec)
+    }
+    baseline = ownership_baseline(spec, LIVE_APP, observed)
+    state["objects"][SHEET]["layoutOptions"]["sheetMode"] = "FIXED"
+    plan = plan_frontend(spec, _snapshot_for(state), app_id=LIVE_APP, baseline=baseline)
+    sheet = next(item for item in plan["entities"] if item["kind"] == "sheet")
+    assert sheet["action"] == "noop"
+
+
+def test_0_5_2_kpi_baseline_remains_valid_after_upgrade():
+    """The fixture was emitted by the v0.5.2 compiler (43b13c3), without an Engine or later edits."""
+    import json
+    from pathlib import Path
+
+    from qlix.dsl.planner import _resolve_baseline, _target_index
+
+    fixture = Path(__file__).parent / "fixtures" / "baseline-0.5.2-kpi.json"
+    baseline = json.loads(fixture.read_text())
+    spec = parse_spec(baseline["spec"])
+    desired = _target_index(compile_spec(spec))
+    previous = _resolve_baseline(baseline, baseline["appId"], spec, desired)
+    assert set(previous) == set(baseline["observedProperties"])
+
+
+def test_older_baseline_refusal_explains_possible_compiler_mismatch():
+    import json
+    from pathlib import Path
+
+    from qlix.dsl.planner import PlanningError, _resolve_baseline, _target_index
+
+    fixture = Path(__file__).parent / "fixtures" / "baseline-0.5.2-kpi.json"
+    baseline = json.loads(fixture.read_text())
+    baseline["observedProperties"]["bi_as_code_pilot__sheet__pilot__obj__total"]["title"] = "forged"
+    spec = parse_spec(baseline["spec"])
+    with pytest.raises(PlanningError, match="different compiler version") as error:
+        _resolve_baseline(baseline, baseline["appId"], spec, _target_index(compile_spec(spec)))
+    assert "Observed properties do not match declared target" in str(error.value)
+    assert "verify it with the original qlix version" in str(error.value)
+
+
+def test_frozen_0_5_2_compiler_files_match_release():
+    import hashlib
+    from pathlib import Path
+
+    released = Path(__file__).parents[1] / "src/qlix/dsl/released/v0_5_2"
+    expected = {
+        "compiler.py": "b4c1a4a87411228a92df17163b75cbc58efdaa3b2d7827506cab22511e37ca97",
+        "spec.py": "033a0a4cc06a06601c23c0b78d9969101bfd42e3cea51297a998db02df78bebf",
+        "native_contract.py": "e376c8bb57818f335537560070b784eba7c6604c8948f8b547d9787a892f5161",
+    }
+    for name, digest in expected.items():
+        assert hashlib.sha256((released / name).read_bytes()).hexdigest() == digest
+
+
+def test_0_5_2_baseline_replay_refuses_widened_ownership():
+    import json
+    from pathlib import Path
+
+    from qlix.dsl.planner import PlanningError, _resolve_baseline, _target_index
+
+    baseline = json.loads((Path(__file__).parent / "fixtures/baseline-0.5.2-kpi.json").read_text())
+    baseline["observedProperties"]["bi_as_code_pilot__sheet__pilot__obj__total"]["forged"] = True
+    spec = parse_spec(baseline["spec"])
+    with pytest.raises(PlanningError):
+        _resolve_baseline(baseline, baseline["appId"], spec, _target_index(compile_spec(spec)))
+
+
+def test_hidden_unmanaged_child_is_a_plan_conflict_until_apply_supports_it():
+    previous_spec = parse_spec(_sheet_spec())
+    baseline = _adopted_baseline(previous_spec)
+    spec = parse_spec(
+        _sheet_spec(unmanaged=((FILTER, "filterpane"), (PIVOT, "pivot-table"), ("hidden1", "text")))
+    )
+    snapshot = _snapshot_for(_live_sheet_state())
+    snapshot["sheets"][0]["children"] = [
+        {
+            "id": "hidden1",
+            "properties": {"qInfo": {"qId": "hidden1", "qType": "text"}},
+            "children": [],
+        }
+    ]
+    plan = plan_frontend(spec, snapshot, app_id=LIVE_APP, baseline=baseline)
+    sheet = next(item for item in plan["entities"] if item["kind"] == "sheet")
+    assert sheet["action"] == "conflict"
+    assert sheet["hiddenChildren"] == ["hidden1"]
+
+
+def test_0_5_2_reordered_spec_does_not_silently_change_owned_cells():
+    import json
+    from pathlib import Path
+
+    from qlix.dsl.planner import PlanningError, _resolve_baseline, _target_index
+
+    baseline = json.loads(
+        (Path(__file__).parent / "fixtures/baseline-0.5.2-table.json").read_text()
+    )
+    # The released compiler preserved object declaration order in sheet cells.
+    objects = baseline["spec"]["sheets"]["pilot"]["objects"]
+    baseline["spec"]["sheets"]["pilot"]["objects"] = dict(reversed(list(objects.items())))
+    spec = parse_spec(baseline["spec"])
+    with pytest.raises(PlanningError):
+        _resolve_baseline(baseline, baseline["appId"], spec, _target_index(compile_spec(spec)))
+
+
+def test_0_5_2_reordered_desired_objects_refused_before_planning():
+    import json
+    from pathlib import Path
+
+    from qlix.dsl.planner import PlanningError, _resolve_baseline, _target_index
+
+    baseline = json.loads(
+        (Path(__file__).parent / "fixtures/baseline-0.5.2-table.json").read_text()
+    )
+    data = json.loads(json.dumps(baseline["spec"]))
+    objects = data["sheets"]["pilot"]["objects"]
+    data["sheets"]["pilot"]["objects"] = dict(reversed(list(objects.items())))
+    spec = parse_spec(data)
+    with pytest.raises(PlanningError, match="edits are not yet supported"):
+        _resolve_baseline(baseline, baseline["appId"], spec, _target_index(compile_spec(spec)))

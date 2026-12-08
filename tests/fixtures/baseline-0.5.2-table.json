@@ -1,0 +1,552 @@
+{
+  "schemaVersion": 1,
+  "appId": "00000000-0000-0000-0000-000000000001",
+  "spec": {
+    "version": "1",
+    "app": "native_contract",
+    "dimensions": {
+      "step": {
+        "field": "SmokeStep",
+        "expression": null,
+        "drill_down": null,
+        "cyclic": null,
+        "label": "Step",
+        "label_expression": null,
+        "semantic_role": null,
+        "sort": "expression",
+        "sort_direction": "asc",
+        "field_dependencies": null,
+        "variable_dependencies": null
+      }
+    },
+    "selection_policy": null,
+    "measures": {
+      "total": {
+        "expression": "Sum(SmokeValue)",
+        "label": "Synthetic total",
+        "label_expression": null,
+        "format": "integer",
+        "unit": null,
+        "grain": null,
+        "period_scope": "annual",
+        "field_dependencies": [
+          "SmokeValue"
+        ],
+        "variable_dependencies": null
+      }
+    },
+    "sheets": {
+      "pilot": {
+        "title": "Native property contract pilot",
+        "title_expression": null,
+        "description_expression": null,
+        "show_condition": null,
+        "field_dependencies": null,
+        "description": null,
+        "rank": null,
+        "order": null,
+        "grid": [
+          24,
+          12
+        ],
+        "objects": {
+          "total": {
+            "type": "kpi",
+            "title": "Fixture total",
+            "title_expression": null,
+            "subtitle": null,
+            "subtitle_expression": null,
+            "footnote": null,
+            "footnote_expression": null,
+            "dimension": null,
+            "dimensions": null,
+            "row_dimensions": null,
+            "column_dimensions": null,
+            "measure": "total",
+            "measures": null,
+            "series": null,
+            "calculation_condition": null,
+            "show_condition": null,
+            "legend": null,
+            "thresholds": null,
+            "kpi_text_align": null,
+            "kpi_font_size": null,
+            "kpi_show_measure_title": null,
+            "kpi_background": null,
+            "kpi_link_sheet": null,
+            "kpi_link_new_tab": null,
+            "markdown": null,
+            "navigation": null,
+            "color": null,
+            "pie_as_donut": null,
+            "pie_label_mode": null,
+            "gauge_type": null,
+            "gauge_angle": null,
+            "gauge_min": null,
+            "gauge_max": null,
+            "gauge_min_expression": null,
+            "gauge_max_expression": null,
+            "gauge_orientation": null,
+            "gauge_show_details": null,
+            "gauge_value_mode": null,
+            "gauge_max_segments": null,
+            "tooltip": null,
+            "show_titles": null,
+            "dimension_axis_display": null,
+            "measure_axis_display": null,
+            "secondary_axis_display": null,
+            "secondary_axis_min": null,
+            "secondary_axis_max": null,
+            "line_grid_spacing": null,
+            "grid_spacing": null,
+            "scatter_labels": null,
+            "line_series_styles": null,
+            "chart_show_details": null,
+            "line_show_points": null,
+            "line_show_labels": null,
+            "line_stacked_area": null,
+            "line_separate_stacking": null,
+            "line_prefer_continuous_axis": null,
+            "bar_show_total_labels": null,
+            "bar_show_segment_labels": null,
+            "enable_condition": null,
+            "tabs": null,
+            "default_tab": null,
+            "layout_items": null,
+            "container_borders": null,
+            "container_show_tabs": null,
+            "container_use_dropdown": null,
+            "container_use_scroll_buttons": null,
+            "container_show_icons": null,
+            "container_show_details": null,
+            "container_disable_nav_menu": null,
+            "reference_lines": null,
+            "dimension_reference_lines": null,
+            "grouping": null,
+            "show_labels": false,
+            "sort_by_measure": null,
+            "line_style": null,
+            "null_mode": null,
+            "period_role": null,
+            "period_dimension": null,
+            "show_totals": null,
+            "table_pagination": null,
+            "table_horizontal_scroll": null,
+            "table_lock_first_column": null,
+            "table_lock_first_column_touch": null,
+            "table_wrap_headers": null,
+            "table_wrap_cells": null,
+            "show_all_values": false,
+            "suppress_zero_values": false,
+            "search_enabled": null,
+            "wildcard_search": null,
+            "listbox_options": null,
+            "sort_by": null,
+            "sort_direction": "desc",
+            "sort_keys": null,
+            "top_n": null,
+            "column_order": null,
+            "show_others": false,
+            "others_label": null,
+            "others_label_expression": null,
+            "suppress_missing": null,
+            "x_axis_label": null,
+            "y_axis_label": null,
+            "y_axis_min": null,
+            "y_axis_max": null,
+            "orientation": null,
+            "cell_background_expression": null,
+            "columns": null,
+            "variable_name": null,
+            "input_mode": null,
+            "min_value": null,
+            "max_value": null,
+            "step": null,
+            "options": null,
+            "button_label": null,
+            "button_actions": null,
+            "pivot": null,
+            "show_conditions": null,
+            "field_dependencies": null,
+            "variable_dependencies": null,
+            "position": [
+              0,
+              0,
+              12,
+              4
+            ]
+          },
+          "rows": {
+            "type": "straight_table",
+            "title": "Fixture rows",
+            "title_expression": null,
+            "subtitle": null,
+            "subtitle_expression": null,
+            "footnote": null,
+            "footnote_expression": null,
+            "dimension": "step",
+            "dimensions": null,
+            "row_dimensions": null,
+            "column_dimensions": null,
+            "measure": "total",
+            "measures": null,
+            "series": null,
+            "calculation_condition": null,
+            "show_condition": null,
+            "legend": null,
+            "thresholds": null,
+            "kpi_text_align": null,
+            "kpi_font_size": null,
+            "kpi_show_measure_title": null,
+            "kpi_background": null,
+            "kpi_link_sheet": null,
+            "kpi_link_new_tab": null,
+            "markdown": null,
+            "navigation": null,
+            "color": null,
+            "pie_as_donut": null,
+            "pie_label_mode": null,
+            "gauge_type": null,
+            "gauge_angle": null,
+            "gauge_min": null,
+            "gauge_max": null,
+            "gauge_min_expression": null,
+            "gauge_max_expression": null,
+            "gauge_orientation": null,
+            "gauge_show_details": null,
+            "gauge_value_mode": null,
+            "gauge_max_segments": null,
+            "tooltip": null,
+            "show_titles": null,
+            "dimension_axis_display": null,
+            "measure_axis_display": null,
+            "secondary_axis_display": null,
+            "secondary_axis_min": null,
+            "secondary_axis_max": null,
+            "line_grid_spacing": null,
+            "grid_spacing": null,
+            "scatter_labels": null,
+            "line_series_styles": null,
+            "chart_show_details": null,
+            "line_show_points": null,
+            "line_show_labels": null,
+            "line_stacked_area": null,
+            "line_separate_stacking": null,
+            "line_prefer_continuous_axis": null,
+            "bar_show_total_labels": null,
+            "bar_show_segment_labels": null,
+            "enable_condition": null,
+            "tabs": null,
+            "default_tab": null,
+            "layout_items": null,
+            "container_borders": null,
+            "container_show_tabs": null,
+            "container_use_dropdown": null,
+            "container_use_scroll_buttons": null,
+            "container_show_icons": null,
+            "container_show_details": null,
+            "container_disable_nav_menu": null,
+            "reference_lines": null,
+            "dimension_reference_lines": null,
+            "grouping": null,
+            "show_labels": false,
+            "sort_by_measure": null,
+            "line_style": null,
+            "null_mode": null,
+            "period_role": null,
+            "period_dimension": null,
+            "show_totals": null,
+            "table_pagination": null,
+            "table_horizontal_scroll": null,
+            "table_lock_first_column": null,
+            "table_lock_first_column_touch": null,
+            "table_wrap_headers": null,
+            "table_wrap_cells": null,
+            "show_all_values": false,
+            "suppress_zero_values": false,
+            "search_enabled": null,
+            "wildcard_search": null,
+            "listbox_options": null,
+            "sort_by": null,
+            "sort_direction": "desc",
+            "sort_keys": null,
+            "top_n": null,
+            "column_order": null,
+            "show_others": false,
+            "others_label": null,
+            "others_label_expression": null,
+            "suppress_missing": null,
+            "x_axis_label": null,
+            "y_axis_label": null,
+            "y_axis_min": null,
+            "y_axis_max": null,
+            "orientation": null,
+            "cell_background_expression": null,
+            "columns": null,
+            "variable_name": null,
+            "input_mode": null,
+            "min_value": null,
+            "max_value": null,
+            "step": null,
+            "options": null,
+            "button_label": null,
+            "button_actions": null,
+            "pivot": null,
+            "show_conditions": null,
+            "field_dependencies": null,
+            "variable_dependencies": null,
+            "position": [
+              0,
+              4,
+              24,
+              8
+            ]
+          }
+        },
+        "variable_dependencies": null,
+        "scope_object": null
+      }
+    }
+  },
+  "observedProperties": {
+    "native_contract__dim__step": {
+      "qInfo": {
+        "qId": "native_contract__dim__step",
+        "qType": "dimension"
+      },
+      "qDim": {
+        "qGrouping": "N",
+        "qFieldDefs": [
+          "SmokeStep"
+        ],
+        "qFieldLabels": [
+          "Step"
+        ]
+      },
+      "qMetaDef": {
+        "title": "Step",
+        "description": "native_contract__dim__step",
+        "tags": []
+      }
+    },
+    "native_contract__meas__total": {
+      "qInfo": {
+        "qId": "native_contract__meas__total",
+        "qType": "measure"
+      },
+      "qMeasure": {
+        "qLabel": "Synthetic total",
+        "qDef": "Sum(SmokeValue)",
+        "qGrouping": "N",
+        "qExpressions": [],
+        "qActiveExpression": 0,
+        "qNumFormat": {
+          "qType": "F",
+          "qnDec": 0,
+          "qUseThou": 0,
+          "qFmt": "# ##0",
+          "qDec": ",",
+          "qThou": " "
+        }
+      },
+      "qMetaDef": {
+        "title": "Synthetic total",
+        "description": "native_contract__meas__total",
+        "tags": []
+      }
+    },
+    "native_contract__sheet__pilot": {
+      "qInfo": {
+        "qId": "native_contract__sheet__pilot",
+        "qType": "sheet"
+      },
+      "qMetaDef": {
+        "title": "Native property contract pilot",
+        "description": ""
+      },
+      "columns": 24,
+      "rows": 12,
+      "cells": [
+        {
+          "name": "native_contract__sheet__pilot__obj__total",
+          "type": "kpi",
+          "col": 0,
+          "row": 0,
+          "colspan": 12,
+          "rowspan": 4,
+          "bounds": {
+            "x": 0.0,
+            "y": 0.0,
+            "width": 50.0,
+            "height": 33.33333333333333
+          }
+        },
+        {
+          "name": "native_contract__sheet__pilot__obj__rows",
+          "type": "sn-table",
+          "col": 0,
+          "row": 4,
+          "colspan": 24,
+          "rowspan": 8,
+          "bounds": {
+            "x": 0.0,
+            "y": 33.33333333333333,
+            "width": 100.0,
+            "height": 66.66666666666666
+          }
+        }
+      ],
+      "qChildListDef": {
+        "qData": {
+          "title": "/title"
+        }
+      }
+    },
+    "native_contract__sheet__pilot__obj__total": {
+      "qInfo": {
+        "qId": "native_contract__sheet__pilot__obj__total",
+        "qType": "kpi"
+      },
+      "qMetaDef": {},
+      "showTitles": true,
+      "title": "Fixture total",
+      "subtitle": "",
+      "footnote": "",
+      "visualization": "kpi",
+      "version": "2.0.9",
+      "showMeasureTitle": true,
+      "showSecondMeasureTitle": true,
+      "textAlign": "center",
+      "layoutBehavior": "relative",
+      "fontSize": "M",
+      "components": [],
+      "qHyperCubeDef": {
+        "qDimensions": [],
+        "qMeasures": [
+          {
+            "qLibraryId": "native_contract__meas__total",
+            "qDef": {
+              "qLabel": "Synthetic total",
+              "qDef": "Sum(SmokeValue)",
+              "qGrouping": "N",
+              "autoSort": true,
+              "cId": "f2d2a42",
+              "numFormatFromTemplate": true,
+              "quarantine": {
+                "qNumFormat": {
+                  "qType": "F",
+                  "qnDec": 0,
+                  "qUseThou": 0,
+                  "qFmt": "# ##0",
+                  "qDec": ",",
+                  "qThou": " "
+                },
+                "isCustomFormatted": true
+              }
+            },
+            "qSortBy": {
+              "qSortByNumeric": -1,
+              "qSortByLoadOrder": 1,
+              "qExpression": {}
+            }
+          }
+        ],
+        "qInitialDataFetch": [
+          {
+            "qTop": 0,
+            "qLeft": 0,
+            "qHeight": 10,
+            "qWidth": 2
+          }
+        ]
+      }
+    },
+    "native_contract__sheet__pilot__obj__rows": {
+      "qInfo": {
+        "qId": "native_contract__sheet__pilot__obj__rows",
+        "qType": "sn-table"
+      },
+      "qMetaDef": {},
+      "showTitles": true,
+      "title": "Fixture rows",
+      "subtitle": "",
+      "footnote": "",
+      "visualization": "sn-table",
+      "totals": {
+        "show": true,
+        "position": "noTotals",
+        "label": "Total"
+      },
+      "qHyperCubeDef": {
+        "qDimensions": [
+          {
+            "qLibraryId": "native_contract__dim__step",
+            "qDef": {
+              "qGrouping": "N",
+              "qFieldDefs": [
+                "SmokeStep"
+              ],
+              "qFieldLabels": [
+                "Step"
+              ],
+              "qSortCriterias": [
+                {
+                  "qSortByNumeric": 1,
+                  "qSortByAscii": 1,
+                  "qSortByLoadOrder": 1,
+                  "qExpression": {}
+                }
+              ],
+              "qNumberPresentations": [],
+              "qActiveField": 0,
+              "autoSort": true,
+              "cId": "d4245ef",
+              "othersLabel": "Autres"
+            }
+          }
+        ],
+        "qMeasures": [
+          {
+            "qLibraryId": "native_contract__meas__total",
+            "qDef": {
+              "qLabel": "Synthetic total",
+              "qDef": "Sum(SmokeValue)",
+              "qGrouping": "N",
+              "autoSort": true,
+              "cId": "7c4a3ac",
+              "numFormatFromTemplate": true
+            },
+            "qSortBy": {
+              "qSortByNumeric": -1,
+              "qSortByLoadOrder": 1,
+              "qExpression": {}
+            }
+          }
+        ],
+        "qInterColumnSortOrder": [
+          0,
+          1
+        ],
+        "qColumnOrder": [
+          0,
+          1
+        ],
+        "qSuppressMissing": true,
+        "qInitialDataFetch": [
+          {
+            "qTop": 0,
+            "qLeft": 0,
+            "qHeight": 100,
+            "qWidth": 2
+          }
+        ]
+      },
+      "version": "6.71.0",
+      "components": [
+        {
+          "key": "theme"
+        }
+      ]
+    }
+  }
+}

@@ -14,6 +14,7 @@ from .compiler import compile_spec
 from .planner import (
     PlanningError,
     _cell_type_matches,
+    _resolve_baseline,
     _snapshot_index,
     _target_index,
     canonical_json,
@@ -916,6 +917,17 @@ async def apply_frontend(
     if computed["status"] != "reviewable" or doc.app_id != app_id:
         raise ApplyError("Apply requires a conflict-free plan and the bound app.")
     require_live_supported(spec)
+    legacy_baseline = False
+    if baseline is not None and "observedProperties" in baseline:
+        try:
+            ownership_baseline(parse_spec(baseline["spec"]), app_id, baseline["observedProperties"])
+        except PlanningError:
+            # plan_frontend already validated the released compiler evidence.
+            legacy_baseline = True
+    if legacy_baseline and any(e["action"] != "noop" for e in computed["entities"]):
+        raise ApplyError(
+            "Historical baselines support no-op verification only; no write attempted."
+        )
     try:
         state = await capture_live(doc)
     except ApplyError as exc:
@@ -976,6 +988,8 @@ async def apply_frontend(
                 doc, entity, final_sheet, state, indexed, record, checkpoint
             )
         declared = _target_index(compile_spec(spec))
+        if legacy_baseline:
+            _resolve_baseline(baseline, app_id, spec, declared)
         await _require_final_target(doc, state, declared, entities, spec)
         record["status"] = "pending-save"
         record["saveAttempted"] = bool(record["attempts"])
@@ -999,7 +1013,11 @@ async def apply_frontend(
         record.update(
             status="verified",
             post=copy.deepcopy(post),
-            baseline=ownership_baseline(spec, app_id, {key: live[key] for key in declared}),
+            baseline=(
+                copy.deepcopy(baseline)
+                if legacy_baseline
+                else ownership_baseline(spec, app_id, {key: live[key] for key in declared})
+            ),
         )
         checkpoint(copy.deepcopy(record))
         return record
