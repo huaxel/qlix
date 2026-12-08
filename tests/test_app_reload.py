@@ -21,6 +21,7 @@ SCRIPT = "LET x = 1;"
         (None, "verified", ["reload", "save"], None),
         ("drift", None, [], app_reload.ReloadCheckError),
         ("reload_lost", "reload_attempted", ["reload"], ReloadUncertainError),
+        ("unknown_diagnostics", "reload_attempted", ["reload"], ReloadUncertainError),
         ("missing_field", "reload_acknowledged", ["reload"], app_reload.ReloadCheckError),
         ("no_timestamp", "reload_acknowledged", ["reload"], app_reload.ReloadCheckError),
         ("save_lost", "save_attempted", ["reload", "save"], OSError),
@@ -75,12 +76,25 @@ async def test_guarded_reload_phases(
             handle=7, get_app_layout=layout, get_tables_and_keys=tables, field_exists=field_exists
         )
 
+    async def rpc(handle, method, params, timeout_ms):
+        nonlocal timestamp
+        assert fault == "unknown_diagnostics"
+        if method == "ConfigureReload":
+            return {}
+        if method == "DoReloadEx":
+            assert json.loads(journal.read_text())["stage"] == "reload_attempted"
+            calls.append("reload")
+            timestamp = "after"
+            return {"qResult": {"qSuccess": True, "qFailureData": {"otherDiagnostic": "private"}}}
+        assert method == "GetProgress" and handle == -1 and params == [0]
+        return {"qProgressData": {"qFinished": True, "qErrorData": []}}
+
     @asynccontextmanager
     async def session(selected, operation):
         nonlocal opens
         assert selected is target and operation == "reload"
         opens += 1
-        yield SimpleNamespace(open_doc=open_doc)
+        yield SimpleNamespace(open_doc=open_doc, rpc=rpc)
 
     async def reload(session, handle):
         nonlocal timestamp
@@ -101,7 +115,8 @@ async def test_guarded_reload_phases(
 
     monkeypatch.setattr(app_reload, "open_direct_session", session)
     monkeypatch.setattr(app_reload, "get_script", get_script)
-    monkeypatch.setattr(app_reload, "reload_open_document", reload)
+    if fault != "unknown_diagnostics":
+        monkeypatch.setattr(app_reload, "reload_open_document", reload)
     monkeypatch.setattr(app_reload, "save_script", save)
     if error is None:
         report = await app_reload._execute(
