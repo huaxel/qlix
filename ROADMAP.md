@@ -1,6 +1,6 @@
 # qlix roadmap
 
-## Unreleased: a remembered app for a PEM default
+## Unreleased (0.5.3 candidate)
 
 `qlix use APP_UUID --profile work`, or `qlix use APP_UUID` under a saved PEM
 default, stores the app beside the saved connection, so `qlix sheets` and
@@ -10,6 +10,11 @@ read. Browser SSO keeps remembering an app per context inside the broker, and
 `--context` is refused for a PEM profile instead of being ignored.
 `qlix setup --show` reports the saved app; `qlix setup --clear` removes it with
 the saved default.
+
+The rest of what is unreleased since 0.5.2 — `qlix setup` from a Hub URL,
+`--progress` stage messages, the `app plan --explain` update causes,
+`app scaffold --adopt`, and reload diagnostics that now report uncertainty — is
+listed under [Unreleased in the backlog](BACKLOG.md#unreleased).
 
 ## 0.5.2: one transport decision everywhere (released)
 
@@ -87,7 +92,7 @@ types. Both decisions and their open questions are in
 | Milestone | Outcome | Acceptance |
 | --- | --- | --- |
 | QLX-12 Library references (implemented offline) | A spec entry names an existing master by `library_id` plus a declared mirror of its definition; referencing objects compile with that ID and the master is never written. | Done: compile omits the master and emits the declared ID, a drifted or missing mirror is a plan conflict in `referenceConflicts`, and the baseline lists references separately with tampering refused. Remaining: per-object property reconciliation and a live rehearsal. |
-| QLX-14 Scaffold adoption mode (partially delivered) | Extend `app scaffold` (branch `review/040-onboarding-followup`) with `--adopt`: pin live IDs, reference existing library items with mirrors, inline non-library members, declare unsupported objects unmanaged. | Delivered in this branch as `app scaffold-sheet` (pins sheet IDs, declares cells unmanaged; Koios 42/42 sheets adopt read-only with a no-op plan). Remaining: object-level conversion with pinned IDs, `library_id` mirrors and inline members, reconciled with `app scaffold`. [Plan](docs/scaffold-reconciliation.md). |
+| QLX-14 Scaffold adoption mode (delivered offline) | Extend `app scaffold` with `--adopt`: pin live IDs, reference existing library items with mirrors, inline non-library members, declare unsupported objects unmanaged. | Delivered as `app scaffold --adopt`, sharing the object converter with `app scaffold-sheet --declare`; `app scaffold-sheet` remains the per-sheet route (Koios 42/42 sheets adopt read-only with a no-op plan). `--adopt` has offline evidence only: no live adopt run. [Plan](docs/scaffold-reconciliation.md). |
 | QLX-13 Unmanaged declarations (implemented) | A sheet declares objects it does not manage, by ID and type, without expressing their properties. | Done: compile emits nothing, adopt preserves live cells in live order and requires every declaration to exist, a nested child follows its parent, and an undeclared live child still conflicts. Live read-only evidence on sheet `nhFXTP`: adopt `adoptable`, plan `no_changes_observed`. Remaining: write rehearsal, export-generated entries. |
 
 Neither implies arbitrary JSON-to-DSL conversion, and extension objects stay
