@@ -28,6 +28,7 @@ SPEC = Path(__file__).resolve().parents[1] / "examples/bi-as-code.yaml"
 def _deployed() -> tuple[FakeDocument, dict]:
     """A fake app whose pilot objects were created outside this checkout."""
     doc = FakeDocument()
+    doc.normalize = False
     doc.props["other-sheet"] = {
         "qInfo": {"qId": "other-sheet", "qType": "sheet"},
         "qMetaDef": {"title": "Outside the pilot"},
@@ -54,6 +55,22 @@ def test_matching_objects_adopt_to_the_deploy_time_baseline():
     adopted = ownership_baseline(spec, APP, matched)
     assert canonical_json(adopted) == canonical_json(deployed)
     assert "other-sheet" not in matched  # Undeclared objects stay unmanaged.
+
+
+def test_adoption_marks_objects_with_engine_added_array_fields_as_different():
+    doc, _ = _deployed()
+    edited = asyncio.run(capture_live(doc))
+    object_id = next(
+        object_id
+        for object_id, properties in edited["objects"].items()
+        if (cube := properties.get("qHyperCubeDef"))
+        and cube.get("qMeasures")
+        and isinstance(cube["qMeasures"][0], dict)
+    )
+    edited["objects"][object_id]["qHyperCubeDef"]["qMeasures"][0]["engineDefault"] = {"auto": True}
+    rows, matched = compare(parse_spec(SPEC), edited, APP)
+    assert {row["id"]: row["status"] for row in rows}[object_id] == "differs"
+    assert object_id not in matched
 
 
 def test_adopted_baseline_turns_conflicts_into_reviewed_updates():

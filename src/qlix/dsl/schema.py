@@ -649,8 +649,9 @@ def frontend_json_schema() -> dict[str, Any]:
                 defs[definition]["properties"][scope]["description"] = variable_dependency_note
 
     object_schema["properties"]["sort_keys"]["description"] = (
-        "Ordered table sort priority list (1-10 keys, each column at most once). "
-        "Mutually exclusive with 'sort_by' and 'sort_by_measure'."
+        "Ordered table sort priority list (1-100 keys, each column at most once). "
+        "Dimension keys may override their sort mode. Mutually exclusive with 'sort_by' "
+        "and 'sort_by_measure'."
     )
     object_schema["properties"]["column_order"]["description"] = (
         "Table display order: these column keys first, in this order, then the remaining "

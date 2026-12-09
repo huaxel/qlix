@@ -13,7 +13,43 @@ SPEC = Path(__file__).resolve().parents[1] / "examples/synthetic-smoke.yaml"
 
 def test_schema_and_deterministic_compile(capsys):
     assert main(["dsl", "schema"]) == 0
-    Draft202012Validator.check_schema(json.loads(capsys.readouterr().out))
+    schema = json.loads(capsys.readouterr().out)
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema)
+
+    def filter_spec(options):
+        return {
+            "version": 1,
+            "app": "lb",
+            "dimensions": {"region": {"field": "Region", "label": "Region"}},
+            "measures": {},
+            "sheets": {
+                "main": {
+                    "title": "Main",
+                    "grid": [24, 12],
+                    "objects": {
+                        "f": {
+                            "type": "filter",
+                            "dimensions": ["region"],
+                            "listbox_options": {"region": options},
+                            "position": [0, 0, 12, 4],
+                        }
+                    },
+                }
+            },
+        }
+
+    for options in (
+        {"title": "Region"},
+        {"title_expression": "=$(vTitle)"},
+        {"label_expression": "=$(vLabel)"},
+    ):
+        validator.validate(filter_spec(options))
+    assert list(validator.iter_errors(filter_spec({"label_expression": ""})))
+    assert list(
+        validator.iter_errors(filter_spec({"title": "Region", "title_expression": "=$(vTitle)"}))
+    )
+
     args = ["dsl", "compile", str(SPEC)]
     assert main(args) == 0
     first = capsys.readouterr().out
@@ -310,6 +346,18 @@ def test_listbox_compiles_as_a_root_sheet_object():
     assert "children" not in child
 
 
+def test_standalone_library_listbox_does_not_inherit_master_fields():
+    from qlix.dsl.compiler import compile_spec
+    from qlix.dsl.spec import parse_spec
+
+    spec = _listbox_spec()
+    spec["dimensions"]["region"]["library_id"] = "AwFdxy"
+    compiled = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"]
+    qdef = compiled["qListObjectDef"]["qDef"]
+    assert qdef["qFieldDefs"] == []
+    assert qdef["qFieldLabels"] == []
+
+
 def test_listbox_carries_search_and_listbox_options():
     from qlix.dsl.compiler import compile_spec
     from qlix.dsl.spec import parse_spec
@@ -324,6 +372,42 @@ def test_listbox_carries_search_and_listbox_options():
     definition = child["qListObjectDef"]
     assert definition["frequencyEnabled"] is True
     assert definition["qFrequencyMode"] == "V"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"field_labels": ["Visible region"]},
+        {"sort_criterion": {"mode": "numeric"}},
+        {"show_details": True},
+        {"show_details_expression": False},
+    ],
+)
+def test_standalone_listbox_refuses_filter_child_only_overrides(options):
+    from qlix.dsl.spec import ValidationError, parse_spec
+
+    with pytest.raises(ValidationError, match="only on filter children"):
+        parse_spec(_listbox_spec(listbox_options={"region": options}))
+
+
+def test_filter_child_omit_field_labels_is_true_only():
+    from qlix.dsl.spec import ValidationError, parse_spec
+
+    spec = _listbox_spec(
+        listbox_options={"region": {"omit_field_labels": False, "title": "Region"}}
+    )
+    spec["sheets"]["main"]["objects"]["lb"]["type"] = "filter"
+    with pytest.raises(ValidationError):
+        parse_spec(spec)
+
+
+def test_listbox_field_labels_must_match_dimension_field_count():
+    from qlix.dsl.spec import ValidationError, parse_spec
+
+    spec = _listbox_spec(listbox_options={"region": {"field_labels": ["one", "two"]}})
+    spec["sheets"]["main"]["objects"]["lb"]["type"] = "filter"
+    with pytest.raises(ValidationError, match="must match its field count"):
+        parse_spec(spec)
 
 
 def test_listbox_rejects_extra_dimensions_and_measures():

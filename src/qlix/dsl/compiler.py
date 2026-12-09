@@ -205,8 +205,8 @@ def _measure_expression(measure: Any, spec: FrontendSpec) -> str:
     return f"If(GetSelectedCount({qlik_field}) > 1, Null(), {expression})"
 
 
-def _dimension_sort_criteria(spec: DimensionSpec) -> list[dict[str, Any]]:
-    """Build qSortCriterias respecting the dimension's declared sort mode.
+def _dimension_sort_criteria(spec: DimensionSpec, mode: str | None = None) -> list[dict[str, Any]]:
+    """Build qSortCriterias respecting the dimension or table's declared sort mode.
 
     Modes map to the first non-zero Qlik sort criterion: ``numeric`` sorts by
     numeric value, ``ascii`` by text, ``frequency`` by value frequency,
@@ -214,10 +214,11 @@ def _dimension_sort_criteria(spec: DimensionSpec) -> list[dict[str, Any]]:
     Qlik's ascending auto-sort (numeric then ascii, both driven by
     ``sort_direction``).
     """
+    sort_mode = spec.sort if mode is None else mode
     direction = 1 if not _is_descending(spec.sort_direction) else -1
     # Criterion keys that Qlik does not use are omitted, which is what the Engine
     # returns on property readback; only the active key and its tie-breaker appear.
-    if spec.sort == "numeric":
+    if sort_mode == "numeric":
         return [
             {
                 "qSortByNumeric": direction,
@@ -225,7 +226,7 @@ def _dimension_sort_criteria(spec: DimensionSpec) -> list[dict[str, Any]]:
                 "qExpression": {},
             }
         ]
-    if spec.sort == "ascii":
+    if sort_mode == "ascii":
         return [
             {
                 "qSortByAscii": direction,
@@ -233,7 +234,7 @@ def _dimension_sort_criteria(spec: DimensionSpec) -> list[dict[str, Any]]:
                 "qExpression": {},
             }
         ]
-    if spec.sort == "frequency":
+    if sort_mode == "frequency":
         return [
             {
                 "qSortByFrequency": direction,
@@ -241,7 +242,7 @@ def _dimension_sort_criteria(spec: DimensionSpec) -> list[dict[str, Any]]:
                 "qExpression": {},
             }
         ]
-    if spec.sort == "load_order":
+    if sort_mode == "load_order":
         return [
             {
                 "qSortByLoadOrder": direction,
@@ -368,7 +369,26 @@ _FIELD_SELECTION_ACTIONS = {
 def _button_action(action: Any) -> dict[str, Any]:
     """Translate one declared button action into the native action block."""
     if isinstance(action, SetVariableActionSpec):
-        return {"actionType": "setVariable", "variable": action.variable, "value": action.value}
+        return {
+            "actionType": "setVariable",
+            "actionLabel": action.action_label,
+            "automation": "",
+            "automationId": "",
+            "automationNotificationDuration": 4,
+            "automationOpenLinkSameWindow": False,
+            "automationPostData": False,
+            "automationShowNotification": False,
+            "automationTriggered": False,
+            "bookmark": "",
+            "cyclicDimensionId": "",
+            "field": "",
+            "indexStepper": 1,
+            "partial": False,
+            "showSystemVariables": action.show_system_variables,
+            "softLock": False,
+            "variable": action.variable,
+            "value": action.value,
+        }
     if isinstance(action, SelectValuesActionSpec):
         return {
             "actionType": "selectValues",
@@ -435,7 +455,6 @@ def _compile_button_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[st
         "subtitle": ctx.subtitle,
         "footnote": ctx.footnote,
         "visualization": "action-button",
-        "version": "2.3.0",
         "useEnabledCondition": obj_spec.enable_condition is not None,
         # Client-managed buttons evaluate numerically; a string "0" stays truthy.
         "enabledCondition": (
@@ -451,6 +470,8 @@ def _compile_button_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[st
         "navigation": _button_navigation(ctx.sheet_ids, obj_spec.navigation),
         "style": {"label": obj_spec.button_label, "showLabel": True},
     }
+    if obj_spec.renderer_version is not None:
+        child_props["version"] = obj_spec.renderer_version
     return child_props
 
 
@@ -1716,7 +1737,11 @@ def _compile_axis_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str,
         return child_props
     child_props.update(
         {
-            "version": "1.39.8",
+            **(
+                {"version": obj_spec.renderer_version}
+                if obj_spec.renderer_version is not None
+                else {}
+            ),
             "color": _chart_color(),
             "nullMode": obj_spec.null_mode or "gap",
             "dataPoint": {
@@ -1750,7 +1775,7 @@ def _compile_axis_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str,
         child_props.pop("measureAxis")
         child_props["dimensionTitle"] = True
         child_props["dataPoint"] = {
-            "auto": False,
+            "auto": False if obj_spec.pie_auto is None else obj_spec.pie_auto,
             "labelMode": obj_spec.pie_label_mode or "share",
         }
         child_props["donut"] = {"showAsDonut": obj_spec.pie_as_donut is True}
@@ -2125,19 +2150,25 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
     sort_directions = {
         column: -1 if _is_descending(direction) else 1 for column, direction in sort_priority
     }
+    sort_modes = obj_spec.resolved_sort_modes()
     dim_objs = []
     for idx, d_key in enumerate(obj_spec.resolved_dimensions()):
         d_spec = ctx.spec_copy.dimensions[d_key]
         d_cid = _cid(f"{ctx.obj_id}:dim:{idx}")
-        # A declared table sort key overrides the direction of the dimension's
-        # active sort criterion, like the native client.
-        dim_criteria = _dimension_sort_criteria(d_spec)
+        # A declared table sort key overrides the dimension's mode and direction,
+        # like the native client; otherwise retain the master dimension's sort.
+        sort_mode = sort_modes.get(d_key, d_spec.sort)
+        dim_criteria = _dimension_sort_criteria(d_spec, sort_mode)
         if d_key in sort_directions:
             obj_direction = sort_directions[d_key]
             for criterion in dim_criteria:
                 for key in ("qSortByNumeric", "qSortByAscii", "qSortByFrequency"):
                     if criterion.get(key, 0) != 0:
                         criterion[key] = obj_direction
+                if sort_mode == "expression" and obj_direction < 0:
+                    criterion["qSortByAscii"] = obj_direction
+                elif sort_mode == "load_order":
+                    criterion["qSortByLoadOrder"] = obj_direction
         dimension_obj: dict[str, Any] = {
             "qLibraryId": ctx.dim_id_map[d_key],
             "qDef": {
@@ -2232,7 +2263,6 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
         "footnote": ctx.footnote,
         "disableNavMenu": False,
         "showDetails": _show_details(obj_spec),
-        "showDetailsExpression": False,
         "visualization": ctx.vis_type,
         **(
             {"usePagination": obj_spec.table_pagination}
@@ -2443,7 +2473,7 @@ def _declared_criterion(criterion: Any) -> dict[str, Any]:
         }
     mode = criterion.mode
     if mode == "load_order":
-        return {"qExpression": {}, "qSortByLoadOrder": 1}
+        return {"qExpression": {}, "qSortByLoadOrder": direction}
     keys = {
         "auto": ("qSortByNumeric", "qSortByAscii"),
         "numeric": ("qSortByNumeric",),
@@ -2455,6 +2485,74 @@ def _declared_criterion(criterion: Any) -> dict[str, Any]:
         criterion_properties[name] = direction
     criterion_properties["qSortByLoadOrder"] = 1
     return criterion_properties
+
+
+def _default_mini_chart_definition(*, table: bool) -> dict[str, Any]:
+    """Return Qlik's saved default mini-chart definition for a cube measure."""
+    other_total: dict[str, Any] = {
+        "qApplyEvenWhenPossiblyWrongResult": True,
+        "qForceBadValueKeeping": True,
+        "qOtherCounted": {},
+        "qOtherLimit": {},
+        "qOtherLimitMode": "OTHER_GT_LIMIT",
+        "qOtherMode": "OTHER_OFF",
+        "qOtherSortMode": "OTHER_SORT_DESCENDING",
+        "qReferencedExpression": {},
+        "qTotalMode": "TOTAL_OFF",
+    }
+    if table:
+        other_total["qSuppressOther"] = True
+    result: dict[str, Any] = {
+        "qAttributeExpressions": [],
+        "qMaxNumberPoints": -1,
+        "qOtherTotalSpec": other_total,
+        "qSortBy": {"qExpression": {}},
+    }
+    if table:
+        result["qNullSuppression"] = True
+    return result
+
+
+def _apply_cube_member_defaults(child_props: dict[str, Any], object_type: str) -> None:
+    """Emit Qlik's saved defaults on every cube dimension and measure entry."""
+    cube = child_props.get("qHyperCubeDef")
+    if not isinstance(cube, dict):
+        return
+    for group in ("qDimensions", "qMeasures"):
+        entries = cube.get(group)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            entry.setdefault("qAttributeDimensions", [])
+            entry.setdefault("qAttributeExpressions", [])
+            entry.setdefault("qCalcCond", {})
+            entry.setdefault("qCalcCondition", {"qCond": {}, "qMsg": {}})
+            if group != "qMeasures":
+                continue
+            entry.setdefault(
+                "qMiniChartDef",
+                _default_mini_chart_definition(table=object_type in TABLE_OBJECT_TYPES),
+            )
+            entry.setdefault("qTrendLines", [])
+            definition = entry.get("qDef")
+            if isinstance(definition, dict):
+                definition.setdefault("qAccumulate", 0)
+                definition.setdefault("qActiveExpression", 0)
+                definition.setdefault("qExpressions", [])
+                definition.setdefault("qTags", [])
+                if object_type == "kpi":
+                    definition.setdefault("measureAxis", {"min": 0, "max": 100})
+                    definition.setdefault(
+                        "conditionalColoring",
+                        {
+                            "paletteSingleColor": {"index": 6},
+                            "segments": {"limits": [], "paletteColors": [{"index": 6}]},
+                            "singleColor": 3,
+                            "useConditionalColoring": False,
+                        },
+                    )
 
 
 def _measure_entry_label(spec: Any) -> dict[str, Any]:
@@ -2513,7 +2611,7 @@ def _listbox_option_properties(
     search_enabled: bool | None,
     wildcard_search: bool | None,
 ) -> dict[str, Any]:
-    """Translate one filter dimension's listbox overrides into Engine properties.
+    """Translate one listbox's display overrides into Engine properties.
 
     The object-level ``search_enabled``/``wildcard_search`` act as defaults that a
     per-dimension override replaces; every other setting exists only per dimension.
@@ -2598,14 +2696,31 @@ def _compile_filter_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[st
         d_spec = ctx.spec_copy.dimensions[d_key]
         child_id = (obj_spec.listbox_ids or {}).get(d_key) or f"{ctx.obj_id}__field__{d_key}"
         d_cid = _cid(f"{child_id}:dim:0")
-        # Listboxes sort selected values first, then apply the
-        # dimension's declared sort mode.
-        listbox_criteria = _dimension_sort_criteria(d_spec)
-        listbox_criteria[0]["qSortByState"] = 1
         options = (obj_spec.listbox_options or {}).get(d_key)
+        # A filter child can carry a sort criterion distinct from its master dimension.
+        listbox_criteria = (
+            [_declared_criterion(options.sort_criterion)]
+            if options is not None and options.sort_criterion is not None
+            else _dimension_sort_criteria(d_spec)
+        )
+        listbox_criteria[0]["qSortByState"] = 1
         listbox_props = {
             "qInfo": {"qId": child_id, "qType": "listbox"},
             "qMetaDef": {},
+            "disableNavMenu": False,
+            "showTitles": True,
+            "showDetails": (
+                options.show_details
+                if options is not None and options.show_details is not None
+                else False
+            ),
+            **(
+                {"showDetailsExpression": options.show_details_expression}
+                if options is not None and options.show_details_expression is not None
+                else {}
+            ),
+            "subtitle": "",
+            "footnote": "",
             "visualization": "listbox",
             # A declared title replaces the dimension label.
             **(
@@ -2620,13 +2735,37 @@ def _compile_filter_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[st
             "qListObjectDef": {
                 "qLibraryId": ctx.dim_id_map[d_key],
                 "qShowAlternatives": True,
-                **_listbox_frequency_properties((obj_spec.listbox_options or {}).get(d_key)),
+                "qExpressions": [],
+                "qFrequencyMode": "N",
+                "qOtherTotalSpec": {},
+                **_listbox_frequency_properties(options),
                 "qDef": {
                     "qGrouping": d_spec.grouping,
-                    "qFieldDefs": d_spec.q_field_defs,
-                    "qFieldLabels": d_spec.q_field_labels,
-                    **_label_expression_property("qLabelExpression", d_spec.label_expression),
+                    # A library-backed child has its own override state. Without one,
+                    # do not invent labels from the referenced master.
+                    "qFieldDefs": (d_spec.q_field_defs if d_spec.library_id is None else []),
+                    **(
+                        {}
+                        if options is not None and options.omit_field_labels
+                        else (
+                            {"qFieldLabels": options.field_labels}
+                            if options is not None and options.field_labels is not None
+                            else (
+                                {"qFieldLabels": d_spec.q_field_labels}
+                                if d_spec.library_id is None
+                                else {"qFieldLabels": []}
+                            )
+                        )
+                    ),
+                    **_label_expression_property(
+                        "qLabelExpression",
+                        options.label_expression
+                        if options is not None and options.label_expression is not None
+                        else (d_spec.label_expression if d_spec.library_id is None else None),
+                    ),
                     "qSortCriterias": listbox_criteria,
+                    "qNumberPresentations": [],
+                    "qActiveField": 0,
                     "autoSort": _auto_sort(obj_spec, d_key),
                     "cId": d_cid,
                 },
@@ -2888,7 +3027,11 @@ def _compiled_measure(
             "qGrouping": "N",
             "qExpressions": [],
             "qActiveExpression": 0,
-            "qNumFormat": num_format,
+            "qNumFormat": (
+                meas_spec.number_format.emit()
+                if meas_spec.number_format is not None
+                else num_format
+            ),
         },
         "qMetaDef": {
             "title": meas_spec.label,
@@ -2951,31 +3094,57 @@ def _drop_empty_library_ids(sheets: list[dict[str, Any]]) -> None:
 def _blank_reference_mirrors(
     sheets: list[dict[str, Any]], dimension_ids: set[str], measure_ids: set[str]
 ) -> None:
-    """Drop mirror-derived definitions from entries that reference an existing item.
+    """Blank mirrored definitions on library-backed cube entries.
 
-    A live referencing entry carries only plumbing in ``qDef``: the library ID supplies
-    the expression or field list. Emitting the declared mirror there would make the
-    object claim a definition it does not own.
+    Filter-pane child listboxes intentionally retain their definition: Qlik may copy
+    master labels into the child, and the export does not always contain that copy.
     """
     if not dimension_ids and not measure_ids:
         return
-    stack: list[Any] = list(sheets)
-    while stack:
-        node = stack.pop()
+    preserved_filter_children: set[str] = set()
+    discover: list[Any] = list(sheets)
+    while discover:
+        node = discover.pop()
         if isinstance(node, dict):
+            properties = node.get("properties") or {}
+            info = properties.get("qInfo") or {}
+            if info.get("qType") == "filterpane":
+                for child in node.get("children", []):
+                    child_info = (child.get("properties") or {}).get("qInfo") or {}
+                    child_id = child_info.get("qId")
+                    if child_info.get("qType") == "listbox" and isinstance(child_id, str):
+                        preserved_filter_children.add(child_id)
+            discover.extend(node.values())
+        elif isinstance(node, list):
+            discover.extend(node)
+
+    stack: list[tuple[Any, bool]] = [(sheets, False)]
+    while stack:
+        node, preserve_child = stack.pop()
+        if isinstance(node, dict):
+            info = node.get("qInfo") or {}
+            preserve_child = preserve_child or info.get("qId") in preserved_filter_children
             reference = node.get("qLibraryId")
-            if isinstance(reference, str) and reference in dimension_ids | measure_ids:
+            if (
+                not preserve_child
+                and isinstance(reference, str)
+                and reference in dimension_ids | measure_ids
+            ):
                 definition = node.get("qDef")
                 if isinstance(definition, dict):
                     if reference in dimension_ids:
                         definition["qFieldDefs"] = []
                         definition["qFieldLabels"] = []
                     else:
-                        definition.pop("qDef", None)
-                    definition.pop("qLabelExpression", None)
-            stack.extend(node.values())
+                        # The library item supplies the expression and label. Qlik also
+                        # serializes a number-format copy on the referencing measure.
+                        for key in ("qDef", "qLabel", "qLabelExpression"):
+                            definition.pop(key, None)
+                    if reference in dimension_ids:
+                        definition.pop("qLabelExpression", None)
+            stack.extend((value, preserve_child) for value in node.values())
         elif isinstance(node, list):
-            stack.extend(node)
+            stack.extend((value, preserve_child) for value in node)
 
 
 def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
@@ -3056,34 +3225,37 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
             obj_id = object_ids[(sheet_key, obj_key)]
 
             # Map chart type to Qlik visualization type
-            vis_type = {
-                "kpi": "kpi",
-                "gauge": "gauge",
-                "line": "linechart",
-                "bar": "barchart",
-                "pie": "piechart",
-                "histogram": "histogram",
-                "distribution": "distributionplot",
-                "boxplot": "boxplot",
-                "waterfall": "waterfallchart",
-                "mekko": "mekkochart",
-                "treemap": "treemap",
-                "bullet": "bulletchart",
-                "combo": "combochart",
-                "table": "table",
-                "straight_table": "sn-table",
-                "pivot": "pivot-table",
-                "filter": "filterpane",
-                "listbox": "listbox",
-                "scatter": "scatterplot",
-                "variable_input": "qlik-variable-input",
-                "date_picker": "qlik-date-picker",
-                "map": "map",
-                "button": "action-button",
-                "text": "text-image",
-                "container": "container",
-                "layout_container": "sn-layout-container",
-            }[obj_spec.type]
+            vis_type = (
+                obj_spec.cell_type
+                or {
+                    "kpi": "kpi",
+                    "gauge": "gauge",
+                    "line": "linechart",
+                    "bar": "barchart",
+                    "pie": "piechart",
+                    "histogram": "histogram",
+                    "distribution": "distributionplot",
+                    "boxplot": "boxplot",
+                    "waterfall": "waterfallchart",
+                    "mekko": "mekkochart",
+                    "treemap": "treemap",
+                    "bullet": "bulletchart",
+                    "combo": "combochart",
+                    "table": "table",
+                    "straight_table": "sn-table",
+                    "pivot": "pivot-table",
+                    "filter": "filterpane",
+                    "listbox": "listbox",
+                    "scatter": "scatterplot",
+                    "variable_input": "qlik-variable-input",
+                    "date_picker": "qlik-date-picker",
+                    "map": "map",
+                    "button": "action-button",
+                    "text": "text-image",
+                    "container": "container",
+                    "layout_container": "sn-layout-container",
+                }[obj_spec.type]
+            )
 
             # A contained chart renders inside its container, not as its own cell, so
             # only a root object needs (and may declare) a sheet position.
@@ -3190,6 +3362,8 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
                 child_props = _compile_layout_container_object(ctx, obj_spec)
             else:
                 raise ValueError(f"Unsupported object type: {obj_spec.type}")
+
+            _apply_cube_member_defaults(child_props, obj_spec.type)
 
             if obj_spec.calculation_condition is not None:
                 condition = obj_spec.calculation_condition
