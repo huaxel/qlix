@@ -4,6 +4,14 @@ The goal is to create or update a native Qlik app from Git-tracked **QVS load sc
 
 The pitch has prior art. [Prior art](docs/prior-art.md) records what Git-driven Qlik deployment already does, which claims would be false, and why ownership beats snapshotting.
 
+## Released in [0.6.0](https://pypi.org/project/qlix/0.6.0/)
+
+- **Offline script lint and Engine function reference.** `qlix ref sync` captures the Engine catalogue without opening an app; `ref import` converts a saved reply and `ref fn` looks up signatures offline. `script lint` checks supported arities and detects text-interpretation functions applied to already-typed QVD fields. Unknown functions are warnings, and lint is not an Engine syntax verdict.
+- **Portable QVD field metadata.** `qlix qvd schema` exports field names and types, not records. Pass that JSON or a local QVD to `script lint --qvd-source`; missing evidence does not establish a field type.
+- **Read-only MCP tools.** `qlix mcp` offers function lookup, offline script lint, QVD schema, and transient syntax checking over stdio. Live syntax checking needs both `--connection` and `--script-root` and sends approved script text to the configured Engine. It does not reload or save.
+- **Guarded disposable reloads.** `qlix script reload-transient` runs an operator-pinned script in a new session app, on the approved route, with an optional result check. It never saves an app, but the reviewed script can still access data connections and write external outputs.
+- **Installation and release checks.** The README now lists the extra needed for each backend. CI and PyPI publication share the same verification and build script.
+
 ## Released in [0.5.3](https://pypi.org/project/qlix/0.5.3/)
 
 - `qlix use APP_UUID --profile work`, or `qlix use APP_UUID` under a saved PEM default, remembers one app beside the saved connection, so bare `qlix sheets` and `qlix fields` read it. An explicit UUID or `--app-name` still wins, and a remembered app never changes the transport: browser SSO keeps its app per context inside the broker, and `--context` is refused for a PEM profile instead of being silently ignored. `qlix setup --show` reports the saved app; `qlix setup --clear` forgets it with the saved default. The private `inventory.json` gains an optional `app` key, and a file without it keeps loading, so an existing setup needs no migration.
