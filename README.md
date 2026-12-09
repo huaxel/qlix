@@ -65,6 +65,21 @@ uv run --extra browser --extra direct qlix --help
 These read the checked-in lock and run this checkout. They do not install a
 published release and do not consume whatever happens to be in `dist/`.
 
+## Start a local project
+
+With a build that includes `qlix init` installed:
+
+```sh
+qlix init sales-demo
+cd sales-demo
+qlix app check
+```
+
+This creates a `Qlikfile.toml`, a load script with inline sample data, and a
+sheet with one KPI. The check verifies the local files, not a live reload or
+render. No sign-in or policy is needed, and no Qlik app or Git repo is created.
+See [`qlix init` in the CLI reference](CLI.md#start-a-local-project).
+
 ## Connect through the proxy with browser SSO
 
 The walkthrough below uses qlix-managed Chromium, which is what `qlix connect`
