@@ -423,6 +423,31 @@ A first-reload attempt consumes a claim beside the creation receipt before the
 Engine call, so a different run directory cannot replay it. Afterward make a
 normal fresh frontend plan; do not reuse the first-reload plan.
 
+## Create missing document variables (direct PEM only)
+
+```sh
+qlix app create-variables Qlikfile.toml --target dev --payload variables.json
+```
+
+The trusted local policy target needs `transport = "direct"`, exactly one app in
+`apps`, the `variable_create` capability, and `variable_create_sha256` set to the
+lowercase SHA-256 of the **exact file bytes** reviewed by the operator. The
+Qlikfile itself cannot grant permission. The payload must identify that same app:
+
+```json
+{
+  "targetAppId": "00000000-0000-0000-0000-000000000001",
+  "variables": [{"name": "vLanguage", "definition": "FR"}]
+}
+```
+
+Supply 1–64 unique names. Definitions are passed as text, not evaluated or
+printed by the CLI. This command never updates an existing variable or reloads
+the app. It checks all names before creation and saves only after verifying all
+requested definitions. If a call fails after creation starts, the operation is
+not a transaction: inspect the app before retrying and coordinate with other
+writers.
+
 ## Catch malformed sheet formulas before planning
 
 `qlix dsl compile SHEETS.yaml --check` rejects empty expressions, mismatched
