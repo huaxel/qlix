@@ -23,7 +23,9 @@ and proxy. If no tab matches or several remain, qlix opens the pasted Hub URL
 in a new tab instead of guessing. Approve Chrome’s attachment prompt and finish
 sign-in in the new tab if needed.
 Setup stops on an attachment error instead of disconnecting an existing broker or
-trying another identity. Cookies and certificate keys stay in the browser.
+trying another identity. A connection for the same server and virtual proxy that is
+not ready also stops setup, naming its state and reason.
+Cookies and certificate keys stay in the browser.
 A new connection is named `default` when that name is free, otherwise after the
 server and virtual proxy; setup never rebinds a connection serving another endpoint.
 

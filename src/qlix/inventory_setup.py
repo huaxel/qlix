@@ -172,6 +172,32 @@ def _connection_name(endpoint: str, rows: list[dict[str, Any]]) -> str:
     raise ValueError("No free connection name; pass --connection or disconnect one.")
 
 
+def _refuse_unless_ready(endpoint: str, matches: list[dict[str, Any]]) -> str:
+    """Return the one ready broker for this endpoint, else name what blocks it.
+
+    A lone broker that failed sign-in is a different problem from several brokers
+    serving one endpoint; reporting both as "unambiguous" hid the state and reason
+    that say how to recover.
+    """
+    if len(matches) > 1:
+        names = ", ".join(sorted(repr(row.get("name")) for row in matches))
+        raise ValueError(
+            f"Several qlix connections serve {endpoint} ({names}); inspect qlix connections, "
+            "disconnect all but the one you want, and retry."
+        )
+    row = matches[0]
+    name = checked_name(row["name"])
+    state = row.get("state") or "unknown"
+    if state == "ready":
+        return name
+    reason = row.get("reason")
+    detail = f" ({reason})" if reason else ""
+    raise ValueError(
+        f"No ready qlix connection for {endpoint}: {name!r} is {state}{detail}. "
+        f"Inspect qlix connections, then qlix disconnect {name} and retry."
+    )
+
+
 def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, str]:
     if backend is not None and backend not in BACKENDS:
         raise ValueError(f"unsupported browser backend: {backend!r}")
@@ -181,11 +207,7 @@ def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, 
     if backend is None:
         matches = [row for row in rows if row.get("url") == endpoint]
         if matches:
-            if len(matches) != 1 or matches[0].get("state") != "ready":
-                raise ValueError(
-                    "No ready qlix connection can be selected unambiguously; inspect qlix connections."
-                )
-            name = checked_name(matches[0]["name"])
+            name = _refuse_unless_ready(endpoint, matches)
             print(f"Reusing ready connection {name!r}.", file=sys.stderr)
             return "broker", name
     browser = target = None

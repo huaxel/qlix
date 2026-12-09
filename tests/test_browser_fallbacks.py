@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 import websockets
+from websockets.exceptions import InvalidHandshake
 
 from qlix import broker, inventory_setup
 from qlix.cli import main
@@ -13,6 +14,7 @@ from qlix.engine.chrome_cdp import (
     CdpPage,
     CdpPageError,
     CdpPageUnavailableError,
+    CdpUnavailableError,
     discover_chrome_cdp_url,
 )
 from qlix.engine.terminal_page import discover_terminal_browser_target, match_qlik_tab_url
@@ -560,3 +562,24 @@ async def test_setup_matches_the_pasted_hub_tab_or_opens_its_own(monkeypatch, ex
     monkeypatch.setattr(page, "_send", send)
     assert await page._select_or_open_target() == (TARGET_A if exact_count == 1 else "NEW")
     assert created == ([] if exact_count == 1 else [{"url": pasted}])
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (TimeoutError("handshake timed out"), "did not finish the DevTools handshake"),
+        (InvalidHandshake("no upgrade"), "refused the DevTools handshake"),
+    ],
+)
+async def test_cdp_attach_failure_says_what_to_do_next(monkeypatch, failure, expected):
+    class FailingConnect:
+        def __new__(cls, *args, **kwargs):
+            raise failure
+
+    monkeypatch.setattr("websockets.asyncio.client.connect", FailingConnect)
+    page = CdpPage("ws://127.0.0.1:9222/devtools/browser/abc", "https://qlik.example.test/azure")
+    with pytest.raises(CdpUnavailableError) as excinfo:
+        await page.connect()
+    message = str(excinfo.value)
+    assert expected in message
+    assert "chrome://inspect/#remote-debugging" in message
