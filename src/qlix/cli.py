@@ -260,6 +260,16 @@ def _parser() -> argparse.ArgumentParser:
         help="set a numeric parser default only in the transient app; repeat as needed",
     )
 
+    transient_reload = script_ops.add_parser(
+        "reload-transient", help="reload an operator-pinned script without saving the app"
+    )
+    transient_reload.add_argument("file", type=Path, help="exact reviewed script")
+    transient_reload.add_argument("--connection", required=True, help="opted-in QA broker name")
+    transient_reload.add_argument("--endpoint", required=True, help="exact approved QA endpoint")
+    transient_reload.add_argument("--anchor-app", type=UUID, required=True, help="route only")
+    transient_reload.add_argument("--sha256", required=True, help="exact startup SHA-256 pin")
+    transient_reload.add_argument("--expect", metavar="EXPR=VALUE", help="optional result check")
+
     ref = commands.add_parser(
         "ref", help="sync and query the Engine's script-function reference (offline lookup)"
     )
@@ -1081,6 +1091,21 @@ def _run(args: argparse.Namespace) -> Any:
     if args.op == "dsl":
         return _dsl(args)
     if args.op == "script":
+        if args.script_op == "reload-transient":
+            from .transient_reload import parse_expectation, require_pinned
+
+            if args.expect is not None:
+                parse_expectation(args.expect)
+
+            return broker.ask(
+                args.connection,
+                op="reload_transient",
+                endpoint=args.endpoint,
+                anchor=str(args.anchor_app),
+                text=require_pinned(_read_broker_input(args.file), args.sha256),
+                expect=args.expect,
+                timeout=150,
+            )
         if args.script_op == "patch":
             from .script_patch import prepare
 

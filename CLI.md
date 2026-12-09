@@ -104,6 +104,7 @@ qlix direct --profile work fields "$APP_ID"
 | `app apply [QLIKFILE] --target NAME --phase PHASE` | Execute one [separately approved phase](README.md#apply-a-combined-plan-one-phase-at-a-time), with an exact review hash and private run directory. |
 | `inspect` (SSO only) | JSON summary pointing to a new directory containing `app.json`, `library.json` and `state.json`, with `inspectionConflicts` counting ownership conflicts that will block app-wide planning |
 | `script lineage FILE` | Offline JSON report of literal tables, inputs, `STORE` outputs, `INCLUDE`s and `SET`/`LET` variables. Exits **2** when an include is missing or cyclic; unresolved variables or `RESIDENT` tables exit **0** unless `--strict`. |
+| `script reload-transient FILE --connection NAME --endpoint URL --anchor-app UUID --sha256 HEX [--expect EXPR=VALUE]` | Reload an operator-pinned script in a disposable QA session app. No save or persistent document open. |
 | `dsl compile` | Compiled JSON by default; `--check` is silent. Since 0.3.4, `--summary` prints a validated inventory and `--output` writes JSON to a new private file. |
 | `dsl plan` / `dsl apply` without `--apply` | JSON plan |
 | Successful live `dsl apply` | Text summary by default; `--json` returns status, app ID, review hash, save result, recovery directory and baseline path. Errors remain on stderr. |
@@ -545,3 +546,25 @@ process that can change or rename files inside the root while the check runs.
 - `dsl validate-fields`, `dsl validate-expressions`, and `script check` can print a JSON report and still exit **1** when validation fails. `dsl ui-run` exits **1** for a failing report.
 - `script lint` exits **2** when a finding is an error, or when only warnings remain and `--strict` is set; otherwise **0**. `--warn-only` downgrades errors and exits **0**. `ref fn` exits **0** whether or not the name is listed: check `found`. `ref sync` refuses to overwrite a file that is not a qlix function reference.
 - A lost reply from a write is not a rollback. Inspect recovery artifacts and live state before retrying. Do not retry session-limit refusals in a loop.
+
+## Disposable pinned reload
+
+With separate operator approval, review the exact UTF-8 QA script and compute
+its lowercase SHA-256. Start a dedicated `qlix connect NAME --url URL` with
+`--transient-reload-anchor UUID --transient-reload-sha256 HEX` and the appropriate
+browser options. Both startup flags are required; script and frontend write grants
+do not enable this command. The anchor is a route only, never opened as a document.
+Do not disconnect or replace an existing broker without approval.
+
+Use `qlix script reload-transient FILE --connection NAME --endpoint URL --anchor-app UUID --sha256 HEX`.
+The client validates the exact script bytes against the supplied digest, and the
+broker independently checks its startup pin, endpoint and anchor before opening
+an isolated Engine socket. It creates a fresh `SessionApp_`, verifies exact script
+readback, and watches the reload finish. Optional `--expect EXPR=VALUE` splits at
+the last `=` and checks the exact string returned by `Evaluate` in that session app.
+Success reports the digest, reload completion, the matched expectation (or null),
+and `persisted: false`. Use a non-sensitive expectation and an approved script:
+**no app save does not mean no side effects**. Qlik scripts can access external
+connections and write outputs. Review those effects before granting the digest.
+Failure exits **1**; verify uncertain results before retrying. `script check`
+remains syntax-only.
