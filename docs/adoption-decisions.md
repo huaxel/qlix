@@ -53,9 +53,10 @@ sheets:
 ```
 
 Semantics: an omitted `id` keeps the derived ID, so existing specifications
-compile byte-identically; a pinned ID must be 3-64 letters or digits, or a UUID;
-`__` is refused because qlix reserves it for derived IDs; a sheet or object ID
-declared twice is refused. Pinned IDs flow through sheet cells, container
+compile byte-identically. Existing IDs can include hyphens and underscores,
+including the separators in qlix-derived IDs. IDs must be 3–512 ASCII characters
+and cannot begin with a hyphen or `__`. An ID collision between pinned, derived,
+referenced, or unmanaged objects is refused. Pinned IDs flow through sheet cells, container
 nesting, navigation targets, sheet links, and a container's default tab.
 
 This is what makes adoption possible at all: without it, `app adopt` compares
