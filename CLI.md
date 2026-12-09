@@ -405,6 +405,112 @@ A first-reload attempt consumes a claim beside the creation receipt before the
 Engine call, so a different run directory cannot replay it. Afterward make a
 normal fresh frontend plan; do not reuse the first-reload plan.
 
+## Check a load script against the installed Engine
+
+`qlix ref sync` records what the connected Engine reports for its own script
+functions, so later checks work offline:
+
+```sh
+qlix ref sync --connection work -o qlix-functions.json
+qlix ref fn 'Num#'
+qlix ref fn Abs          # not listed: suggests fAbs
+qlix script lint load.qvs --ref qlix-functions.json
+```
+
+`ref sync` calls the Global `EngineVersion` and `GetFunctions` methods, opens no
+app, and writes a deterministic JSON file recording the engine version, the sync
+date, and each function's name, group and signature. Commit the file if the
+project wants the check reproducible. `ref fn` and `script lint` read it without
+a connection: `--ref`, else `$QLIX_FUNCTIONS`, else `qlix-functions.json` in the
+working directory.
+
+If another machine has already captured the native `GetFunctions` response,
+import the full successful JSON-RPC response or its `result` object offline:
+
+```sh
+qlix ref import get-functions.json --engine-version VERSION --output qlix-functions.json
+```
+
+Supply the version from the same Engine capture. The resulting reference
+records the capture SHA-256 but not the raw response or endpoint. The version
+is operator-supplied, not verified by qlix; the import timestamp is not the
+capture time. Only function names, groups and signatures are imported.
+
+`script lint` reports three things:
+
+- a function the reference does not list (warning, with the nearest name). The
+  Engine catalogue omits some script-only functions (`QvdCreateTime` and the
+  other QVD metadata functions, `Exists`, file functions), so qlix carries a
+  small documented list and never treats an unknown name as an error;
+- an argument count outside the signature's bounds (error) for simple,
+  unambiguous signatures. Overloads, complex signature notation, and calls
+  whose arguments contain `$(...)` are not checked for arity. `SUB` and `CALL`
+  names are not treated as built-in functions;
+- `Num#`, `Date#`, `Timestamp#` or `Time#` applied to a field a readable QVD
+  header already types as numeric or date (error) — the case that silently
+  yields nulls.
+
+For a script that loads from Qlik libraries, bind each literal source to a
+local copy of the QVD explicitly:
+
+```sh
+qlix script lint load.qvs \
+  --qvd-source 'lib://Finance Data/archive/orders.qvd=./fixtures/orders.qvd'
+```
+
+Repeat `--qvd-source` for additional files. Matching is exact and applies only
+to literal `FROM ... (qvd)` clauses. The supplied local header is evidence about
+that copy, not proof it matches the server file. qlix never opens the Qlik library
+or decodes QVD records. An unmapped library QVD is a `qvd_source_unverified`
+note, not a type finding. SQL and dynamic sources are not resolved. QVD field names are matched case-sensitively. For
+`RESIDENT`, lint carries forward only unchanged fields or aliases from an
+immediately preceding simple load whose table identity is clear. It does not
+infer a type through calculated expressions or preceding-load chains. The lint is
+text analysis, not a QVS parser: it does not replace `script check` or a reload.
+`--warn-only` downgrades every finding to a warning; `--strict` exits 2 on
+warnings too.
+
+### Replay type checks without moving the QVD
+
+On the machine that can read the QVD, export its header-derived field types:
+
+```sh
+qlix qvd schema /data/orders.qvd --output orders.schema.json
+```
+
+Then use the JSON on the machine running the lint:
+
+```sh
+qlix script lint load.qvs \
+  --qvd-source 'lib://Finance Data/archive/orders.qvd=orders.schema.json'
+```
+
+The `qlix/qvd-schema` file contains field names and types only: no rows, symbol
+values, table name, record count, source path or connection details. Field
+names can still be sensitive; share the snapshot only with authorized users.
+`--output` writes a new private `.json` file and refuses to overwrite an existing
+file. Refresh the snapshot when the real QVD schema changes; the lint does
+not compare the snapshot with the live file.
+
+## Expose read-only tools to an agent over MCP
+
+```sh
+qlix mcp --ref qlix-functions.json
+```
+
+`qlix mcp` serves newline-delimited JSON-RPC on stdin/stdout and exposes four
+read-only tools: `ref_fn`, `script_lint`, `script_check` (the Engine's
+`CheckScriptSyntax` in a transient app; no save, no reload, no persistent app),
+and `qvd_schema` (QVD XML header only). Configure an MCP client with command
+`qlix`, arguments `["mcp"]`, and the working directory that holds
+`qlix-functions.json`, or pass `--ref` explicitly. Enable `script_check` by
+starting the server with `--connection NAME`; a tool call cannot override that
+broker. This tool sends the full script to that Engine, but neither saves nor
+reloads the app. Run the server only with a trusted local client: file arguments
+use the server process’s filesystem permissions, not a workspace sandbox. Tool
+execution problems come back as `isError` results; protocol problems as JSON-RPC
+errors.
+
 ## Exit status and automation
 
 - Invalid command syntax normally exits **2**. Handled config or connection failures normally exit **1** and report to stderr.
@@ -412,4 +518,5 @@ normal fresh frontend plan; do not reuse the first-reload plan.
 - `app audit` exits **0** when it reports no findings, **2** when any finding is present, and **1** for a missing, unreadable, or invalid export artifact. **0** with a non-empty `unknown` list means nothing was found among the objects it could read, not that the app is clean.
 - `dsl plan` prints the plan and exits **2** when its JSON `status` is `"conflicts"`, **0** when it is `"reviewable"`. Still require `status == "reviewable"` before considering apply. `dsl apply` in preview mode exits **2** for a matching but conflicting plan and **1** for a handled failure such as a changed reviewed plan.
 - `dsl validate-fields`, `dsl validate-expressions`, and `script check` can print a JSON report and still exit **1** when validation fails. `dsl ui-run` exits **1** for a failing report.
+- `script lint` exits **2** when a finding is an error, or when only warnings remain and `--strict` is set; otherwise **0**. `--warn-only` downgrades errors and exits **0**. `ref fn` exits **0** whether or not the name is listed: check `found`. `ref sync` refuses to overwrite a file that is not a qlix function reference.
 - A lost reply from a write is not a rollback. Inspect recovery artifacts and live state before retrying. Do not retry session-limit refusals in a loop.

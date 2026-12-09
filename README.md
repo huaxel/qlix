@@ -184,6 +184,16 @@ built-in `default`; `qlix setup --clear` removes a saved default.
 
 ## Load scripts
 
+### 0. Lint a script offline
+
+```sh
+qlix ref sync --connection work -o qlix-functions.json   # once per Engine build
+qlix ref fn 'Num#'                                       # signature, offline
+qlix script lint candidate.qvs --ref qlix-functions.json
+```
+
+`ref sync` records the Engine's own `EngineVersion` and `GetFunctions` answer and opens no app; the file is deterministic and safe to commit. `script lint` warns about a function the catalogue does not list (suggesting the nearest name), errors on an argument count outside the signature, and errors when `Num#`/`Date#`/`Timestamp#`/`Time#` is applied to a field that a readable QVD header already types as numeric or date. Field types come only from QVD headers it can read; Use `--qvd-source 'lib://LIB/file.qvd=./file.qvd'` to bind a literal library source to a local header; unbound library and dynamic sources remain unverified. This is text analysis, not a QVS parser, and it does not replace `script check` or a reload. `qlix mcp` exposes the same lookup and lint, plus `script_check` and `qvd_schema`, to an MCP client over stdio; all four tools are read-only.
+
 ### 1. Report static dependencies offline
 
 ```sh

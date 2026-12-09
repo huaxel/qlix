@@ -224,6 +224,28 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="exit 2 when a variable or resident table is not satisfied by the analyzed files",
     )
+    script_lint = script_ops.add_parser(
+        "lint", help="lint a load script offline against a function reference"
+    )
+    script_lint.add_argument("file", type=Path)
+    script_lint.add_argument(
+        "--ref",
+        type=Path,
+        help="function reference file (default: $QLIX_FUNCTIONS or qlix-functions.json)",
+    )
+    script_lint.add_argument(
+        "--qvd-source",
+        action="append",
+        default=[],
+        metavar="LIB_URI=QVD_OR_SCHEMA",
+        help="bind a literal lib:// source to a local QVD or schema JSON; repeat as needed",
+    )
+    script_lint.add_argument(
+        "--warn-only", action="store_true", help="report every finding as a warning"
+    )
+    script_lint.add_argument(
+        "--strict", action="store_true", help="exit 2 when only warnings are found"
+    )
     script_check = script_ops.add_parser("check", help="syntax check in a transient app")
     script_check.add_argument("file", type=Path)
     script_check.add_argument(
@@ -237,6 +259,54 @@ def _parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="set a numeric parser default only in the transient app; repeat as needed",
     )
+
+    ref = commands.add_parser(
+        "ref", help="sync and query the Engine's script-function reference (offline lookup)"
+    )
+    ref_ops = ref.add_subparsers(dest="ref_op", required=True)
+    ref_sync = ref_ops.add_parser(
+        "sync", help="read GetFunctions and write a versioned reference file"
+    )
+    ref_route = ref_sync.add_mutually_exclusive_group()
+    ref_route.add_argument("--connection", help="SSO broker name")
+    ref_route.add_argument("--profile", help="PEM profile name")
+    ref_sync.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path("qlix-functions.json"),
+        help="reference file to write (default: qlix-functions.json)",
+    )
+    ref_import = ref_ops.add_parser(
+        "import", help="convert a saved GetFunctions JSON reply offline"
+    )
+    ref_import.add_argument("capture", type=Path)
+    ref_import.add_argument(
+        "--engine-version", required=True, help="version of the engine that supplied the capture"
+    )
+    ref_import.add_argument("-o", "--output", type=Path, default=Path("qlix-functions.json"))
+    ref_fn = ref_ops.add_parser("fn", help="show a function signature and nearest names")
+    ref_fn.add_argument("name")
+    ref_fn.add_argument(
+        "--ref",
+        type=Path,
+        help="function reference file (default: $QLIX_FUNCTIONS or qlix-functions.json)",
+    )
+
+    qvd = commands.add_parser("qvd", help="inspect local QVD header metadata")
+    qvd_ops = qvd.add_subparsers(dest="qvd_op", required=True)
+    qvd_schema = qvd_ops.add_parser("schema", help="export field names and types without records")
+    qvd_schema.add_argument("file", type=Path)
+    qvd_schema.add_argument(
+        "-o", "--output", type=Path, help="write a new private schema JSON file"
+    )
+
+    mcp = commands.add_parser(
+        "mcp",
+        help="serve read-only qlix tools over MCP stdio (ref_fn, script_lint, script_check, qvd_schema)",
+    )
+    mcp.add_argument("--ref", type=Path, help="function reference file for ref_fn and script_lint")
+    mcp.add_argument("--connection", help="SSO broker name for script_check")
 
     dsl = commands.add_parser("dsl", help="frontend authoring, validation, and delivery")
     operations = dsl.add_subparsers(dest="dsl_op", required=True)
@@ -816,6 +886,112 @@ def _resolve_broker(args: argparse.Namespace) -> None:
     args.connection = broker_name(label, args.connection)
 
 
+def _write_reference_summary(output: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    from .reference import write_reference
+
+    write_reference(output, payload)
+    return {
+        "output": str(output),
+        "engineVersion": payload["engineVersion"],
+        "functionCount": payload["functionCount"],
+        "syncedAt": payload["syncedAt"],
+        **({"captureSha256": payload["captureSha256"]} if "captureSha256" in payload else {}),
+    }
+
+
+def _ref(args: argparse.Namespace) -> Any:
+    """Sync, import, or query the offline function reference."""
+    from .reference import DEFAULT_REFERENCE, build_payload, import_engine_capture, load_reference
+
+    if args.ref_op == "import":
+        payload = import_engine_capture(args.capture, engine_version=args.engine_version)
+        return _write_reference_summary(args.output, payload)
+
+    if args.ref_op == "fn":
+        configured = os.getenv("QLIX_FUNCTIONS")
+        path = args.ref or (Path(configured) if configured else Path(DEFAULT_REFERENCE))
+        reference = load_reference(path)
+        entry = reference.find(args.name)
+        if entry is None:
+            return {
+                "query": args.name,
+                "found": False,
+                "reference": str(path),
+                "suggestions": [
+                    {"name": item.name, "group": item.group, "signature": item.signature}
+                    for item in reference.suggestions(args.name)
+                ],
+            }
+        return {
+            "query": args.name,
+            "found": True,
+            "reference": str(path),
+            "name": entry.name,
+            "group": entry.group,
+            "signature": entry.signature,
+        }
+
+    import asyncio
+
+    if args.profile is None and args.connection is None:
+        from .inventory_setup import load_preference
+
+        preference = load_preference()
+        if preference is not None and preference.transport == "direct":
+            args.profile = preference.name
+    if args.profile is not None:
+        from .direct_config import load_direct_profile
+        from .engine.certificate import certificate_session
+        from .engine.functions import read_function_catalogue
+
+        profile = load_direct_profile(args.profile)
+
+        async def read() -> Any:
+            async with certificate_session(
+                profile.engine_url,
+                profile.cert_dir,
+                user_directory=profile.user_directory,
+                user_id=profile.user_id,
+                connect_ip=profile.connect_ip,
+            ) as session:
+                return await read_function_catalogue(session)
+
+        catalogue = asyncio.run(read())
+    else:
+        from .inventory_setup import broker_name
+
+        connection = broker_name("qlix ref sync", args.connection)
+        catalogue = broker.ask(connection, op="functions", timeout=120)
+    if not isinstance(catalogue, dict) or not isinstance(catalogue.get("functions"), list):
+        raise ValueError("The Engine returned no usable function catalogue.")
+    payload = build_payload(catalogue["functions"], engine_version=catalogue.get("engineVersion"))
+    return _write_reference_summary(args.output, payload)
+
+
+def _script_lint(args: argparse.Namespace) -> dict[str, object]:
+    from .reference import DEFAULT_REFERENCE, load_reference
+    from .script_lint import bind_qvd_sources, lint_script
+
+    path = args.ref
+    if path is None:
+        configured = os.getenv("QLIX_FUNCTIONS")
+        if configured:
+            path = Path(configured)
+        elif Path(DEFAULT_REFERENCE).is_file():
+            path = Path(DEFAULT_REFERENCE)
+    reference = load_reference(path) if path is not None else None
+    text = args.file.read_bytes().decode("utf-8")
+    report = lint_script(
+        text,
+        base_dir=args.file.resolve().parent,
+        reference=reference,
+        warn_only=args.warn_only,
+        qvd_sources=bind_qvd_sources(args.qvd_source),
+    )
+    report["file"] = str(args.file.resolve())
+    return report
+
+
 def _run(args: argparse.Namespace) -> Any:
     if args.op == "setup":
         from .inventory_setup import clear, configure, describe
@@ -829,6 +1005,31 @@ def _run(args: argparse.Namespace) -> Any:
                 raise ValueError("--backend cannot be combined with --clear.")
             return clear()
         return configure(args.profile, args.connection, args.url, backend=args.backend)
+    if args.op == "mcp":
+        from .mcp import serve
+
+        serve(sys.stdin, sys.stdout, ref=args.ref, connection=args.connection)
+        return None
+    if args.op == "qvd":
+        from .artifacts import durable_bytes
+        from .qvd_header import MAX_SCHEMA_BYTES, qvd_schema_payload, read_qvd_header
+
+        if args.output is not None and args.output.suffix.lower() != ".json":
+            raise ValueError("QVD schema output must have a .json extension.")
+        if not args.file.is_file():
+            raise ValueError("QVD schema input must be a local regular file.")
+        payload = qvd_schema_payload(read_qvd_header(args.file))
+        data = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        if len(data) > MAX_SCHEMA_BYTES:
+            raise ValueError("Exported schema exceeds the metadata size limit.")
+        if args.output is None:
+            return payload
+        durable_bytes(args.output, data)
+        return {"output": str(args.output), "fieldCount": len(payload["fields"])}
+    if args.op == "ref":
+        return _ref(args)
+    if args.op == "script" and args.script_op == "lint":
+        return _script_lint(args)
     if args.op in INVENTORY_HELP:
         return _inventory(args)
     if args.op == "use":
@@ -1033,6 +1234,12 @@ def main(argv: list[str] | None = None) -> int:
             args.op == "script"
             and args.script_op == "lineage"
             and (result["status"] == "issues" or (args.strict and result["unresolved"]))
+        ):
+            return EXIT_CHECK_FAILED
+        if (
+            args.op == "script"
+            and args.script_op == "lint"
+            and (result["status"] == "errors" or (args.strict and result["status"] == "warnings"))
         ):
             return EXIT_CHECK_FAILED
         if (

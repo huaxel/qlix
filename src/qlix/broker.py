@@ -753,6 +753,7 @@ async def serve(
             "app_inventory",
             "script_hash",
             "script_plan_basis",
+            "functions",
             "check_script",
             "check_frontend",
             "preflight_app",
@@ -772,7 +773,7 @@ async def serve(
             from qlix.engine.qrs import list_apps
 
             return await list_apps(page, url)
-        needs_app = op not in {"apps", "check_script"}
+        needs_app = op not in {"apps", "check_script", "functions"}
         if op == "use" and not (ctx and ctx.strip()):
             raise ValueError("context is required")
         adoption_spec = None
@@ -818,12 +819,16 @@ async def serve(
             seeds = req.get("seed_zero", [])
             if not isinstance(seeds, list) or not all(isinstance(name, str) for name in seeds):
                 raise ValueError("syntax-only variable names must be an array of strings")
-        session = await open_engine(route, transient=op == "check_script")
+        session = await open_engine(route, transient=op in {"check_script", "functions"})
         try:
             if op == "check_script":
                 from qlix.checks import check_script
 
                 return await check_script(session, req["text"], seed_zero=tuple(seeds))
+            if op == "functions":
+                from qlix.engine.functions import read_function_catalogue
+
+                return await read_function_catalogue(session)
             if op == "apps":
                 from qlix.engine.inspection import list_apps as list_engine_apps
 
@@ -888,7 +893,7 @@ async def serve(
                 await close_engine()
             raise
         finally:
-            if op == "check_script":
+            if op in {"check_script", "functions"}:
                 await close_engine()
 
     async def dispatch(req: Any) -> Any:
