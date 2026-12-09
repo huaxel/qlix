@@ -565,13 +565,14 @@ async def test_setup_matches_the_pasted_hub_tab_or_opens_its_own(monkeypatch, ex
 
 
 @pytest.mark.parametrize(
-    ("failure", "expected"),
+    ("failure", "expected", "hint"),
     [
-        (TimeoutError("handshake timed out"), "did not finish the DevTools handshake"),
-        (InvalidHandshake("no upgrade"), "refused the DevTools handshake"),
+        (TimeoutError(), "timed out after 15 s", "Approve the attachment in Chrome if prompted"),
+        (InvalidHandshake("no upgrade"), "handshake failed", "chrome://inspect/#remote-debugging"),
+        (ConnectionRefusedError(), "Could not reach", "QLIX_CHROME_CDP_URL"),
     ],
 )
-async def test_cdp_attach_failure_says_what_to_do_next(monkeypatch, failure, expected):
+async def test_cdp_attach_failure_says_what_to_do_next(monkeypatch, failure, expected, hint):
     class FailingConnect:
         def __new__(cls, *args, **kwargs):
             raise failure
@@ -582,4 +583,6 @@ async def test_cdp_attach_failure_says_what_to_do_next(monkeypatch, failure, exp
         await page.connect()
     message = str(excinfo.value)
     assert expected in message
-    assert "chrome://inspect/#remote-debugging" in message
+    assert hint in message
+    assert "stale" not in message
+    assert excinfo.value.__cause__ is failure

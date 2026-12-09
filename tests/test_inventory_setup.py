@@ -478,7 +478,10 @@ def test_failed_setup_login_preserves_previous_preference(config, monkeypatch, c
     monkeypatch.setattr(inventory_setup, "_discover_chrome_cdp", lambda: None)
     monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("opened browser"))
     assert main(["setup", "https://example.invalid/hub/"]) == 1
-    assert "No ready qlix connection" in capsys.readouterr().err
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "'office' is signing-in" in error
+    assert "Finish sign-in" in error
+    assert "qlix disconnect" not in error
     assert (config / "inventory.json").read_bytes() == before
 
 

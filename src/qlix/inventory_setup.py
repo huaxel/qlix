@@ -192,9 +192,14 @@ def _refuse_unless_ready(endpoint: str, matches: list[dict[str, Any]]) -> str:
         return name
     reason = row.get("reason")
     detail = f" ({reason})" if reason else ""
+    if state == "signing-in":
+        hint = "Finish sign-in or approve browser attachment if prompted, then retry."
+    elif state == "sign-in-failed":
+        hint = f"Address the failure, then run qlix disconnect {name} and retry."
+    else:
+        hint = "Inspect qlix connections before retrying."
     raise ValueError(
-        f"No ready qlix connection for {endpoint}: {name!r} is {state}{detail}. "
-        f"Inspect qlix connections, then qlix disconnect {name} and retry."
+        f"No ready qlix connection for {endpoint}: {name!r} is {state}{detail}. {hint}"
     )
 
 

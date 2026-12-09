@@ -250,20 +250,19 @@ class CdpPage:
                 proxy=None,
             )
         except TimeoutError as exc:
-            # A listening port that never completes the handshake is a slow start or a
-            # pending in-browser approval, not a disabled toggle.
             raise CdpUnavailableError(
-                f"Chrome accepted the connection but did not finish the DevTools handshake "
-                f"within {OPEN_TIMEOUT_SECONDS} s. Chrome is often slow to allow the first "
-                "attach after it starts: retry, and keep remote debugging allowed at "
-                "chrome://inspect/#remote-debugging."
+                f"Opening the Chrome DevTools connection timed out after {OPEN_TIMEOUT_SECONDS} s. "
+                "Approve the attachment in Chrome if prompted, then retry."
             ) from exc
         except (InvalidHandshake, OSError) as exc:
+            problem = (
+                "The Chrome DevTools WebSocket handshake failed."
+                if isinstance(exc, InvalidHandshake)
+                else "Could not reach the Chrome DevTools endpoint."
+            )
             raise CdpUnavailableError(
-                "Chrome refused the DevTools handshake; its DevToolsActivePort file is "
-                "probably stale after a restart. Turn remote debugging off and on at "
-                "chrome://inspect/#remote-debugging in the browser you want, or set "
-                "QLIX_CHROME_CDP_URL to the ws:// endpoint that browser reports."
+                f"{problem} Check chrome://inspect/#remote-debugging in the intended browser. "
+                "If using QLIX_CHROME_CDP_URL, verify it points to that browser."
             ) from exc
 
         self._reader = asyncio.create_task(self._read_loop())
