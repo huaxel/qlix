@@ -36,6 +36,9 @@ holds the name; because connection status reports no CDP endpoint, setup stops i
 assuming that broker attached to the same Chrome. Re-run without `--backend` to reuse it, or
 disconnect it deliberately and connect the browser you want.
 
+Which extra to install for each of these backends is in the
+[install by backend](README.md#install) matrix.
+
 Bare `qlix setup` prompts for the URL or an existing PEM profile. To save only a
 preference without connecting, use `qlix setup --profile work` or
 `qlix setup --connection work`.
@@ -503,13 +506,35 @@ read-only tools: `ref_fn`, `script_lint`, `script_check` (the Engine's
 `CheckScriptSyntax` in a transient app; no save, no reload, no persistent app),
 and `qvd_schema` (QVD XML header only). Configure an MCP client with command
 `qlix`, arguments `["mcp"]`, and the working directory that holds
-`qlix-functions.json`, or pass `--ref` explicitly. Enable `script_check` by
-starting the server with `--connection NAME`; a tool call cannot override that
-broker. This tool sends the full script to that Engine, but neither saves nor
-reloads the app. Run the server only with a trusted local client: file arguments
-use the server process’s filesystem permissions, not a workspace sandbox. Tool
-execution problems come back as `isError` results; protocol problems as JSON-RPC
-errors.
+`qlix-functions.json`, or pass `--ref` explicitly. Tool execution problems come
+back as `isError` results; protocol problems as JSON-RPC errors.
+
+Live syntax checking is a separate operator decision, made when the server
+starts:
+
+```sh
+qlix mcp --ref qlix-functions.json --connection work --script-root ./scripts
+```
+
+`--connection NAME` names the broker whose Engine runs the check; a tool call
+cannot override it. `--script-root DIR` names the only directory `script_check`
+may submit from. A call must name a file inside that root, either relative to
+`--script-root` or as an absolute path that resolves inside it; a symlink counts
+only when its final target stays inside the root. Anything else, including a
+missing file, a non-regular file, or a sibling directory that merely shares a
+name prefix, comes back as `isError` before the file is read or sent. Both flags
+are required together: giving only one, a blank `--script-root`, or a root that
+is not an existing directory exits **1** before the server reads stdin. Choose a
+stable, operator-controlled directory that holds only scripts approved for that
+Engine.
+
+`script_check` sends the full script text to that Engine, but neither saves nor
+reloads the app. Read-only here means no persistent Engine change, not that no
+data leaves the machine. The `--script-root` rule covers only `script_check`:
+`ref_fn`, `script_lint` and `qvd_schema` use the server process’s filesystem
+permissions, so run the server only with a trusted local client and do not treat
+the root as a workspace sandbox. It also does not isolate a check from another
+process that can change or rename files inside the root while the check runs.
 
 ## Exit status and automation
 

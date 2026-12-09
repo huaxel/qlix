@@ -20,6 +20,7 @@ FieldType = Literal["numeric", "date", "timestamp", "time", "interval", "text", 
 
 MAX_HEADER_BYTES = 8 * 1024 * 1024
 MAX_SCHEMA_BYTES = MAX_HEADER_BYTES
+_HEADER_CHUNK_BYTES = 64 * 1024
 _SCHEMA_KIND = "qlix/qvd-schema"
 _FIELD_TYPES = frozenset(get_args(FieldType))
 
@@ -138,13 +139,33 @@ def parse_qvd_header(data: bytes) -> QvdHeader:
 
 
 def read_qvd_header(path: Path, *, max_bytes: int = MAX_HEADER_BYTES) -> QvdHeader:
-    """Parse the XML header from at most ``max_bytes`` bytes of ``path``."""
+    """Parse the XML header from at most ``max_bytes`` bytes of ``path``.
+
+    Bytes are read in bounded chunks and reading stops with the first chunk that
+    contains the header terminator, so an ordinary header costs one small read
+    instead of the whole budget. The final read may include a tail of the block
+    that follows the terminator; the binary sections are never parsed.
+    """
+    if max_bytes <= 0:
+        raise QvdHeaderError("QVD header byte budget must be positive.")
+    prefix = bytearray()
+    remaining = max_bytes
     try:
-        with path.open("rb") as source:
-            data = source.read(max_bytes)
+        # Unbuffered, so a buffered reader cannot fetch past the caller's budget.
+        with path.open("rb", buffering=0) as source:
+            while remaining > 0:
+                chunk = source.read(min(remaining, _HEADER_CHUNK_BYTES))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                end = chunk.find(b"\x00")
+                if end >= 0:
+                    prefix += chunk[: end + 1]
+                    break
+                prefix += chunk
     except OSError as exc:
         raise QvdHeaderError(f"Cannot read QVD {path}: {exc}") from exc
-    return parse_qvd_header(data)
+    return parse_qvd_header(bytes(prefix))
 
 
 def qvd_schema_payload(header: QvdHeader) -> dict[str, Any]:

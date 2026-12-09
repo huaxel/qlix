@@ -307,6 +307,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     mcp.add_argument("--ref", type=Path, help="function reference file for ref_fn and script_lint")
     mcp.add_argument("--connection", help="SSO broker name for script_check")
+    mcp.add_argument(
+        "--script-root",
+        metavar="DIR",
+        help="directory that script_check may read scripts from (required with --connection)",
+    )
 
     dsl = commands.add_parser("dsl", help="frontend authoring, validation, and delivery")
     operations = dsl.add_subparsers(dest="dsl_op", required=True)
@@ -1008,7 +1013,21 @@ def _run(args: argparse.Namespace) -> Any:
     if args.op == "mcp":
         from .mcp import serve
 
-        serve(sys.stdin, sys.stdout, ref=args.ref, connection=args.connection)
+        script_root = None
+        if args.script_root is not None:
+            if not args.script_root.strip():
+                raise ValueError(
+                    "Pass --script-root DIR naming a directory; use --script-root . to "
+                    "select the current directory."
+                )
+            script_root = Path(args.script_root)
+        serve(
+            sys.stdin,
+            sys.stdout,
+            ref=args.ref,
+            connection=args.connection,
+            script_root=script_root,
+        )
         return None
     if args.op == "qvd":
         from .artifacts import durable_bytes
