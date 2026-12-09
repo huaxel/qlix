@@ -14,15 +14,63 @@ For agent-assisted work, `qlix skill` prints the `SKILL.md` bundled with that in
 
 Requires Python 3.12+ on Unix.
 
+Install from the package index, choosing the one row that matches how you will
+connect. These are alternatives, not steps to run in order:
+
+| Path | Install from the package index | Additional requirement |
+| --- | --- | --- |
+| Offline commands | `uv tool install qlix` | None |
+| Attach to an existing terminal-browser tab | `uv tool install qlix` | `terminal-browser` installed separately and a matching tab |
+| Attach to an existing Chrome-family browser (also a `setup` fallback) or read over a direct certificate | `uv tool install 'qlix[direct]'` | Chrome remote debugging and operator approval for the attachment, or an authorized PEM configuration for direct access |
+| Start qlix-managed Chromium (Playwright) | `uv tool install 'qlix[browser]'` | The matching managed Chromium and its platform libraries; a display for interactive sign-in |
+
+If you need both Python extras, name them together as one spec:
+`uv tool install 'qlix[browser,direct]'`.
+
+The `direct` extra adds the WebSocket transport that `--backend chrome-cdp` and
+direct certificate reads use; the `browser` extra adds Playwright for the
+qlix-managed browser. The extras enable transports, not access: Qlik permissions
+still apply. A `chrome-cdp` attach needs the browser to advertise remote
+debugging and an operator to approve any attachment prompt; setup cannot supply
+either.
+
+If you install `qlix[browser]`, alone or with `direct`, install the Chromium
+build that matches the Playwright in qlix's tool environment:
+
 ```sh
-uv build
-uv tool install 'qlix[browser]' --find-links ./dist
-uv tool run --from 'qlix[browser]' --find-links ./dist playwright install chromium
+bash -c '"$(uv tool dir)/qlix/bin/playwright" install chromium'
 ```
 
-The `browser` extra is needed for browser SSO; certificate reads use the `direct` extra instead. Chromium needs its platform libraries and a graphical display for interactive sign-in. The existing browser profile can be reused with `QLIK_HEADLESS=1` if sign-in does not require interaction.
+Do not fetch a separately resolved Playwright or rely on one that happens to be
+on `PATH`. Chromium also needs its platform libraries and a graphical display
+for interactive sign-in. `QLIK_HEADLESS=1` still launches managed Chromium, but
+headless and without an interactive sign-in: it needs a managed profile that is
+already authenticated, and fails if the Hub would require a sign-in.
+
+Check `qlix --version` against what you intended to install. When you reinstall,
+name the full extras set you want in that one command instead of assuming an
+earlier extra is still in place. A shared installation can be backing a broker
+other people are using, so coordinate before replacing it; avoid `--force` and
+avoid disconnecting a working broker unless that is the change you mean to make.
+
+### Run this checkout
+
+For development, run the source rather than installing a release:
+
+```sh
+uv sync --extra browser --extra direct
+uv run --extra browser --extra direct qlix --help
+```
+
+These read the checked-in lock and run this checkout. They do not install a
+published release and do not consume whatever happens to be in `dist/`.
 
 ## Connect through the proxy with browser SSO
+
+The walkthrough below uses qlix-managed Chromium, which is what `qlix connect`
+defaults to. If you already have the Hub open in a browser tab, use the
+[browser attachment guidance](CLI.md#choose-a-connection) instead of starting
+Chromium.
 
 ```sh
 qlix connect default --url https://qlik.example.com/proxy --wait
@@ -192,7 +240,7 @@ qlix ref fn 'Num#'                                       # signature, offline
 qlix script lint candidate.qvs --ref qlix-functions.json
 ```
 
-`ref sync` records the Engine's own `EngineVersion` and `GetFunctions` answer and opens no app; the file is deterministic and safe to commit. `script lint` warns about a function the catalogue does not list (suggesting the nearest name), errors on an argument count outside the signature, and errors when `Num#`/`Date#`/`Timestamp#`/`Time#` is applied to a field that a readable QVD header already types as numeric or date. Field types come only from QVD headers it can read; Use `--qvd-source 'lib://LIB/file.qvd=./file.qvd'` to bind a literal library source to a local header; unbound library and dynamic sources remain unverified. This is text analysis, not a QVS parser, and it does not replace `script check` or a reload. `qlix mcp` exposes the same lookup and lint, plus `script_check` and `qvd_schema`, to an MCP client over stdio; all four tools are read-only.
+`ref sync` records the Engine's own `EngineVersion` and `GetFunctions` answer and opens no app; the file is deterministic and safe to commit. `script lint` warns about a function the catalogue does not list (suggesting the nearest name), errors on an argument count outside the signature, and errors when `Num#`/`Date#`/`Timestamp#`/`Time#` is applied to a field that a readable QVD header already types as numeric or date. Field types come only from QVD headers it can read; Use `--qvd-source 'lib://LIB/file.qvd=./file.qvd'` to bind a literal library source to a local header; unbound library and dynamic sources remain unverified. This is text analysis, not a QVS parser, and it does not replace `script check` or a reload. `qlix mcp` exposes function lookup and offline lint, without the CLI's explicit QVD bindings, plus `script_check` and `qvd_schema`, to an MCP client over stdio; all four tools are read-only. `script_check` sends a script to an Engine only when the server was started with both `--connection NAME` and `--script-root DIR` and the file resolves inside that operator-selected root; read-only there means no save or reload, not that nothing is disclosed.
 
 ### 1. Report static dependencies offline
 

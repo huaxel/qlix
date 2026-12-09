@@ -5,7 +5,8 @@ Four tools, all read-only:
 * ``ref_fn`` looks one function up in the local Engine reference;
 * ``script_lint`` runs the offline load-script lint;
 * ``script_check`` runs the Engine's ``CheckScriptSyntax`` in a transient app
-  (no save, no reload, no persistent app);
+  (no save, no reload, no persistent app), sending only a script inside the
+  operator-selected ``--script-root``;
 * ``qvd_schema`` reads only a QVD's XML header.
 
 The server speaks newline-delimited JSON-RPC on stdin/stdout and writes
@@ -30,6 +31,12 @@ from .script_lint import lint_script
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "qlix"
 MAX_SCRIPT_BYTES = 3_500_000
+
+_SCRIPT_ROOT_HINT = (
+    "Pass --script-root DIR naming an existing directory that holds only scripts "
+    "approved for that Engine."
+)
+_SCOPE_REFUSAL = "script_check requires an existing script inside --script-root."
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -65,8 +72,10 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "script_check",
         "description": (
-            "Run the Engine's CheckScriptSyntax in a transient app. Read-only: no save, "
-            "no reload, and no persistent app. Returns validity, an error count and available positions."
+            "Run the Engine's CheckScriptSyntax in a transient app. Sends the full script "
+            "text to the Engine selected with --connection and accepts only an existing file "
+            "inside the operator-selected --script-root. Read-only: no save, no reload, and "
+            "no persistent app. Returns validity, an error count and available positions."
         ),
         "inputSchema": {
             "type": "object",
@@ -100,10 +109,11 @@ TOOLS: list[dict[str, Any]] = [
 
 @dataclass(frozen=True)
 class Context:
-    """Operator-selected reference and optional live connection."""
+    """Operator-selected reference and optional live connection and script root."""
 
     ref: Path | None = None
     connection: str | None = None
+    script_root: Path | None = None
 
 
 class ToolError(ValueError):
@@ -194,10 +204,26 @@ def _tool_script_lint(arguments: dict[str, Any], context: Context) -> dict[str, 
     return report
 
 
+def _scoped_script(path: Path, root: Path) -> Path:
+    """Resolve ``path`` inside the operator-selected ``root``."""
+    candidate = path if path.is_absolute() else root / path
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ToolError(_SCOPE_REFUSAL) from exc
+    if not resolved.is_relative_to(root):
+        raise ToolError(_SCOPE_REFUSAL)
+    return resolved
+
+
 def _tool_script_check(arguments: dict[str, Any], context: Context) -> dict[str, Any]:
     path = Path(_required(arguments, "file"))
-    if context.connection is None:
-        raise ToolError("Live syntax checking is disabled; start qlix mcp with --connection NAME.")
+    if context.connection is None or context.script_root is None:
+        raise ToolError(
+            "Live syntax checking is disabled; start qlix mcp with --connection NAME "
+            "and --script-root DIR."
+        )
+    resolved = _scoped_script(path, context.script_root)
     anchor = arguments.get("anchor_app")
     if anchor is not None:
         try:
@@ -207,11 +233,12 @@ def _tool_script_check(arguments: dict[str, Any], context: Context) -> dict[str,
     seeds = arguments.get("seed_zero", [])
     if not isinstance(seeds, list) or not all(isinstance(name, str) for name in seeds):
         raise ToolError("seed_zero must be an array of strings.")
+    text = _read_script(resolved)
     return dict(
         broker.ask(
             context.connection,
             op="check_script",
-            text=_read_script(path),
+            text=text,
             anchor=str(anchor) if anchor is not None else None,
             seed_zero=seeds,
         )
@@ -275,8 +302,12 @@ def handle_request(request: Any, context: Context) -> dict[str, Any] | None:
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": _server_version()},
                 "instructions": (
-                    "Read-only qlix tools. script_check creates a transient Engine app "
-                    "and never saves or reloads; qvd_schema reads only the XML header."
+                    "Read-only qlix tools. script_check sends the full script text to the "
+                    "Engine chosen with --connection and accepts only files inside the "
+                    "operator-selected --script-root; it creates a transient app and never "
+                    "saves or reloads. qvd_schema reads only the XML header. The --script-root "
+                    "rule covers only script_check: the other tools use the server process's "
+                    "own filesystem access."
                 ),
             },
         }
@@ -310,15 +341,44 @@ def _reject_constant(value: str) -> None:
     raise ValueError("Non-JSON constant.")
 
 
+def _live_scope(connection: str | None, script_root: Path | None) -> tuple[str | None, Path | None]:
+    """Validate the launch configuration for ``script_check``.
+
+    The connection and the script root are an operator decision, so they are
+    accepted together or not at all. Nothing here contacts a broker.
+    """
+    if connection is None and script_root is None:
+        return None, None
+    if connection is None or script_root is None:
+        raise ValueError(
+            "Live syntax checking needs both --connection NAME and --script-root DIR, "
+            f"or neither. {_SCRIPT_ROOT_HINT}"
+        )
+    try:
+        name = broker.checked_name(connection)
+    except ValueError as exc:
+        raise ValueError("Invalid --connection name; use letters, digits, '-' and '_'.") from exc
+    try:
+        root = Path(script_root).resolve(strict=True)
+        directory = root.is_dir()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"Cannot use --script-root {script_root}. {_SCRIPT_ROOT_HINT}") from exc
+    if not directory:
+        raise ValueError(f"--script-root {script_root} is not a directory. {_SCRIPT_ROOT_HINT}")
+    return name, root
+
+
 def serve(
     stdin: TextIO,
     stdout: TextIO,
     *,
     ref: Path | None = None,
     connection: str | None = None,
+    script_root: Path | None = None,
 ) -> None:
     """Serve MCP messages until stdin closes."""
-    context = Context(ref=ref, connection=connection)
+    connection, root = _live_scope(connection, script_root)
+    context = Context(ref=ref, connection=connection, script_root=root)
     for line in stdin:
         if not line.strip():
             continue

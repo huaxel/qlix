@@ -3,8 +3,12 @@ import json
 import subprocess
 import sys
 
+import pytest
+
 from qlix.mcp import Context, handle_request, serve
 from qlix.reference import build_payload, write_reference
+
+SCOPE_REFUSAL = "script_check requires an existing script inside --script-root."
 
 
 def reference_file(tmp_path):
@@ -57,6 +61,21 @@ def call(tool, arguments, context):
 def payload(response):
     assert response is not None
     return json.loads(response["result"]["content"][0]["text"])
+
+
+def scripts_dir(tmp_path):
+    root = tmp_path / "scripts"
+    root.mkdir()
+    return root
+
+
+def forbidden(*args, **kwargs):
+    raise AssertionError("a refused script_check reached file data or the broker")
+
+
+def stub_forbidden_sources(monkeypatch):
+    monkeypatch.setattr("qlix.mcp._read_script", forbidden)
+    monkeypatch.setattr("qlix.mcp.broker.ask", forbidden)
 
 
 def test_initialize_and_tools_list():
@@ -121,18 +140,118 @@ def test_script_check_tool_uses_the_broker(tmp_path, monkeypatch):
         call(
             "script_check",
             {
-                "file": str(script),
+                "file": "load.qvs",
                 "anchor_app": "00000000-0000-0000-0000-000000000001",
                 "seed_zero": ["vMissing"],
             },
-            Context(connection="test"),
+            Context(connection="test", script_root=tmp_path.resolve()),
         )
     )
     assert result["valid"] is True
     assert seen["connection"] == "test"
     assert seen["op"] == "check_script"
+    assert seen["text"] == "T:\nLOAD 1 AS A;\n"
     assert seen["seed_zero"] == ["vMissing"]
     assert seen["anchor"] == "00000000-0000-0000-0000-000000000001"
+
+
+@pytest.mark.parametrize("spelling", ["relative", "absolute", "in-root symlink"])
+def test_script_check_forwards_an_in_root_script(tmp_path, monkeypatch, spelling):
+    root = scripts_dir(tmp_path)
+    text = "T:\nLOAD 2 AS B;\n"
+    script = root / "load.qvs"
+    script.write_text(text, encoding="utf-8")
+    (root / "alias.qvs").symlink_to(script)
+    cwd = tmp_path / "elsewhere"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    requested = {
+        "relative": "load.qvs",
+        "absolute": str(script),
+        "in-root symlink": "alias.qvs",
+    }[spelling]
+    seen = {}
+
+    def fake_ask(connection, **request):
+        seen.update(request)
+        seen["connection"] = connection
+        return {"valid": True, "errorCount": 0, "scriptSha256": "x"}
+
+    monkeypatch.setattr("qlix.mcp.broker.ask", fake_ask)
+    result = payload(
+        call(
+            "script_check",
+            {
+                "file": requested,
+                "anchor_app": "00000000-0000-0000-0000-000000000001",
+                "seed_zero": ["vMissing"],
+            },
+            Context(connection="test", script_root=root.resolve()),
+        )
+    )
+    assert result["valid"] is True
+    assert seen == {
+        "connection": "test",
+        "op": "check_script",
+        "text": text,
+        "anchor": "00000000-0000-0000-0000-000000000001",
+        "seed_zero": ["vMissing"],
+    }
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["no root", "sibling prefix", "absolute outside", "outside symlink", "missing"],
+)
+def test_script_check_refuses_a_script_outside_the_root(tmp_path, monkeypatch, kind):
+    root = scripts_dir(tmp_path)
+    (root / "load.qvs").write_text("T:\nLOAD 1 AS A;\n", encoding="utf-8")
+    marker = "SYNTHETIC-BODY-MARKER"
+    sibling = tmp_path / "scripts-other"
+    sibling.mkdir()
+    outside = sibling / "other.qvs"
+    outside.write_text(marker, encoding="utf-8")
+    if kind == "outside symlink":
+        (root / "link.qvs").symlink_to(outside)
+    stub_forbidden_sources(monkeypatch)
+    context = Context(connection="test", script_root=root.resolve())
+    if kind == "no root":
+        context = Context(connection="test")
+        argument = str(root / "load.qvs")
+    elif kind == "sibling prefix":
+        argument = "../scripts-other/other.qvs"
+    elif kind == "absolute outside":
+        argument = str(outside)
+    elif kind == "outside symlink":
+        argument = "link.qvs"
+    else:
+        argument = "missing.qvs"
+    response = call("script_check", {"file": argument}, context)
+    assert response["result"]["isError"] is True
+    error = payload(response)["error"]
+    if kind == "no root":
+        assert "disabled" in error
+        assert "--script-root" in error
+    else:
+        assert error == SCOPE_REFUSAL
+    assert marker not in error
+    assert str(tmp_path) not in error
+    assert "scripts-other" not in error
+
+
+def test_script_check_refuses_a_non_regular_in_root_candidate(tmp_path, monkeypatch):
+    root = scripts_dir(tmp_path)
+    (root / "nested").mkdir()
+    asked = []
+    monkeypatch.setattr("qlix.mcp.broker.ask", lambda *args, **kwargs: asked.append(kwargs))
+    response = call(
+        "script_check",
+        {"file": "nested"},
+        Context(connection="test", script_root=root.resolve()),
+    )
+    assert response["result"]["isError"] is True
+    assert "expected a regular file" in payload(response)["error"]
+    assert asked == []
 
 
 def test_missing_file_is_a_tool_error(tmp_path):
@@ -175,6 +294,57 @@ def test_serve_handles_notifications_and_parse_errors():
     assert len(lines) == 2
 
 
+def test_serve_canonicalizes_the_script_root_and_forwards_one_script(tmp_path, monkeypatch):
+    operator_root = scripts_dir(tmp_path)
+    text = "T:\nLOAD 4 AS D;\n"
+    approved = operator_root / "approved.qvs"
+    approved.write_text(text, encoding="utf-8")
+    alias = tmp_path / "operator-root"
+    alias.symlink_to(operator_root, target_is_directory=True)
+    assert alias.resolve() == operator_root.resolve()
+    assert str(alias) != str(alias.resolve())
+
+    roots = {}
+
+    def spy(request, context):
+        roots["script_root"] = context.script_root
+        return handle_request(request, context)
+
+    monkeypatch.setattr("qlix.mcp.handle_request", spy)
+    forwarded = []
+
+    def fake_ask(connection, **request):
+        forwarded.append({"connection": connection, **request})
+        return {"valid": True, "errorCount": 0, "scriptSha256": "x"}
+
+    monkeypatch.setattr("qlix.mcp.broker.ask", fake_ask)
+    stdin = io.StringIO(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "script_check", "arguments": {"file": str(approved)}},
+            }
+        )
+        + "\n"
+    )
+    stdout = io.StringIO()
+    serve(stdin, stdout, connection="test", script_root=alias)
+
+    assert roots["script_root"] == operator_root.resolve()
+    assert forwarded == [
+        {
+            "connection": "test",
+            "op": "check_script",
+            "text": text,
+            "anchor": None,
+            "seed_zero": [],
+        }
+    ]
+    assert payload(json.loads(stdout.getvalue()))["valid"] is True
+
+
 def test_cli_mcp_subprocess_speaks_the_protocol(tmp_path):
     reference_file(tmp_path)
     requests = "\n".join(
@@ -213,5 +383,62 @@ def test_live_check_requires_operator_configured_broker():
     blocked = call("script_check", {"file": "load.qvs"}, Context())
     assert blocked["result"]["isError"] is True
     assert "disabled" in payload(blocked)["error"]
-    override = call("script_check", {"file": "load.qvs", "connection": "other"}, Context())
-    assert override["error"]["code"] == -32602
+    for field in ("connection", "script_root"):
+        override = call("script_check", {"file": "load.qvs", field: "other"}, Context())
+        assert override["error"]["code"] == -32602
+
+
+def run_mcp(arguments, cwd):
+    return subprocess.run(
+        [sys.executable, "-m", "qlix.cli", "mcp", *arguments],
+        input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}) + "\n",
+        capture_output=True,
+        text=True,
+        cwd=cwd,
+        timeout=60,
+    )
+
+
+def test_cli_mcp_starts_with_both_live_flags(tmp_path):
+    scripts_dir(tmp_path)
+    completed = run_mcp(["--connection", "test", "--script-root", "scripts"], tmp_path)
+    assert completed.returncode == 0
+    assert completed.stderr == ""
+    assert [json.loads(line) for line in completed.stdout.splitlines()] == [
+        {"jsonrpc": "2.0", "id": 1, "result": {}}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        (["--connection", "test"], "needs both --connection NAME and --script-root DIR"),
+        (["--script-root", "scripts"], "needs both --connection NAME and --script-root DIR"),
+        (["--script-root", ""], "use --script-root . to select the current directory"),
+        (["--script-root", "   "], "use --script-root . to select the current directory"),
+        (
+            ["--connection", "test", "--script-root", ""],
+            "use --script-root . to select the current directory",
+        ),
+        (
+            ["--connection", "test", "--script-root", "   "],
+            "use --script-root . to select the current directory",
+        ),
+        (
+            ["--connection", "test", "--script-root", "missing"],
+            "Cannot use --script-root missing",
+        ),
+        (
+            ["--connection", "test", "--script-root", "scripts/load.qvs"],
+            "is not a directory",
+        ),
+        (["--connection", "bad name", "--script-root", "scripts"], "Invalid --connection name"),
+    ],
+)
+def test_cli_mcp_refuses_an_unusable_live_scope(tmp_path, arguments, expected):
+    (scripts_dir(tmp_path) / "load.qvs").write_text("T:\nLOAD 1 AS A;\n", encoding="utf-8")
+    completed = run_mcp(arguments, tmp_path)
+    assert completed.returncode == 1
+    assert completed.stdout == ""
+    error = json.loads(completed.stderr)["error"]
+    assert expected in error

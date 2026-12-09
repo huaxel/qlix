@@ -1,4 +1,6 @@
+import io
 import json
+from pathlib import Path
 
 import pytest
 
@@ -68,6 +70,116 @@ def test_invalid_xml_is_an_error():
 def test_missing_file_is_an_error(tmp_path):
     with pytest.raises(QvdHeaderError):
         read_qvd_header(tmp_path / "missing.qvd")
+
+
+def terminated(fields: list[tuple[str, str, list[str]]], *, suffix: bytes = b"payload") -> bytes:
+    return header(fields) + b"\r\n\x00" + suffix
+
+
+def test_cap_including_the_terminator_parses_and_one_byte_less_fails(tmp_path):
+    data = terminated([("Amount", "REAL", ["$numeric"])])
+    terminator = data.index(b"\x00")
+    path = tmp_path / "data.qvd"
+    path.write_bytes(data)
+    parsed = read_qvd_header(path, max_bytes=terminator + 1)
+    assert parsed.table_name == "Orders"
+    assert parsed.records == 42
+    assert parsed.field_type("Amount") == "numeric"
+    with pytest.raises(QvdHeaderError, match="terminator not found"):
+        read_qvd_header(path, max_bytes=terminator)
+
+
+def test_reader_reports_a_missing_terminator_at_eof(tmp_path):
+    path = tmp_path / "truncated.qvd"
+    path.write_bytes(header([("Amount", "REAL", ["$numeric"])]))
+    with pytest.raises(QvdHeaderError, match="terminator not found"):
+        read_qvd_header(path, max_bytes=1024)
+
+
+CHUNK = 64 * 1024
+
+
+class CountingStream(io.BytesIO):
+    """Record the size requested and the bytes returned for every read."""
+
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self.reads: list[tuple[int, int]] = []
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._read_at_most(size)
+        self.reads.append((size, len(chunk)))
+        return chunk
+
+    def _read_at_most(self, size: int = -1) -> bytes:
+        return super().read(size)
+
+
+class ShortReadStream(CountingStream):
+    """Return at most ``limit`` bytes per read, like a pipe or a device."""
+
+    def __init__(self, data: bytes, *, limit: int) -> None:
+        super().__init__(data)
+        self._limit = limit
+
+    def _read_at_most(self, size: int = -1) -> bytes:
+        granted = self._limit if size < 0 else min(size, self._limit)
+        return super()._read_at_most(granted)
+
+
+def open_stream(monkeypatch, stream, opened: list[tuple[str, int]]) -> None:
+    def fake_open(self, mode="r", buffering=-1, *args, **kwargs):
+        opened.append((mode, buffering))
+        return stream
+
+    monkeypatch.setattr(Path, "open", fake_open)
+
+
+def test_small_header_costs_one_small_unbuffered_read(monkeypatch):
+    data = terminated([("Amount", "INTEGER", [])], suffix=b"\x00" * (CHUNK * 3 + 7))
+    stream = CountingStream(data)
+    opened: list[tuple[str, int]] = []
+    open_stream(monkeypatch, stream, opened)
+    parsed = read_qvd_header(Path("synthetic.qvd"))
+    assert parsed.field_type("Amount") == "numeric"
+    assert opened == [("rb", 0)]
+    assert stream.reads == [(CHUNK, CHUNK)]
+
+
+def test_reads_a_second_chunk_only_when_the_terminator_follows_it(monkeypatch):
+    body = header([("Amount", "INTEGER", []), ("Bill Date", "DATE", [])])
+    data = body + b" " * (CHUNK - len(body)) + b"\x00" + b"binary tail"
+    stream = CountingStream(data)
+    open_stream(monkeypatch, stream, [])
+    parsed = read_qvd_header(Path("synthetic.qvd"), max_bytes=CHUNK + 1)
+    assert parsed.field_type("Amount") == "numeric"
+    assert parsed.field_type("Bill Date") == "date"
+    assert stream.reads == [(CHUNK, CHUNK), (1, 1)]
+
+
+def test_short_reads_are_drained_until_the_terminator(monkeypatch):
+    data = terminated([("Amount", "REAL", ["$numeric"])], suffix=b"payload")
+    terminator = data.index(b"\x00")
+    stream = ShortReadStream(data, limit=97)
+    open_stream(monkeypatch, stream, [])
+    parsed = read_qvd_header(Path("synthetic.qvd"), max_bytes=terminator + 1)
+    assert parsed.field_type("Amount") == "numeric"
+    assert len(stream.reads) > 1
+    remaining = terminator + 1
+    for requested, granted in stream.reads:
+        assert granted <= requested <= min(remaining, CHUNK)
+        remaining -= granted
+    assert remaining >= 0
+
+
+@pytest.mark.parametrize("max_bytes", [0, -1, -CHUNK])
+def test_non_positive_budget_is_rejected_before_opening(monkeypatch, max_bytes):
+    def fail_open(*args, **kwargs):
+        pytest.fail("read_qvd_header opened the file despite an empty byte budget")
+
+    monkeypatch.setattr(Path, "open", fail_open)
+    with pytest.raises(QvdHeaderError, match="budget"):
+        read_qvd_header(Path("synthetic.qvd"), max_bytes=max_bytes)
 
 
 def test_xml_entities_are_rejected():
