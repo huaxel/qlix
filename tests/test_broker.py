@@ -30,10 +30,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import json
 import os
-from .real_client import Document, QlikApiError, QlikEngineError, browser_page, end_proxy_session, engine_session, valid_base_url, write_private_json
-
-class QlikSessionLimitError(Exception):
-    pass
+from .real_client import Document, QlikApiError, QlikEngineError, QlikSessionLimitError, browser_page, end_proxy_session, engine_session, valid_base_url, write_private_json
 
 class FakePage:
     def __init__(self):
@@ -178,7 +175,11 @@ class EngineSession:
         return self
     async def destroy_session_object(self, obj):
         assert obj is self
+        if os.environ.get('FAKE_FRONTEND_INVENTORY') == 'session-limit':
+            raise QlikEngineError('cleanup on a refused session')
     async def get_layout(self):
+        if os.environ.get('FAKE_FRONTEND_INVENTORY') == 'session-limit':
+            raise QlikSessionLimitError('private inventory detail')
         if os.environ.get('FAKE_FRONTEND_INVENTORY') == 'incomplete':
             return {}
         field = 'private-live-field' if os.environ.get('FAKE_FRONTEND_INVENTORY') == 'drift' else 'demo'
@@ -1065,6 +1066,38 @@ class Lifecycle(unittest.TestCase):
             finally:
                 if self._call(env, "connections"):
                     self._call(env, "disconnect", "work")
+
+    def test_inventory_refusal_transitions_the_broker_to_cooldown(self):
+        app = "00000000-0000-0000-0000-000000000001"
+        url = "https://example.invalid/proxy"
+        spec = {
+            "version": 1,
+            "app": "pilot",
+            "dimensions": {},
+            "measures": {},
+            "sheets": {"existing": {"title": "Existing", "grid": [24, 12], "objects": {}}},
+        }
+        for op in ("export_app", "adopt_app"):
+            with self.subTest(op=op), tempfile.TemporaryDirectory() as tmp:
+                env = make_env(tmp, FAKE_FRONTEND_INVENTORY="session-limit")
+                try:
+                    self._call(env, "connect", "work", "--url", url, "--wait")
+                    with patch.dict(os.environ, {"QLIX_RUNTIME_DIR": env["QLIX_RUNTIME_DIR"]}):
+                        extra = {"spec": spec} if op == "adopt_app" else {}
+                        with self.assertRaises(ValueError) as error:
+                            broker.ask("work", op=op, app=app, endpoint=url, **extra)
+                        self.assertIn("Session limit during", str(error.exception))
+                        self.assertNotIn("private inventory detail", str(error.exception))
+                        status = broker.ask("work", op="status")
+                        self.assertEqual(status["state"], "session-limit")
+                        with self.assertRaisesRegex(ValueError, "cooldown"):
+                            broker.check_session_cooldown(url)
+                        with self.assertRaisesRegex(ValueError, "session-limit"):
+                            broker.ask("work", op="apps")
+                        self.assertEqual(broker.ask("work", op="status")["engine_socket_opens"], 1)
+                finally:
+                    if self._call(env, "connections"):
+                        self._call(env, "disconnect", "work")
 
     def test_policy_bound_app_reads_over_socket(self):
         app = "00000000-0000-0000-0000-000000000001"

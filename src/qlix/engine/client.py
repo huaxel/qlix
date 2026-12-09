@@ -50,6 +50,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote, urlparse
 
+from .session_objects import read_session_layout
 from .terminal_page import TerminalPageUnavailableError
 
 # A cell position on a sheet grid: (col, row, colspan, rowspan).
@@ -693,26 +694,21 @@ class Document:
                 "qAppObjectListDef": {"qType": "masterobject", "qData": {}},
             }
         )
-        try:
-            layout = await listing.get_layout()
-            result: dict[str, list[str]] = {}
-            for kind, key in (
-                ("dimension", "qDimensionList"),
-                ("measure", "qMeasureList"),
-                ("masterobject", "qAppObjectList"),
-            ):
-                items = (layout.get(key) or {}).get("qItems")
-                if not isinstance(items, list):
-                    raise QlikEngineError(f"Missing {kind} inventory.")
-                ids = [(item.get("qInfo") or {}).get("qId") for item in items]
-                if any(not isinstance(key, str) or not key for key in ids) or len(set(ids)) != len(
-                    ids
-                ):
-                    raise QlikEngineError(f"Invalid or duplicate {kind} IDs.")
-                result[kind] = [key for key in ids if isinstance(key, str)]
-            return result
-        finally:
-            await self.destroy_session_object(listing)
+        layout = await read_session_layout(listing, self.destroy_session_object)
+        result: dict[str, list[str]] = {}
+        for kind, key in (
+            ("dimension", "qDimensionList"),
+            ("measure", "qMeasureList"),
+            ("masterobject", "qAppObjectList"),
+        ):
+            items = (layout.get(key) or {}).get("qItems")
+            if not isinstance(items, list):
+                raise QlikEngineError(f"Missing {kind} inventory.")
+            ids = [(item.get("qInfo") or {}).get("qId") for item in items]
+            if any(not isinstance(key, str) or not key for key in ids) or len(set(ids)) != len(ids):
+                raise QlikEngineError(f"Invalid or duplicate {kind} IDs.")
+            result[kind] = [key for key in ids if isinstance(key, str)]
+        return result
 
     async def check_expression(self, expression: str) -> dict[str, Any]:
         """Ask the Engine to check expression syntax, fields, and dangerous references."""

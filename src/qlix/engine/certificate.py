@@ -9,11 +9,15 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from ipaddress import ip_address
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from .. import broker
 from .client import EngineSession, QlikEngineError, QlikSessionLimitError
+
+if TYPE_CHECKING:
+    from websockets.exceptions import ConnectionClosed
 
 
 def canonical_engine_endpoint(base: str) -> str:
@@ -34,10 +38,6 @@ def canonical_engine_endpoint(base: str) -> str:
     if ":" in host:
         host = f"[{host}]"
     return f"wss://{host}:{url.port}"
-
-
-def _engine_url(base: str, app: UUID | None) -> str:
-    return f"{canonical_engine_endpoint(base)}/app/{app or ''}"
 
 
 def _user_header(directory: str, user: str) -> str:
@@ -79,12 +79,34 @@ async def certificate_session(
     connect_ip: str | None = None,
 ) -> AsyncIterator[EngineSession]:
     """Use an approved endpoint and identity; optionally override only the TCP destination."""
-    url = _engine_url(base, app)
+    endpoint = canonical_engine_endpoint(base)
     identity = _user_header(user_directory, user_id)
     address = str(ip_address(connect_ip)) if connect_ip is not None else None
+    broker.check_session_cooldown(endpoint)
     transport = _CertificateTransport(_tls_context(cert_dir), identity, connect_ip=address)
-    async with EngineSession(transport, url) as session:
+    session = EngineSession(
+        transport,
+        f"{endpoint}/app/{app or ''}",
+        # Record at the RPC boundary, even if a caller handles or wraps the refusal.
+        on_rpc_session_limit=lambda: broker.note_session_limit(endpoint),
+    )
+    try:
+        await session.connect()
+    except QlikSessionLimitError:
+        broker.note_session_limit(endpoint)
+        raise
+    try:
         yield session
+    finally:
+        await session.close()
+
+
+def _closed_error(exc: ConnectionClosed) -> QlikEngineError:
+    if exc.rcvd is not None and exc.rcvd.code == 1001:
+        return QlikSessionLimitError(
+            "Engine closed the session (code 1001); do not retry in a loop."
+        )
+    return QlikEngineError("The direct Engine connection closed.")
 
 
 class _CertificateTransport:
@@ -145,11 +167,7 @@ class _CertificateTransport:
         try:
             message = json.loads(await self._socket.recv())
         except ConnectionClosed as exc:
-            if exc.rcvd is not None and exc.rcvd.code == 1001:
-                raise QlikSessionLimitError(
-                    "Engine closed the session (code 1001); do not retry in a loop."
-                ) from exc
-            raise QlikEngineError("The direct Engine connection closed.") from exc
+            raise _closed_error(exc) from exc
         except (ValueError, UnicodeError) as exc:
             raise QlikEngineError("The Engine sent invalid JSON.") from exc
         if not isinstance(message, dict):
@@ -207,7 +225,7 @@ class _CertificateTransport:
         except TimeoutError as exc:
             raise QlikEngineError("Timed out waiting for an Engine response.") from exc
         except ConnectionClosed as exc:
-            raise QlikEngineError("The direct Engine connection closed.") from exc
+            raise _closed_error(exc) from exc
         finally:
             self._pending.pop(request_id, None)
             if not reply.done():

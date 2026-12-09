@@ -221,6 +221,16 @@ text. During `app apply --phase frontend`, progress distinguishes planned entiti
 from individual writes that passed readback; a sheet can require more than one
 write. Reopen verification is reported separately. A finished reload poll is not proof of success: save and verification follow. A script deployment
 must keep the same run directory through save, reload, and frontend review.
+If the endpoint is busy, `app apply` leaves the previous phase intact; retry in
+the same run directory once the endpoint is free. If a phase has **started** but
+not verified, inspect its journal instead of replaying it. For a direct frontend
+apply, `reopen-unverified` in `journal.json` means same-session readback passed,
+not that the reopened app matched. Check `saved` to see whether a save was
+acknowledged. Legacy `dsl apply` verifies in the writing session only.
+
+A suspected session-limit refusal also starts a five-minute local cooldown for
+new PEM sessions to the same Engine endpoint, including reads.
+
 The explanation does not inspect that directory or approve a write; a clean
 plan does not prove which script produced the loaded model or that the browser
 rendered the result.

@@ -12,7 +12,6 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from . import broker
 from .artifacts import durable_json
 from .checks import check_frontend_spec
 from .dsl.compiler import compile_spec
@@ -26,7 +25,7 @@ from .dsl.runtime import (
     require_live_supported,
 )
 from .dsl.spec import FrontendSpec, parse_spec
-from .engine.client import Document, EngineSession, QlikSessionLimitError
+from .engine.client import Document, EngineSession
 from .engine.load_script import get_script
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_ERROR, EXIT_OK
 from .frontend_apply import RecoveryJournal
@@ -37,6 +36,7 @@ from .policy import (
     ResolvedTarget,
     TargetRequest,
     direct_endpoint,
+    direct_write_lease,
     open_direct_session,
     resolve_target,
 )
@@ -155,11 +155,16 @@ async def _apply(
     directory: Path,
     *,
     progress: Callable[[str], None] = lambda _: None,
+    on_leased: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     binding = _binding(target)
     journal = RecoveryJournal(directory, binding["endpoint"])
 
     def checkpoint(record: dict[str, Any]) -> None:
+        if record["status"] == "verified":
+            # The runtime verified its own session only; no ownership evidence yet.
+            record = {k: v for k, v in record.items() if k != "baseline"}
+            record["status"] = "reopen-unverified"
         journal.checkpoint(record)
         if record["status"] == "prepared":
             counts = review["plan"]["summary"]
@@ -172,9 +177,8 @@ async def _apply(
             if last["status"] == "verified":
                 progress(f"Write {len(attempts)} passed readback ({last['action']} {last['kind']})")
 
-    progress("Checking live frontend against the reviewed plan")
-    lease = broker.lock_endpoint(binding["endpoint"])
-    try:
+    with direct_write_lease(target, FRONTEND_APPLY, on_acquired=on_leased):
+        progress("Checking live frontend against the reviewed plan")
         async with open_direct_session(target, FRONTEND_APPLY) as session:
             doc = await session.open_doc(binding["appId"])
             if await _model_state(session, doc, review["scriptSha256"]) != review["lastReloadTime"]:
@@ -211,6 +215,8 @@ async def _apply(
             )
             if await _model_state(session, doc, review["scriptSha256"]) != review["lastReloadTime"]:
                 raise ReviewError("The app data model changed during frontend reopen verification.")
+            if snapshot["modelFields"] != review["snapshot"]["modelFields"]:
+                raise ReviewError("Reopened app field inventory differs from the frontend review.")
             replay = plan_frontend(
                 spec,
                 snapshot,
@@ -225,13 +231,9 @@ async def _apply(
                     "Reopened app did not match the saved frontend; inspect recovery artifacts."
                 )
         durable_json(directory / "baseline.json", result["baseline"])
+        journal.checkpoint(result)
         progress("Reopen check passed; ownership baseline written")
         return {"status": "verified", "saved": result["saved"], "reviewHash": review["reviewHash"]}
-    except QlikSessionLimitError:
-        broker.note_session_limit(binding["endpoint"])
-        raise
-    finally:
-        os.close(lease)
 
 
 def run(args: argparse.Namespace) -> int:

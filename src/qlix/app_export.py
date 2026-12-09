@@ -9,7 +9,7 @@ from typing import Any
 
 from .artifacts import durable_bytes
 from .dsl.runtime import ApplyError, capture_live, inspection_documents
-from .engine.client import Document, EngineSession, QlikEngineError
+from .engine.client import Document, EngineSession, QlikEngineError, QlikSessionLimitError
 from .engine.inspection import list_variables
 from .manifest import load_manifest
 from .policy import (
@@ -131,6 +131,8 @@ async def broker_export(doc: Document, app: str, endpoint: str) -> dict[str, Any
         raise ValueError(
             "The Engine inventory is incomplete or inconsistent; no export written."
         ) from None
+    except QlikSessionLimitError:
+        raise QlikSessionLimitError("Session limit during export; no export written.") from None
     except QlikEngineError:
         raise ValueError("The Engine refused the export; no export written.") from None
 

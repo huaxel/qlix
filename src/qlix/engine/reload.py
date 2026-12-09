@@ -29,6 +29,33 @@ def _check_progress(reply: object) -> tuple[bool, int]:
     return progress.get("qFinished") is True, len(progress["qErrorData"])
 
 
+def _require_clean_reload(reply: object, *, finished: bool, errors_seen: bool) -> None:
+    """Only a successful reply and clean progress observed through termination prove completion."""
+    if not finished:
+        raise ReloadUncertainError(
+            "Engine did not confirm terminal reload progress; do not retry yet."
+        )
+    if not isinstance(reply, dict) or not isinstance(reply.get("qResult"), dict):
+        raise ReloadUncertainError("Engine did not return a reload result.")
+    result = reply["qResult"]
+    failure = result.get("qFailureData")
+    memory = result.get("qEndedWithMemoryConstraint", False)
+    # FailureData documents qErrors only. An unknown diagnostic is not proof
+    # of a clean reload, even when the recognized error list is empty.
+    if failure is not None and (
+        not isinstance(failure, dict)
+        or failure.keys() - {"qErrors"}
+        or ("qErrors" in failure and not isinstance(failure["qErrors"], list))
+    ):
+        raise ReloadUncertainError(
+            "Engine returned malformed or unrecognized post-load diagnostics."
+        )
+    if type(result.get("qSuccess")) is not bool or type(memory) is not bool:
+        raise ReloadUncertainError("Engine did not return valid reload status flags.")
+    if not result["qSuccess"] or memory or (failure and failure.get("qErrors")) or errors_seen:
+        raise ReloadRejectedError("Engine reported reload or indexing errors; do not save.")
+
+
 async def reload_open_document(
     session: ReloadSession,
     handle: int,
@@ -88,29 +115,7 @@ async def reload_open_document(
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-    if not finished:
-        raise ReloadUncertainError(
-            "Engine did not confirm terminal reload progress; do not retry yet."
-        )
-    if not isinstance(reply, dict) or not isinstance(reply.get("qResult"), dict):
-        raise ReloadUncertainError("Engine did not return a reload result.")
-    result = reply["qResult"]
-    failure = result.get("qFailureData")
-    memory = result.get("qEndedWithMemoryConstraint", False)
-    # FailureData documents qErrors only. An unknown diagnostic is not proof
-    # of a clean reload, even when the recognized error list is empty.
-    if failure is not None and (
-        not isinstance(failure, dict)
-        or failure.keys() - {"qErrors"}
-        or ("qErrors" in failure and not isinstance(failure["qErrors"], list))
-    ):
-        raise ReloadUncertainError(
-            "Engine returned malformed or unrecognized post-load diagnostics."
-        )
-    if type(result.get("qSuccess")) is not bool or type(memory) is not bool:
-        raise ReloadUncertainError("Engine did not return valid reload status flags.")
-    if not result["qSuccess"] or memory or (failure and failure.get("qErrors")) or errors_seen:
-        raise ReloadRejectedError("Engine reported reload or indexing errors; do not save.")
+    _require_clean_reload(reply, finished=finished, errors_seen=errors_seen)
 
 
 async def monitored_reload(
@@ -147,10 +152,15 @@ async def monitored_reload(
     )
     deadline = asyncio.get_running_loop().time() + timeout_seconds
 
-    async def progress() -> dict[str, Any]:
+    errors_seen = False
+
+    async def progress() -> bool:
+        nonlocal errors_seen
         value = await session.rpc(-1, "GetProgress", [0], timeout_ms=10000)
         record({"event": "progress", "value": value})
-        return value.get("qProgressData", value)
+        finished, count = _check_progress(value)
+        errors_seen |= count > 0
+        return finished
 
     try:
         while not task.done():
@@ -161,13 +171,8 @@ async def monitored_reload(
             if not done:
                 await progress()
         result = await task
-        final_progress = await progress()
-        if (
-            result.get("qResult", {}).get("qSuccess") is not True
-            or final_progress.get("qFinished") is not True
-            or final_progress.get("qErrorData")
-        ):
-            raise RuntimeError("Temporary reload did not finish successfully")
+        finished = await progress()
+        _require_clean_reload(result, finished=finished, errors_seen=errors_seen)
         record({"event": "complete", "result": result})
         return result
     except BaseException:
