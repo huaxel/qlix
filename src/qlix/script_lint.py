@@ -19,9 +19,10 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from .qvd_header import FieldType, QvdHeader, QvdHeaderError, read_qvd_header, read_qvd_schema
+from .qvd_lineage import is_literal_library_qvd, required_qvd_prefix, resolve_assumed_qvd
 from .reference import Reference, parse_arity
 
 Severity = Literal["error", "warning"]
@@ -31,7 +32,8 @@ KIND = "qlix/script-lint"
 
 LIMITATIONS = [
     "Static text analysis only: no Engine syntax check, reload, or data validation.",
-    "Dynamic $(variable) expansions are not resolved; calls with them are not checked for arity or argument types.",
+    "Only explicit leading QVD path prefixes can be assumed; other dynamic paths are not resolved.",
+    "Calls containing dollar-sign expansions are not checked for arity or argument types.",
     "RESIDENT type evidence is limited to direct field passthrough from a simple preceding LOAD.",
     "Field types come only from readable QVD headers; lib:// sources need explicit bindings.",
     "A function absent from both the reference and the script-function list is a warning.",
@@ -303,7 +305,7 @@ def _statements(tokens: Sequence[Token]) -> Iterable[list[Token]]:
         yield current
 
 
-def _find_depth0(tokens: Sequence[Token], wanted: str) -> int | None:
+def _top_level_words(tokens: Sequence[Token]) -> Iterable[tuple[int, str]]:
     depth = 0
     for index, token in enumerate(tokens):
         if token.kind == "punct":
@@ -311,24 +313,18 @@ def _find_depth0(tokens: Sequence[Token], wanted: str) -> int | None:
                 depth += 1
             elif token.value in {")", "}"}:
                 depth = max(depth - 1, 0)
-            continue
-        if depth == 0 and token.kind == "ident" and token.value.upper() == wanted:
-            return index
-    return None
+        elif depth == 0 and token.kind == "ident":
+            yield index, token.value.upper()
+
+
+def _find_depth0(tokens: Sequence[Token], wanted: str) -> int | None:
+    return next((index for index, word in _top_level_words(tokens) if word == wanted), None)
 
 
 def _last_depth0(tokens: Sequence[Token], wanted: str) -> int | None:
-    """Return the last top-level identifier with this name, if any."""
-    found: int | None = None
-    depth = 0
-    for index, token in enumerate(tokens):
-        if token.kind == "punct":
-            if token.value in {"(", "{"}:
-                depth += 1
-            elif token.value in {")", "}"}:
-                depth = max(depth - 1, 0)
-            continue
-        if depth == 0 and token.kind == "ident" and token.value.upper() == wanted:
+    found = None
+    for index, word in _top_level_words(tokens):
+        if word == wanted:
             found = index
     return found
 
@@ -471,16 +467,7 @@ def bind_qvd_sources(values: Sequence[str]) -> dict[str, QvdHeader]:
     bindings: dict[str, QvdHeader] = {}
     for value in values:
         uri, separator, local = value.partition("=")
-        parts = uri.removeprefix("lib://").split("/")
-        if (
-            not separator
-            or not uri.startswith("lib://")
-            or len(parts) < 2
-            or not uri.lower().endswith(".qvd")
-            or any(part in {"", ".", ".."} for part in parts)
-            or any(char in uri for char in ("$(", "*", "?", "\\", "\n", "\r", "\x00"))
-            or not local
-        ):
+        if not separator or not local or not is_literal_library_qvd(uri):
             raise ValueError(
                 "--qvd-source requires a literal lib://LIB/PATH.qvd=LOCAL_QVD_OR_SCHEMA binding."
             )
@@ -512,6 +499,8 @@ def _source_fields(
     notes: list[dict[str, object]],
     qvd_sources: Mapping[str, QvdHeader],
     qvd_root: Path | None,
+    qvd_prefixes: Mapping[str, str],
+    qvd_inputs: list[dict[str, object]],
 ) -> _FieldTypes:
     """Read the fields a LOAD statement draws from, when that is knowable."""
     resident = _last_depth0(tokens, "RESIDENT")
@@ -523,7 +512,7 @@ def _source_fields(
     origin = _last_depth0(tokens, "FROM")
     if origin is not None and origin + 1 < len(tokens):
         path_token = tokens[origin + 1]
-        if path_token.kind not in {"bracket", "string"}:
+        if path_token.kind not in {"bracket", "string", "ident"}:
             return {}
         # Only treat an explicit FROM <path> (qvd) clause as a QVD reader.
         options = tokens[origin + 2 : origin + 4]
@@ -535,15 +524,42 @@ def _source_fields(
             or options[1].value.lower() != "qvd"
         ):
             return {}
-        value = _name(path_token) if path_token.kind == "bracket" else path_token.value[1:-1]
+        value = path_token.value[1:-1] if path_token.kind == "string" else _name(path_token)
+        assumed = None
+        if "$(" in value:
+            assumed = resolve_assumed_qvd(value, qvd_prefixes)
+            if assumed is None:
+                variable = required_qvd_prefix(value)
+                notes.append(
+                    {
+                        "code": "qvd_source_unverified",
+                        "line": path_token.line,
+                        **(
+                            {"requiredPrefix": variable}
+                            if variable is not None and variable not in qvd_prefixes
+                            else {}
+                        ),
+                    }
+                )
+                return {}
+            value = assumed
         if value.startswith("lib://"):
             header = qvd_sources.get(value)
             if header is None:
-                notes.append({"code": "qvd_source_unverified", "line": path_token.line})
+                notes.append(
+                    {
+                        "code": "qvd_source_unverified",
+                        "line": path_token.line,
+                        **({"requiredBinding": value} if is_literal_library_qvd(value) else {}),
+                    }
+                )
                 return {}
+            if assumed is not None:
+                notes.append({"code": "qvd_prefix_assumed", "line": path_token.line})
         else:
             path = _resolve_qvd(value, base_dir)
             if path is None or path.suffix.lower() != ".qvd":
+                notes.append({"code": "qvd_source_unverified", "line": path_token.line})
                 return {}
             try:
                 resolved = path.resolve()
@@ -562,33 +578,43 @@ def _source_fields(
                 notes.append(
                     {
                         "code": "qvd_unreadable",
+                        "line": path_token.line,
                         "file": str(path),
                         "message": str(exc),
                     }
                 )
                 return {}
+        qvd_inputs.append(
+            {
+                "line": path_token.line,
+                "kind": header.evidence_kind,
+                "sha256": header.evidence_sha256,
+            }
+        )
         return {field.name: field.type for field in header.fields}
     return {}
 
 
-def _load_items(tokens: Sequence[Token], load_index: int) -> tuple[list[list[Token]], int]:
-    """Return the LOAD field items and the index where the source clause starts."""
-    end = len(tokens)
-    for index in range(load_index + 1, len(tokens)):
-        token = tokens[index]
-        if token.kind == "ident" and token.value.upper() in {
-            "FROM",
-            "RESIDENT",
-            "WHERE",
-            "GROUP",
-            "ORDER",
-            "WHILE",
-            "INLINE",
-            "SQL",
-        }:
-            end = index
-            break
-    return _split_top_level(tokens[load_index + 1 : end]), end
+_LOAD_CLAUSES = {
+    "FROM",
+    "RESIDENT",
+    "WHERE",
+    "GROUP",
+    "ORDER",
+    "WHILE",
+    "INLINE",
+    "SQL",
+    "AUTOGENERATE",
+}
+
+
+def _load_items(body: Sequence[Token]) -> list[list[Token]]:
+    """Return the projected field items before any source or filter clause."""
+    end = next(
+        (index for index, word in _top_level_words(body) if word in _LOAD_CLAUSES), len(body)
+    )
+    start = int(bool(body and body[0].kind == "ident" and body[0].value.upper() == "DISTINCT"))
+    return _split_top_level(body[start:end])
 
 
 def _split_alias(item: Sequence[Token]) -> tuple[list[Token], str | None]:
@@ -602,10 +628,52 @@ def _split_alias(item: Sequence[Token]) -> tuple[list[Token], str | None]:
                 depth = max(depth - 1, 0)
             continue
         if depth == 0 and token.kind == "ident" and token.value.upper() == "AS":
-            if index + 1 < len(item) and item[index + 1].kind in {"ident", "bracket"}:
+            if index + 2 == len(item) and item[index + 1].kind in {"ident", "bracket"}:
                 return list(item[:index]), _name(item[index + 1])
             return [], None
     return list(item), None
+
+
+def _project_passthrough(body: Sequence[Token], source: _FieldTypes) -> _FieldTypes:
+    """Preserve types only for unchanged fields and unambiguous aliases."""
+    if not source:
+        return {}
+    fields: _FieldTypes = {}
+    claimed: set[str] = set()
+    ambiguous: set[str] = set()
+    wildcard = False
+    for item in _load_items(body):
+        if any("$(" in token.value or token.value == "$" for token in item):
+            return {}
+        expression, alias = _split_alias(item)
+        if not expression:
+            return {}
+        if len(expression) == 1:
+            token = expression[0]
+            if token.kind == "punct" and token.value == "*" and alias is None:
+                if wildcard:
+                    return {}
+                wildcard = True
+                continue
+            if token.kind in {"ident", "bracket"}:
+                name = _name(token)
+                output = name if alias is None else alias
+                if output in claimed:
+                    ambiguous.add(output)
+                claimed.add(output)
+                if name in source:
+                    fields[output] = source[name]
+                continue
+        if alias is None:
+            # Unnamed expressions can have Engine-generated field names.
+            return {}
+        if alias in claimed:
+            ambiguous.add(alias)
+        claimed.add(alias)
+    if wildcard:
+        ambiguous.update(claimed & source.keys())
+        fields.update(source)
+    return {name: field_type for name, field_type in fields.items() if name not in ambiguous}
 
 
 def _check_call(
@@ -670,6 +738,28 @@ def _check_call(
     return findings
 
 
+_MISSING_QVD_CODES = frozenset({"qvd_source_unverified", "qvd_unreadable"})
+
+
+def _note_unchecked_interpretations(
+    notes: Iterable[dict[str, object]], calls: Sequence[Call]
+) -> None:
+    """Record candidate call sites, not inferred field types or formula text."""
+    blocked = [note for note in notes if note["code"] in _MISSING_QVD_CODES]
+    if not blocked:
+        return
+    locations = [
+        {"function": call.name, "line": call.line, "column": call.column}
+        for call in calls
+        if call.name.lower() in _INTERPRET_FUNCTIONS
+        and not call.has_expansion
+        and _first_argument_field(call) is not None
+    ]
+    if locations:
+        for note in blocked:
+            note["interpretationCalls"] = locations
+
+
 def lint_script(
     text: str,
     *,
@@ -678,12 +768,18 @@ def lint_script(
     warn_only: bool = False,
     qvd_sources: Mapping[str, QvdHeader] | None = None,
     qvd_root: Path | None = None,
+    qvd_prefixes: Mapping[str, str] | None = None,
+    require_qvd_evidence: bool = False,
 ) -> dict[str, object]:
     """Lint one script and return a stable, JSON-ready report."""
+    if require_qvd_evidence and warn_only:
+        raise ValueError("Cannot require QVD evidence in warn-only mode.")
     bindings = {} if qvd_sources is None else qvd_sources
+    prefixes = {} if qvd_prefixes is None else qvd_prefixes
     root = qvd_root.resolve() if qvd_root is not None else None
     tokens = tokenize(text)
     notes: list[dict[str, object]] = []
+    qvd_inputs: list[dict[str, object]] = []
     prior: tuple[str, _FieldTypes] | None = None
     observed_labels: set[str] = set()
     may_have_tables = False
@@ -708,15 +804,28 @@ def lint_script(
                 may_have_tables = True
             calls.extend((call, {}) for call in find_calls(statement))
             continue
-        body = statement[load_index + 1 :]
-        # A preceding LOAD consumes the projection of another LOAD, not the
-        # bare QVD named at the end of the combined statement.
-        source = (
-            _source_fields(body, base_dir, previous, notes, bindings, root)
-            if _find_depth0(body, "LOAD") is None
-            else {}
+        # Walk a preceding LOAD chain from its actual source towards the output.
+        # Never pass the bare QVD schema straight through a calculated layer.
+        starts = [index for index, word in _top_level_words(statement) if word == "LOAD"]
+        layers = [
+            statement[start + 1 : end]
+            for start, end in zip(starts, [*starts[1:], len(statement)], strict=True)
+        ]
+        note_count = len(notes)
+        source = _source_fields(
+            layers[-1], base_dir, previous, notes, bindings, root, prefixes, qvd_inputs
         )
-        calls.extend((call, source) for call in find_calls(body))
+        for layer_index, body in enumerate(reversed(layers)):
+            if layer_index and any(
+                word in {"FROM", "RESIDENT", "INLINE", "AUTOGENERATE"}
+                for _, word in _top_level_words(body)
+            ):
+                source = {}  # Do not infer input fields for an ambiguous layer boundary.
+            body_calls = find_calls(body)
+            if layer_index == 0:
+                _note_unchecked_interpretations(notes[note_count:], body_calls)
+            calls.extend((call, source) for call in body_calls)
+            source = {} if field_rewrites else _project_passthrough(body, source)
         prefix = statement[:load_index]
         label = _simple_label(prefix)
         # Later plain LOADs can implicitly concatenate into an older table.
@@ -727,29 +836,31 @@ def lint_script(
         observed_labels.add(label)
         if not source or not isolated or field_rewrites:
             continue
-        items, _ = _load_items(statement, load_index)
-        produced: _FieldTypes = {}
-        for item in items:
-            expression, alias = _split_alias(item)
-            if len(expression) != 1:
-                continue
-            token = expression[0]
-            if token.kind == "punct" and token.value == "*" and alias is None:
-                produced.update(source)
-            elif token.kind in {"ident", "bracket"}:
-                name = _name(token)
-                if name in source:
-                    produced[alias if alias is not None else name] = source[name]
-        prior = (label, produced)
+        prior = (label, source)
 
     findings: list[Finding] = []
     seen: set[tuple[str, int, int]] = set()
-    for call, context in calls:
+    for call, context in sorted(calls, key=lambda entry: (entry[0].line, entry[0].column)):
         identity = (call.name.lower(), call.line, call.column)
         if identity in seen:
             continue
         seen.add(identity)
         findings.extend(_check_call(call, context, reference))
+    if require_qvd_evidence:
+        for note in notes:
+            line = note.get("line")
+            if note["code"] in {"qvd_source_unverified", "qvd_unreadable"} and isinstance(
+                line, int
+            ):
+                findings.append(
+                    Finding(
+                        "qvd_evidence_missing",
+                        "error",
+                        line,
+                        1,
+                        "No readable QVD metadata for this load; supply a local QVD or schema binding.",
+                    )
+                )
     if warn_only:
         findings = [
             Finding(item.code, "warning", item.line, item.column, item.message) for item in findings
@@ -766,12 +877,15 @@ def lint_script(
         "findings": [item.as_dict() for item in findings],
         "notes": notes,
         "limitations": LIMITATIONS,
+        **({"qvdInputs": qvd_inputs} if qvd_inputs else {}),
+        **({"qvdPrefixAssumptions": dict(sorted(prefixes.items()))} if prefixes else {}),
         **(
             {
                 "reference": {
                     "engineVersion": reference.engine_version,
                     "syncedAt": reference.synced_at,
                     "functionCount": len(reference.functions),
+                    **({"sha256": reference.file_sha256} if reference.file_sha256 else {}),
                     **(
                         {"captureSha256": reference.capture_sha256}
                         if reference.capture_sha256
@@ -783,3 +897,91 @@ def lint_script(
             else {}
         ),
     }
+
+
+def summarize_missing_qvd_evidence(
+    reports: Iterable[dict[str, object]],
+) -> dict[str, object] | None:
+    """Group missing input evidence, without retaining source text or local values."""
+    bindings: dict[str, dict[str, Any]] = {}
+    prefixes: dict[str, dict[str, Any]] = {}
+    other = 0
+    other_calls = 0
+    for report in reports:
+        notes = report.get("notes")
+        if not isinstance(notes, list):
+            continue
+        for note in notes:
+            if note["code"] not in _MISSING_QVD_CODES:
+                continue
+            blocked_calls = note.get("interpretationCalls", [])
+            uri, variable = note.get("requiredBinding"), note.get("requiredPrefix")
+            if isinstance(uri, str):
+                group, key, label = bindings, uri, "uri"
+            elif isinstance(variable, str):
+                group, key, label = prefixes, variable, "variable"
+            else:
+                other += 1
+                other_calls += len(blocked_calls)
+                continue
+            if key not in group:
+                site = {"line": note["line"]}
+                if "file" in report:
+                    site["file"] = report["file"]
+                group[key] = {label: key, "occurrences": 0, "firstLocation": site}
+            group[key]["occurrences"] += 1
+            if blocked_calls:
+                entry = group[key]
+                entry["interpretationCalls"] = entry.get("interpretationCalls", 0) + len(
+                    blocked_calls
+                )
+    if not (bindings or prefixes or other):
+        return None
+    return {
+        "missingBindings": [bindings[key] for key in sorted(bindings)],
+        "missingPrefixes": [prefixes[key] for key in sorted(prefixes)],
+        "otherMissingOccurrences": other,
+        **({"otherInterpretationCalls": other_calls} if other_calls else {}),
+    }
+
+
+def attach_lint_scope(
+    report: dict[str, object],
+    includes: list[dict[str, object]],
+    lineage: dict[str, Any] | None,
+    *,
+    warn_only: bool = False,
+    require_qvd_evidence: bool = False,
+) -> str:
+    """Record aggregate lint status separately from the main file's own status."""
+    lineage = lineage or {}
+    unchecked = any(
+        item["status"] in {"external", "dynamic"} for item in lineage.get("includes", ())
+    )
+    issues = lineage.get("issues", [])
+    reports = [report, *sorted(includes, key=lambda item: str(item["file"]))]
+    if (missing := summarize_missing_qvd_evidence(reports)) is not None:
+        report["qvdEvidence"] = missing
+    if (
+        any(item["status"] == "errors" for item in reports)
+        or (issues and not warn_only)
+        or (unchecked and require_qvd_evidence)
+    ):
+        status = "errors"
+    elif issues or any(item["status"] == "warnings" for item in reports):
+        status = "warnings"
+    elif unchecked or any(item["notes"] or "reference" not in item for item in reports):
+        status = "not_verified"
+    else:
+        status = "ok"
+    scope = {"status": status, "filesChecked": len(reports)}
+    report["scope"] = scope
+    if includes:
+        report["includes"] = reports[1:]
+    if unchecked:
+        report["includesNotVerified"] = True
+        if require_qvd_evidence:
+            scope["reason"] = "unchecked_includes"
+    if issues:
+        report["lineageIssues"] = issues
+    return status

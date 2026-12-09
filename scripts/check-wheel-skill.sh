@@ -19,9 +19,14 @@ uv export --project "$root" --frozen --no-dev --no-emit-project --no-hashes \
 uv venv "$smoke/venv"
 uv pip install --python "$smoke/venv/bin/python" -c "$smoke/constraints.txt" "$wheel"
 cd -- "$smoke"
+unset PYTHONPATH PYTHONHOME  # Import the wheel, not an editable checkout from the environment.
 HOME="$smoke/empty-home" XDG_CONFIG_HOME="$smoke/empty-config" \
     QLIX_RUNTIME_DIR="$smoke/empty-runtime" "$smoke/venv/bin/qlix" skill > guide.md
 cmp guide.md "$expected"
+cp -- "$root/examples/synthetic-smoke.yaml" sheets.yaml
+HOME="$smoke/empty-home" XDG_CONFIG_HOME="$smoke/empty-config" \
+    QLIX_RUNTIME_DIR="$smoke/empty-runtime" QLIX_FUNCTIONS= QLIX_POLICY_FILE= \
+    "$smoke/venv/bin/python" "$root/scripts/check-wheel-authoring.py" "$smoke/venv/bin/qlix"
 test ! -e "$smoke/empty-home"
 test ! -e "$smoke/empty-config"
 test ! -e "$smoke/empty-runtime"

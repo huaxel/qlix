@@ -43,7 +43,15 @@ if TYPE_CHECKING:
 
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 MAX_APP_READ_REPLY_BYTES = 16 * 1024 * 1024
-_BOUNDED_APP_READS = frozenset({"export_app", "adopt_app"})
+_BOUNDED_APP_READS = frozenset(
+    {
+        "export_app",
+        "adopt_app",
+        "check_frontend_for_plan",
+        "check_script_for_target",
+        "script_plan_for_target",
+    }
+)
 SESSION_LIMIT_BACKOFF_SECONDS = 300
 BACKENDS = ("playwright", "terminal-browser", "chrome-cdp")
 
@@ -798,9 +806,13 @@ async def serve(
             "app_inventory",
             "script_hash",
             "script_plan_basis",
+            "script_plan_for_target",
+            "script_checked_plan_basis",
+            "check_script_for_target",
             "functions",
             "check_script",
             "check_frontend",
+            "check_frontend_for_plan",
             "preflight_app",
             "export_app",
             "adopt_app",
@@ -810,10 +822,17 @@ async def serve(
             "qrs_masters",
         ):
             raise ValueError("unknown operation")
-        if op in {"check_script", "check_frontend", "preflight_app"} and not isinstance(
-            req.get("text"), str
-        ):
+        if op in {
+            "check_script",
+            "check_frontend",
+            "check_frontend_for_plan",
+            "preflight_app",
+            "script_checked_plan_basis",
+            "check_script_for_target",
+        } and not isinstance(req.get("text"), str):
             raise ValueError("missing check input")
+        if op == "script_plan_for_target" and "text" in req and not isinstance(req["text"], str):
+            raise ValueError("Checked script planning requires script text.")
         if op == "qrs_apps":
             from qlix.engine.qrs import list_apps
 
@@ -853,6 +872,16 @@ async def serve(
             )
         if op == "preflight_app":
             check_preflight_endpoint(req.get("endpoint"), url)
+        syntax = None
+        if op in {"script_checked_plan_basis", "check_script_for_target"} or (
+            op == "script_plan_for_target" and "text" in req
+        ):
+            from qlix.checks import check_script
+
+            async with isolated_session(app) as temporary_session:
+                syntax = await check_script(temporary_session, req["text"])
+            if op == "check_script_for_target" or not syntax["valid"]:
+                return {"appId": app, "endpoint": url, "syntax": syntax}
         route = app or "engineData"
         seeds: list[str] = []
         if op == "check_script":
@@ -885,7 +914,7 @@ async def serve(
                 from qlix.engine.qrs import snapshot_masters
 
                 return await snapshot_masters(page, url, doc)
-            if op == "check_frontend":
+            if op in {"check_frontend", "check_frontend_for_plan"}:
                 from qlix.checks import check_frontend
 
                 return await check_frontend(doc, req["text"])
@@ -919,13 +948,20 @@ async def serve(
                 from qlix.app_inventory import read_inventory
 
                 return await read_inventory(session, doc, transport="broker", connection=name)
-            if op in {"script_hash", "script_plan_basis"}:
+            if op in {
+                "script_hash",
+                "script_plan_basis",
+                "script_checked_plan_basis",
+                "script_plan_for_target",
+            }:
                 from qlix.engine.load_script import get_script
 
                 script = await get_script(session, doc.handle)
                 digest = {"appId": app, "sha256": hashlib.sha256(script.encode()).hexdigest()}
-                if op == "script_plan_basis":
+                if op != "script_hash":
                     digest["endpoint"] = url
+                if syntax is not None:
+                    return {**digest, "syntax": syntax}
                 return digest
             from qlix.engine.inspection import list_fields, list_sheets
 

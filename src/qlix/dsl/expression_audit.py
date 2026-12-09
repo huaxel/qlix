@@ -51,9 +51,19 @@ def _engine_expression(expression: str) -> str:
     return expression[1:] if expression.startswith("=") else expression
 
 
-def _object_expressions(obj: ObjectSpec, prefix: str) -> list[ExpressionUse]:
+def _object_expressions(obj: ObjectSpec, prefix: str, *, authored: bool) -> list[ExpressionUse]:
     """Collect the expressions one object declares, in declaration order."""
     uses: list[ExpressionUse] = []
+    if authored:
+        # The Hub can store localization expansions in listbox child titles.
+        # Check authored structure without treating such titles as Engine-only expressions.
+        for key, options in (obj.listbox_options or {}).items():
+            if options.title_expression is not None:
+                uses.append(
+                    ExpressionUse(
+                        f"{prefix}.listbox_options.{key}.title_expression", options.title_expression
+                    )
+                )
     for index, layer in enumerate(obj.map_layers or []):
         if layer.sort_expression is not None:
             uses.append(
@@ -203,6 +213,14 @@ def _object_expressions(obj: ObjectSpec, prefix: str) -> list[ExpressionUse]:
                         _engine_expression(expression),
                     )
                 )
+    for key, criterion in (obj.pivot_sort_criterion or {}).items():
+        if criterion.expression is not None:
+            uses.append(
+                ExpressionUse(
+                    f"{prefix}.pivot_sort_criterion.{key}.expression",
+                    _engine_expression(criterion.expression),
+                )
+            )
     if obj.tooltip is not None:
         uses.extend(
             ExpressionUse(f"{prefix}.tooltip.{name}", _engine_expression(expression))
@@ -233,8 +251,8 @@ def _object_expressions(obj: ObjectSpec, prefix: str) -> list[ExpressionUse]:
     return uses
 
 
-def collect_expressions(spec: FrontendSpec) -> list[ExpressionUse]:
-    """Collect master and object expressions in a stable declaration order."""
+def collect_expressions(spec: FrontendSpec, *, authored: bool = False) -> list[ExpressionUse]:
+    """Collect expressions in declaration order, optionally before measure expansion."""
     uses: list[ExpressionUse] = []
     for key, dimension in spec.dimensions.items():
         if dimension.expression is not None:
@@ -251,7 +269,8 @@ def collect_expressions(spec: FrontendSpec) -> list[ExpressionUse]:
                 )
             )
     for key, measure in spec.measures.items():
-        uses.append(ExpressionUse(f"measures.{key}.expression", _measure_expression(measure, spec)))
+        expression = measure.expression if authored else _measure_expression(measure, spec)
+        uses.append(ExpressionUse(f"measures.{key}.expression", expression))
         if measure.label_expression is not None:
             uses.append(
                 ExpressionUse(
@@ -267,7 +286,11 @@ def collect_expressions(spec: FrontendSpec) -> list[ExpressionUse]:
                     ExpressionUse(f"sheets.{sheet_key}.{attribute}", _engine_expression(expression))
                 )
         for object_key, obj in sheet.resolved_objects():
-            uses.extend(_object_expressions(obj, f"sheets.{sheet_key}.objects.{object_key}"))
+            uses.extend(
+                _object_expressions(
+                    obj, f"sheets.{sheet_key}.objects.{object_key}", authored=authored
+                )
+            )
     return uses
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import glob
 import re
 from bisect import bisect_right
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -296,7 +297,9 @@ def _classify(target: str, qualifiers: list[str]) -> str:
 
 
 class _Analysis:
-    def __init__(self, *, follow_includes: bool = True) -> None:
+    def __init__(
+        self, *, follow_includes: bool = True, on_include: Callable[[Path, str], None] | None = None
+    ) -> None:
         self.files: list[str] = []
         self.tables: list[dict[str, Any]] = []
         self.inputs: list[dict[str, Any]] = []
@@ -310,6 +313,7 @@ class _Analysis:
         self._labels: dict[str, dict[str, Any]] = {}
         self._walked: set[Path] = set()
         self._follow_includes = follow_includes
+        self._on_include = on_include
         self._root: Path | None = None
 
     def issue(self, code: str, detail: str, file: str, line: int) -> None:
@@ -317,13 +321,16 @@ class _Analysis:
 
     def walk(self, path: Path, stack: tuple[Path, ...], display: str) -> None:
         try:
-            source = path.read_text(encoding="utf-8-sig")
+            source = path.read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise LineageError(f"Cannot read script {display}: {exc}") from exc
+        if len(stack) > 1 and self._on_include is not None:
+            self._on_include(path, source)
         self.walked(source, path, stack, display)
 
     def walked(self, source: str, path: Path, stack: tuple[Path, ...], display: str) -> None:
         self.files.append(display)
+        source = source.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
         masked = _mask(source)
         visible = _mask(source, blank_expansions=False, blank_strings=False)
         starts = _line_starts(masked)
@@ -676,22 +683,30 @@ class _Analysis:
 
 
 def analyze_path(
-    path: Path, *, follow_includes: bool = True, root: Path | None = None
+    path: Path,
+    *,
+    follow_includes: bool = True,
+    root: Path | None = None,
+    on_include: Callable[[Path, str], None] | None = None,
+    source: str | None = None,
 ) -> dict[str, Any]:
     """Analyze one script, optionally following literal INCLUDE paths.
 
     With ``root``, an include that resolves outside that directory is reported
     as ``external`` instead of being read, which keeps a manifest check inside
-    the tracked tree.
+    the tracked tree. ``on_include`` receives each successfully read child privately.
     """
     resolved = path.resolve()
     if not resolved.is_file():
         raise LineageError(f"Script is not a readable file: {path}")
-    analysis = _Analysis(follow_includes=follow_includes)
+    analysis = _Analysis(follow_includes=follow_includes, on_include=on_include)
     if root is not None:
         analysis._root = root.resolve()
     analysis._walked.add(resolved)
-    analysis.walk(resolved, (resolved,), str(resolved))
+    if source is None:
+        analysis.walk(resolved, (resolved,), str(resolved))
+    else:
+        analysis.walked(source, resolved, (resolved,), str(resolved))
     return analysis.report()
 
 

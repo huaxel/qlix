@@ -2980,8 +2980,12 @@ def _blank_reference_mirrors(
 
 def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
     """Compile a validated FrontendSpec into a deterministic Qlik properties payload."""
+    # The expression inventory shares this compiler's measure expansion.
+    from .expression_structure import validate_expression_structure
+
     # Ensure inputs are not mutated
     spec_copy = parse_spec(spec.model_dump())
+    validate_expression_structure(spec_copy)
     app = spec_copy.app
     measure_expression_map = {
         key: _measure_expression(measure, spec_copy) for key, measure in spec_copy.measures.items()

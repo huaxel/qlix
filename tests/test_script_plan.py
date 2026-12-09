@@ -5,8 +5,10 @@ from uuid import UUID
 import pytest
 
 from qlix import broker
+from qlix.checks import script_syntax_locations
 from qlix.cli import main
-from qlix.script_plan import plan_script
+from qlix.script_apply import verify_review
+from qlix.script_plan import plan_script, require_syntax_acceptance
 
 APP = UUID("00000000-0000-0000-0000-000000000001")
 ENDPOINT = "https://example.invalid/proxy"
@@ -67,3 +69,36 @@ def test_cli_plan_sends_only_target_never_script_and_refuses_existing_output(
     assert output.stat().st_mode & 0o777 == 0o600
     assert main(args) == 1
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "override", [{"scriptSha256": "wrong"}, {"valid": 1}, {"errorCount": False}, {"errorCount": 1}]
+)
+def test_syntax_verdict_must_match_candidate_and_be_consistent(override):
+    with pytest.raises(ValueError):
+        require_syntax_acceptance(
+            SCRIPT, {"valid": True, "errorCount": 0, "scriptSha256": OBSERVED["sha256"], **override}
+        )
+
+
+def test_review_hash_covers_checked_marker():
+    unchecked = plan_script(SCRIPT, APP, OBSERVED)
+    checked = plan_script(SCRIPT, APP, OBSERVED, syntax_checked=True)
+    assert checked["planHash"] != unchecked["planHash"]
+    assert verify_review(SCRIPT, checked) == checked
+    with pytest.raises(ValueError):
+        verify_review(SCRIPT, {**checked, "syntaxChecked": False})
+
+
+def test_numeric_syntax_locations_are_bounded_and_do_not_leak_text():
+    position = {
+        "qLineInTab": 0,
+        "qColInLine": "private",
+        "qErrLen": -1,
+        "qTabIx": True,
+        "qTextPos": 2**31,
+        "qSecondaryFailure": True,
+        "qErrorString": "private too",
+    }
+    errors = [{"qTextPos": "private"}, "another opaque diagnostic", *([position] * 60)]
+    assert script_syntax_locations(errors) == [{"qLineInTab": 0, "qSecondaryFailure": True}] * 48

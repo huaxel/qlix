@@ -198,7 +198,7 @@ Keep the export out of Git and store the private key in a private directory on t
 - `qlix inventory --app UUID` reports what the app currently declares: sheets, master dimensions, master measures, and variable definitions, with `counts` and explicit unknowns. It reads QIX only, so it runs over a ready SSO broker or a direct certificate, and it names its own bounds under `scope` (`rowData`, `variableValues`, `objectProperties`, `engineMethods`). Definitions are reported verbatim and can contain sensitive literals. It does not replace `model` (tables, fields, associations) or `app export` (object properties).
 - `inspect` captures app structure and master definitions, not data pages, in a new private directory: `app.json` (sheet snapshot), `library.json` (masters), and `state.json` (full generic-object inventory for repair tools). Treat definitions, field names, and embedded literals as sensitive.
 - `script-hash` returns a SHA-256 digest, not live script contents.
-- `qlix script check candidate.qvs` uses a transient Engine app; it does not reload, save, or open a persistent app. Use `--anchor-app UUID` if the proxy needs an app route and repeat `--seed-zero NAME` for parser defaults that a reload would otherwise assign. It reports a digest and error count, not raw Engine diagnostics.
+- `qlix script check candidate.qvs` uses a transient Engine app; it does not reload, save, or open a persistent app. Use `--anchor-app UUID` if the proxy needs an app route and repeat `--seed-zero NAME` for parser defaults that a reload would otherwise assign. It reports a digest, an error count and available positions, not raw Engine diagnostics.
 - [`qlix script reload-transient`](CLI.md#disposable-pinned-reload) runs an operator-pinned QA script in a disposable app on a separately opted-in broker.
 - Broker requests are capped at 4 MiB including JSON encoding. The broker does not expose arbitrary RPC or export rows.
 - Inspection commands never save or reload an app. Writes use separate guarded apply commands. A brokered apply requires a connection explicitly scoped for that write; standalone SSO applies do not use a broker.
@@ -267,7 +267,13 @@ The manifest has a `changes` array with `name`, `before`, and `after` strings. E
 qlix script plan candidate.qvs --connection work --app "$APP_ID" --output script-plan.json
 ```
 
-The private plan binds the endpoint and app ID to the live and candidate SHA-256 digests. `noop` means the UTF-8 bytes match exactly; line-ending differences count as changes. The plan does not check syntax, authorize deployment, reload, or save.
+The private plan binds the endpoint and app ID to the live and candidate SHA-256 digests. `noop` means the UTF-8 bytes match exactly; line-ending differences count as changes. By default the plan does not send the candidate to the Engine. To block review
+on syntax errors, add `--check-syntax` with `--app` (SSO), or `--target` (PEM or SSO
+with `read` and `script_syntax` policy grants): qlix checks the exact
+candidate in a transient app before opening the persistent app for its hash.
+A rejection exits **2** and writes no plan. An accepted plan records
+`syntaxChecked: true`; apply still rechecks changed scripts. The plan never
+reloads, saves, or authorizes deployment.
 
 ### 4. Review the text locally
 

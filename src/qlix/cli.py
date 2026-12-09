@@ -186,11 +186,16 @@ def _parser() -> argparse.ArgumentParser:
     script_plan.add_argument("file", type=Path)
     script_target = script_plan.add_mutually_exclusive_group(required=True)
     script_target.add_argument("--app", type=UUID, help="app UUID for broker planning")
-    script_target.add_argument("--target", help="policy-bound direct Qlikfile target")
+    script_target.add_argument("--target", help="policy-bound Qlikfile target (PEM or SSO)")
     script_plan.add_argument(
         "--qlikfile", type=Path, help="manifest for --target (default: Qlikfile.toml)"
     )
     script_plan.add_argument("--connection", help="SSO broker connection (with --app)")
+    script_plan.add_argument(
+        "--check-syntax",
+        action="store_true",
+        help="require a transient Engine syntax check before writing the plan",
+    )
     script_plan.add_argument("--output", type=Path, required=True)
     script_apply = script_ops.add_parser(
         "apply", help="preview or explicitly save a reviewed script"
@@ -241,7 +246,25 @@ def _parser() -> argparse.ArgumentParser:
         help="bind a literal lib:// source to a local QVD or schema JSON; repeat as needed",
     )
     script_lint.add_argument(
+        "--qvd-prefix",
+        action="append",
+        default=[],
+        metavar="VARIABLE=LIB_URI/",
+        help="assume one directory for a leading variable in a QVD path; repeat as needed",
+    )
+    script_lint.add_argument(
+        "--follow-includes",
+        action="store_true",
+        help="also lint literal local includes below the main script directory",
+    )
+    lint_mode = script_lint.add_mutually_exclusive_group()
+    lint_mode.add_argument(
         "--warn-only", action="store_true", help="report every finding as a warning"
+    )
+    lint_mode.add_argument(
+        "--require-qvd-evidence",
+        action="store_true",
+        help="fail on missing QVD metadata or unchecked includes (implies --follow-includes)",
     )
     script_lint.add_argument(
         "--strict", action="store_true", help="exit 2 when only warnings are found"
@@ -349,6 +372,13 @@ def _parser() -> argparse.ArgumentParser:
         review.add_argument("--snapshot", type=Path, required=True)
         review.add_argument("--library", type=Path, dest="library_snapshot")
         review.add_argument("--baseline", type=Path)
+        if name == "plan":
+            review.add_argument(
+                "--check-expressions",
+                metavar="BASE_URL",
+                help="require live expression and dependency checks on this Qlik endpoint",
+            )
+            review.add_argument("--connection", help="SSO broker for --check-expressions")
         if name == "apply":
             review.add_argument("--review-plan", type=Path, required=True)
             review.add_argument("--apply", action="store_true", help="enable persistent writes")
@@ -408,7 +438,35 @@ def _parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="TARGET.VAR=lib://.../",
-        help="assume a literal directory for one target's QVD lineage (offline, repeatable)",
+        help="assume a directory for one target's QVD lineage and lint (offline, repeatable)",
+    )
+    app_check.add_argument(
+        "--check-script-syntax",
+        action="store_true",
+        help="with a policy-bound target, require a transient QVS syntax check",
+    )
+    app_check.add_argument(
+        "--lint-scripts", action="store_true", help="add offline lint for each selected script"
+    )
+    app_check.add_argument(
+        "--require-qvd-evidence",
+        action="store_true",
+        help="with --lint-scripts, fail on missing QVD metadata or unchecked includes",
+    )
+    app_check.add_argument(
+        "--lint-config",
+        type=Path,
+        help="versioned TOML evidence config for --lint-scripts",
+    )
+    app_check.add_argument(
+        "--lint-ref", type=Path, help="versioned function reference for --lint-scripts"
+    )
+    app_check.add_argument(
+        "--qvd-source",
+        action="append",
+        default=[],
+        metavar="TARGET=LIB_URI=QVD_OR_SCHEMA",
+        help="bind a literal QVD source for one target's lint; repeat as needed",
     )
     app_scaffold_sheet = app_ops.add_parser(
         "scaffold-sheet",
@@ -536,6 +594,14 @@ def _parser() -> argparse.ArgumentParser:
         help="write operator guidance to stderr; JSON is unchanged",
     )
     app_plan.add_argument(
+        "--check-script-syntax",
+        action="store_true",
+        help="require a transient QVS syntax check before planning",
+    )
+    app_plan.add_argument(
+        "--check-expressions", action="store_true", help="validate formulas before frontend review"
+    )
+    app_plan.add_argument(
         "--baseline", type=Path, help="previous verified frontend ownership baseline"
     )
     app_plan.add_argument(
@@ -577,6 +643,11 @@ def _parser() -> argparse.ArgumentParser:
         if name == "frontend-plan":
             frontend.add_argument("--output", type=Path, required=True)
             frontend.add_argument("--baseline", type=Path)
+            frontend.add_argument(
+                "--check-expressions",
+                action="store_true",
+                help="require Engine formula validation against the loaded model",
+            )
         else:
             frontend.add_argument("--review-plan", type=Path, required=True)
             frontend.add_argument(
@@ -643,8 +714,11 @@ def _dsl(args: argparse.Namespace) -> Any:
             )
             durable_json(args.output, manifest)
             return {"output": str(args.output), "steps": len(manifest["steps"])}
-        return plan_frontend(
-            parse_spec(args.spec),
+        if args.connection is not None and args.check_expressions is None:
+            raise ValueError("--connection requires --check-expressions BASE_URL.")
+        spec_text = _read_broker_input(args.spec) if args.check_expressions is not None else None
+        plan = plan_frontend(
+            parse_spec(spec_text if spec_text is not None else args.spec),
             load_plan_json(args.snapshot),
             app_id=str(args.app),
             library_snapshot=load_plan_json(args.library_snapshot)
@@ -652,6 +726,26 @@ def _dsl(args: argparse.Namespace) -> Any:
             else None,
             baseline=load_plan_json(args.baseline) if args.baseline else None,
         )
+        if spec_text is not None and plan["status"] == "reviewable":
+            from .checks import validate_frontend_check_report
+            from .inventory_setup import broker_name
+
+            endpoint = broker.endpoint(args.check_expressions)
+            app = str(args.app)
+            report = validate_frontend_check_report(
+                broker.ask(
+                    broker_name("qlix dsl plan --check-expressions", args.connection),
+                    op="check_frontend_for_plan",
+                    app=app,
+                    endpoint=endpoint,
+                    text=spec_text,
+                    timeout=600,
+                ),
+                app,
+            )
+            if not report["valid"]:
+                return {"status": "expressions_rejected", "checks": report}
+        return plan
     except QlikSpecError as exc:
         raise ValueError(str(exc)) from exc
 
@@ -984,8 +1078,14 @@ def _ref(args: argparse.Namespace) -> Any:
 
 
 def _script_lint(args: argparse.Namespace) -> dict[str, object]:
+    from .qvd_lineage import parse_script_prefixes
     from .reference import DEFAULT_REFERENCE, load_reference
-    from .script_lint import bind_qvd_sources, lint_script
+    from .script_lint import (
+        attach_lint_scope,
+        bind_qvd_sources,
+        lint_script,
+        summarize_missing_qvd_evidence,
+    )
 
     path = args.ref
     if path is None:
@@ -995,15 +1095,46 @@ def _script_lint(args: argparse.Namespace) -> dict[str, object]:
         elif Path(DEFAULT_REFERENCE).is_file():
             path = Path(DEFAULT_REFERENCE)
     reference = load_reference(path) if path is not None else None
-    text = args.file.read_bytes().decode("utf-8")
-    report = lint_script(
-        text,
-        base_dir=args.file.resolve().parent,
-        reference=reference,
-        warn_only=args.warn_only,
-        qvd_sources=bind_qvd_sources(args.qvd_source),
-    )
-    report["file"] = str(args.file.resolve())
+    prefixes = parse_script_prefixes(args.qvd_prefix)
+    bindings = bind_qvd_sources(args.qvd_source)
+    entrypoint = args.file.resolve()
+    root = entrypoint.parent if args.follow_includes or args.require_qvd_evidence else None
+
+    def lint(path: Path, text: str) -> dict[str, object]:
+        return {
+            "file": str(path),
+            **lint_script(
+                text,
+                base_dir=path.parent,
+                reference=reference,
+                warn_only=args.warn_only,
+                qvd_sources=bindings,
+                qvd_prefixes=prefixes,
+                qvd_root=root,
+                require_qvd_evidence=args.require_qvd_evidence,
+            ),
+        }
+
+    text = entrypoint.read_bytes().decode("utf-8")
+    report = lint(entrypoint, text)
+    if root is not None:
+        from .script_lineage import analyze_path
+
+        includes: list[dict[str, object]] = []
+
+        def visit_include(path: Path, source: str) -> None:
+            includes.append(lint(path, source))
+
+        lineage = analyze_path(entrypoint, root=root, on_include=visit_include, source=text)
+        attach_lint_scope(
+            report,
+            includes,
+            lineage,
+            warn_only=args.warn_only,
+            require_qvd_evidence=args.require_qvd_evidence,
+        )
+    elif (missing := summarize_missing_qvd_evidence([report])) is not None:
+        report["qvdEvidence"] = missing
     return report
 
 
@@ -1123,33 +1254,65 @@ def _run(args: argparse.Namespace) -> Any:
 
             from .artifacts import durable_json
             from .engine.client import QlikEngineError
-            from .policy import READ
-            from .script_plan import direct_plan_basis, plan_script, resolve_script_target
+            from .policy import READ, SCRIPT_SYNTAX
+            from .script_plan import (
+                ScriptSyntaxRejected,
+                plan_script,
+                require_syntax_acceptance,
+                resolve_script_target,
+                target_plan_basis,
+            )
 
             if args.output.exists() or args.output.is_symlink():
                 raise FileExistsError(f"Artifact already exists: {args.output}")
-            candidate = args.file.read_bytes()
             if args.target is not None:
                 if args.connection is not None:
                     raise ValueError("Use either --target or --connection, not both.")
                 target = resolve_script_target(
-                    args.target, args.qlikfile or Path("Qlikfile.toml"), args.file, READ
+                    args.target,
+                    args.qlikfile or Path("Qlikfile.toml"),
+                    args.file,
+                    SCRIPT_SYNTAX if args.check_syntax else READ,
+                )
+                candidate = (
+                    _read_broker_input(args.file).encode("utf-8")
+                    if args.check_syntax and target.transport == "sso"
+                    else args.file.read_bytes()
                 )
                 try:
-                    observed = asyncio.run(direct_plan_basis(target))
+                    observed = asyncio.run(
+                        target_plan_basis(
+                            target, syntax_candidate=candidate if args.check_syntax else None
+                        )
+                    )
+                except ScriptSyntaxRejected as exc:
+                    return exc.as_report()
                 except QlikEngineError as exc:
                     raise ValueError(str(exc)) from exc
                 app = target.app_id
             else:
                 if args.qlikfile is not None:
                     raise ValueError("--qlikfile requires --target.")
-                observed = broker.ask(
-                    args.connection or os.getenv("QLIK_CONNECTION") or "default",
-                    op="script_plan_basis",
-                    app=str(args.app),
-                )
+                connection = args.connection or os.getenv("QLIK_CONNECTION") or "default"
                 app = args.app
-            plan = plan_script(candidate, app, observed)
+                if args.check_syntax:
+                    text = _read_broker_input(args.file)
+                    candidate = text.encode("utf-8")
+                    if not text.strip():
+                        raise ValueError("Candidate script is empty.")
+                    observed = broker.ask(
+                        connection, op="script_checked_plan_basis", app=str(app), text=text
+                    )
+                    if not isinstance(observed, dict):
+                        raise ValueError("Broker returned no syntax check result.")
+                    try:
+                        require_syntax_acceptance(candidate, observed.get("syntax"))
+                    except ScriptSyntaxRejected as exc:
+                        return exc.as_report()
+                else:
+                    candidate = args.file.read_bytes()
+                    observed = broker.ask(connection, op="script_plan_basis", app=str(app))
+            plan = plan_script(candidate, app, observed, syntax_checked=args.check_syntax)
             durable_json(args.output, plan)
             return {
                 "status": plan["status"],
@@ -1272,7 +1435,17 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
         if args.op == "dsl" and args.dsl_op == "ui-run" and result["passed"] is not True:
             return 1
-        if args.op == "dsl" and args.dsl_op == "plan" and result["status"] == "conflicts":
+        if (
+            args.op == "script"
+            and args.script_op == "plan"
+            and result["status"] == "syntax_rejected"
+        ):
+            return EXIT_CHECK_FAILED
+        if (
+            args.op == "dsl"
+            and args.dsl_op == "plan"
+            and result["status"] in {"conflicts", "expressions_rejected"}
+        ):
             return EXIT_CHECK_FAILED
         if (
             args.op == "script"
@@ -1280,12 +1453,10 @@ def main(argv: list[str] | None = None) -> int:
             and (result["status"] == "issues" or (args.strict and result["unresolved"]))
         ):
             return EXIT_CHECK_FAILED
-        if (
-            args.op == "script"
-            and args.script_op == "lint"
-            and (result["status"] == "errors" or (args.strict and result["status"] == "warnings"))
-        ):
-            return EXIT_CHECK_FAILED
+        if args.op == "script" and args.script_op == "lint":
+            status = result.get("scope", result)["status"]
+            if status == "errors" or (args.strict and status == "warnings"):
+                return EXIT_CHECK_FAILED
         if (
             (args.op == "script" and args.script_op == "check")
             or (args.op == "dsl" and args.dsl_op in {"validate-fields", "validate-expressions"})

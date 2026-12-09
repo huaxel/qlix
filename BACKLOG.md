@@ -4,6 +4,15 @@ The goal is to create or update a native Qlik app from Git-tracked **QVS load sc
 
 The pitch has prior art. [Prior art](docs/prior-art.md) records what Git-driven Qlik deployment already does, which claims would be false, and why ownership beats snapshotting.
 
+## Released in [0.7.0](https://pypi.org/project/qlix/0.7.0/)
+
+- **Catch malformed sheet formulas earlier.** Offline compile and plan detect definite structure errors, including unbalanced delimiters, open quotes and dangling operators, and identify the authored property. Full Qlik syntax and model checks still require the Engine.
+- **Opt-in Engine checks before review.** `dsl plan --check-expressions` checks a reviewable spec against the named broker's intended app; the PEM frontend and combined plan commands can also require expression and dependency checks. Combined planning defers expression checks when the tracked script does not match the saved script or reload state is unverified.
+- **Syntax checks before script planning or CI preflight.** `script plan --check-syntax` and `app check --check-script-syntax` can verify the exact candidate in a temporary Engine app. Policy-bound targets require `read` and `script_syntax`, with PEM or browser SSO support; combined PEM planning also supports the check. Rejections include available Engine coordinates without script excerpts, and no check reloads or saves an app.
+- **Include-aware lint and QVD evidence.** `script lint --follow-includes` and `app check --lint-scripts` check resolved local script modules. Lint can carry unchanged field types and unambiguous aliases through preceding LOADs. Missing QVD prefix assumptions and schema bindings are reported separately from type findings; `--require-qvd-evidence` turns missing metadata and unchecked includes into failures.
+- **Repeatable CI inputs.** `app check --lint-config` accepts per-target library prefixes and local schema snapshots alongside an optional catalogue. Reports record digests of the config and actual catalogue/schema bytes or QVD XML headers used, without hashing QVD records. Those digests do not attest that snapshots match live sources.
+- **Expanded wheel smoke.** The installed release is checked offline against a synthetic Qlikfile, including include loading, QVD type errors, formula locations, and MCP catalogue lookup.
+
 ## Released in [0.6.0](https://pypi.org/project/qlix/0.6.0/)
 
 - **Offline script lint and Engine function reference.** `qlix ref sync` captures the Engine catalogue without opening an app; `ref import` converts a saved reply and `ref fn` looks up signatures offline. `script lint` checks supported arities and detects text-interpretation functions applied to already-typed QVD fields. Unknown functions are warnings, and lint is not an Engine syntax verdict.
