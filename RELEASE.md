@@ -3,7 +3,13 @@
 `qlix` is MIT-licensed. Source provenance is documented in [README.md](README.md). Qlik is not the publisher of this package.
 
 1. Choose a new version if the same version was ever uploaded. Check PyPI name acceptance separately; a missing listing does not reserve the name.
-2. Verify and build from the intended source revision with `uv run --extra browser --extra direct ruff check`, `uv run --extra browser --extra direct mypy src`, `uv run --extra browser --extra direct pytest`, `node --test tests/frontend_ui_acceptance.test.mjs`, then `uv build`.
-3. Run `uv run twine check --strict` against the exact wheel and sdist. Check they contain `LICENSE` and `License-Expression: MIT`. Review the artifact file lists for deployment configuration, credentials, data, and local build debris; run `bash scripts/check-wheel-skill.sh dist/*.whl` to verify that the installed guide matches the source outside the checkout, without Qlik configuration. Record both artifact digests.
+2. Verify, build and check the artifacts from the intended clean source revision with the one gate that CI and the publish workflow run. `mktemp -d` gives you a private output directory:
+
+   ```bash
+   bash -c 'out=$(mktemp -d) && bash scripts/check-project.sh "$out"'
+   ```
+
+   The gate refuses a non-empty output directory, so leave existing files alone and rerun into a fresh one rather than reusing leftovers. It syncs the locked dependencies and runs Ruff lint and format check, mypy, the Python suite, both Node suites, the build, `twine check --strict` on the exact wheel and sdist, and the installed-guide smoke, in that order. The gate prints the path, and that path holds the only two verified artifacts: one wheel and one sdist.
+3. Review that pair. Check they contain `LICENSE` and `License-Expression: MIT`, review the artifact file lists for deployment configuration, credentials, data, and local build debris, and record both digests of those exact files. The installed-guide smoke already ran inside the gate, outside the checkout and without Qlik configuration.
 4. Upload only after explicit release approval. If using PyPI Trusted Publishing, use the authorized repository and release workflow. Do not copy tokens into source, tool arguments, or terminal logs.
 5. After release, lock Atom against the approved published version before removing its duplicated generic implementation. See [CUTOVER.md](CUTOVER.md).

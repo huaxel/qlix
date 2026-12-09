@@ -285,14 +285,13 @@ def handle_request(request: Any, context: Context) -> dict[str, Any] | None:
     method = request.get("method")
     if not isinstance(method, str):
         return _error(request.get("id"), -32600, "Missing JSON-RPC method.")
+    if "id" not in request:
+        return None
     request_id = request.get("id")
-    notification = "id" not in request
     params = request.get("params")
     if params is not None and not isinstance(params, dict):
         return _error(request_id, -32602, "params must be an object.")
 
-    if notification:
-        return None
     if method == "initialize":
         return {
             "jsonrpc": "2.0",

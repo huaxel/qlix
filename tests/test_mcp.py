@@ -5,6 +5,7 @@ import sys
 
 import pytest
 
+import qlix.mcp
 from qlix.mcp import Context, handle_request, serve
 from qlix.reference import build_payload, write_reference
 
@@ -270,9 +271,50 @@ def test_unknown_tool_and_method_are_protocol_errors():
 
 
 def test_notifications_get_no_response():
-    assert (
-        handle_request({"jsonrpc": "2.0", "method": "notifications/initialized"}, Context()) is None
+    notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    assert handle_request(notification, Context()) is None
+    assert handle_request({**notification, "params": {}}, Context()) is None
+    assert handle_request({**notification, "params": []}, Context()) is None
+
+
+def test_notifications_never_run_a_tool(monkeypatch):
+    calls = []
+
+    def dispatches(arguments, context):
+        calls.append((arguments, context))
+        raise AssertionError("a notification reached the ref_fn tool")
+
+    monkeypatch.setitem(qlix.mcp._TOOLS, "ref_fn", dispatches)
+    notification = {
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {"name": "ref_fn", "arguments": {"name": "fAbs"}},
+    }
+    assert handle_request(notification, Context()) is None
+    assert calls == []
+
+
+def test_invalid_envelopes_are_protocol_errors_not_notifications():
+    missing_method = handle_request({"jsonrpc": "2.0", "id": 1}, Context())
+    assert missing_method is not None
+    assert missing_method["error"]["code"] == -32600
+    assert missing_method["id"] == 1
+    anonymous = handle_request({"jsonrpc": "2.0"}, Context())
+    assert anonymous is not None
+    assert anonymous["error"]["code"] == -32600
+    assert anonymous["id"] is None
+    bad_version = handle_request({"jsonrpc": "1.0", "method": "ping"}, Context())
+    assert bad_version is not None
+    assert bad_version["error"]["code"] == -32600
+
+
+def test_requests_with_positional_params_keep_their_id():
+    response = handle_request(
+        {"jsonrpc": "2.0", "id": 0, "method": "ping", "params": []}, Context()
     )
+    assert response is not None
+    assert response["id"] == 0
+    assert response["error"]["code"] == -32602
 
 
 def test_serve_handles_notifications_and_parse_errors():
@@ -281,6 +323,7 @@ def test_serve_handles_notifications_and_parse_errors():
             [
                 json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
                 json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": []}),
                 "{not json",
             ]
         )

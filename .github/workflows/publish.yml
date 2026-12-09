@@ -14,19 +14,16 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-      - run: uv sync --extra browser --extra direct
-      - run: uv run --extra browser --extra direct ruff check src tests
-      - run: uv run --extra browser --extra direct ruff format --check src tests
-      - run: uv run --extra browser --extra direct mypy src
-      - run: uv run --extra browser --extra direct pytest -q
-      - run: node --test tests/*.test.mjs
-      - run: uv build
-      - run: uv run twine check --strict dist/*
-      - run: bash scripts/check-wheel-skill.sh dist/*.whl
+      - name: Verify and build
+        run: |
+          out="$RUNNER_TEMP/qlix-dist"
+          mkdir -- "$out"
+          bash scripts/check-project.sh "$out"
       - uses: actions/upload-artifact@v4
         with:
           name: dist
-          path: dist/
+          path: ${{ runner.temp }}/qlix-dist
+          if-no-files-found: error
 
   publish:
     needs: build
