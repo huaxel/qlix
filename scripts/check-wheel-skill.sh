@@ -27,6 +27,13 @@ cp -- "$root/examples/synthetic-smoke.yaml" sheets.yaml
 HOME="$smoke/empty-home" XDG_CONFIG_HOME="$smoke/empty-config" \
     QLIX_RUNTIME_DIR="$smoke/empty-runtime" QLIX_FUNCTIONS= QLIX_POLICY_FILE= \
     "$smoke/venv/bin/python" "$root/scripts/check-wheel-authoring.py" "$smoke/venv/bin/qlix"
+(
+    export HOME="$smoke/empty-home" XDG_CONFIG_HOME="$smoke/empty-config"
+    export QLIX_RUNTIME_DIR="$smoke/empty-runtime" QLIX_POLICY_FILE=
+    "$smoke/venv/bin/qlix" init starter > init.json
+    cd -- starter
+    "$smoke/venv/bin/qlix" app check > ../starter-check.json
+)
 test ! -e "$smoke/empty-home"
 test ! -e "$smoke/empty-config"
 test ! -e "$smoke/empty-runtime"

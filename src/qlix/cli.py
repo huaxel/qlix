@@ -34,6 +34,7 @@ def _parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Start here:\n"
+            "  qlix init [DIR]                  start a local Qlik project\n"
             "  qlix setup                       pick the default connection (once)\n"
             "  qlix app check Qlikfile.toml     check a Qlikfile target offline\n"
             "  qlix dsl compile SHEET --check   check one sheet YAML offline\n"
@@ -44,6 +45,23 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=version("qlix"))
     commands = parser.add_subparsers(dest="op", metavar="COMMAND", required=True)
+    init = commands.add_parser(
+        "init",
+        help="start a local Qlik project (offline)",
+        description=(
+            "Create Qlikfile.toml, load.qvs and sheets.yaml with synthetic starter data. "
+            "Refuses to overwrite existing files; does not initialize Git or contact Qlik."
+        ),
+        epilog="Then run qlix app check from the project directory (offline).",
+    )
+    init.add_argument(
+        "directory",
+        nargs="?",
+        type=Path,
+        default=Path("."),
+        metavar="DIR",
+        help="project directory (default: current directory)",
+    )
     broker.add_commands(commands)
     setup = commands.add_parser(
         "setup",
@@ -1139,6 +1157,10 @@ def _script_lint(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _run(args: argparse.Namespace) -> Any:
+    if args.op == "init":
+        from .project_init import init_project
+
+        return init_project(args.directory)
     if args.op == "setup":
         from .inventory_setup import clear, configure, describe
 

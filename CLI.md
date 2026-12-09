@@ -2,6 +2,20 @@
 
 Run `qlix` with no arguments for the command overview and starting points. Use `qlix --version` and `qlix COMMAND --help` to check your installed build. This reference describes the source checkout. `qlix` is not Qlik's official `qlik` CLI.
 
+## Start a local project
+
+`qlix init [DIR]` creates `Qlikfile.toml`, `load.qvs`, and `sheets.yaml`. Omit
+`DIR` to use the current directory. The starter loads three inline values and
+defines one KPI for their sum. The command prints a JSON summary and exits **1**
+on a filesystem error. It checks all three paths before writing and never
+overwrites an existing file. Run `qlix app check` in the project directory to
+check the result offline.
+
+The manifest's `configure-me` connection is a placeholder for a logical name
+in a separately trusted policy. `init` needs no policy or sign-in, makes no Qlik
+calls, and does not initialize Git. Use `app scaffold` to derive sheet YAML
+from an export, or `app create` to create a live Qlik app.
+
 ## Choose a connection
 
 For browser SSO, paste your Qlik URL: `qlix setup https://HOST/PROXY/hub/`.
