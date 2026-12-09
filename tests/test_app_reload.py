@@ -7,6 +7,7 @@ from uuid import UUID
 import pytest
 
 from qlix import app_reload
+from qlix.engine.client import QlikSessionLimitError
 from qlix.engine.reload import ReloadUncertainError
 from qlix.policy import DirectProfile, ResolvedTarget
 
@@ -21,6 +22,7 @@ SCRIPT = "LET x = 1;"
         (None, "verified", ["reload", "save"], None),
         ("drift", None, [], app_reload.ReloadCheckError),
         ("reload_lost", "reload_attempted", ["reload"], ReloadUncertainError),
+        ("reload_limited", "reload_attempted", ["reload"], ReloadUncertainError),
         ("unknown_diagnostics", "reload_attempted", ["reload"], ReloadUncertainError),
         ("missing_field", "reload_acknowledged", ["reload"], app_reload.ReloadCheckError),
         ("no_timestamp", "reload_acknowledged", ["reload"], app_reload.ReloadCheckError),
@@ -78,12 +80,14 @@ async def test_guarded_reload_phases(
 
     async def rpc(handle, method, params, timeout_ms):
         nonlocal timestamp
-        assert fault == "unknown_diagnostics"
+        assert fault in {"unknown_diagnostics", "reload_limited"}
         if method == "ConfigureReload":
             return {}
         if method == "DoReloadEx":
             assert json.loads(journal.read_text())["stage"] == "reload_attempted"
             calls.append("reload")
+            if fault == "reload_limited":
+                raise QlikSessionLimitError("private refusal")
             timestamp = "after"
             return {"qResult": {"qSuccess": True, "qFailureData": {"otherDiagnostic": "private"}}}
         assert method == "GetProgress" and handle == -1 and params == [0]
@@ -119,7 +123,7 @@ async def test_guarded_reload_phases(
 
     monkeypatch.setattr(app_reload, "open_direct_session", session)
     monkeypatch.setattr(app_reload, "get_script", get_script)
-    if fault != "unknown_diagnostics":
+    if fault not in {"unknown_diagnostics", "reload_limited"}:
         monkeypatch.setattr(app_reload, "reload_open_document", reload)
     monkeypatch.setattr(app_reload, "save_script", save)
     if error is None:
@@ -150,6 +154,8 @@ async def test_guarded_reload_phases(
     if fault == "unknown_diagnostics":
         assert "Engine reload: finished; checking result (reported errors: 0)" in messages
         assert not any("private" in msg or "Saving" in msg for msg in messages)
+    if fault == "reload_limited":
+        assert opens == 1
     if first_reload and fault == "reload_lost":
         another_run = tmp_path / "another-run"
         another_run.mkdir()

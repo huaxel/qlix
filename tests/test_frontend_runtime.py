@@ -441,6 +441,48 @@ def test_preflight_error_keeps_public_reason_and_local_detail(inputs):
     assert "field inventory differs" in str(caught.value)
 
 
+@pytest.mark.parametrize("wrong_mirror", [None, "dimension", "measure"])
+def test_apply_checks_live_reference_even_without_reviewed_library(wrong_mirror):
+    from test_dsl_adoption import MEAS_ID, _live_library, _spec
+
+    doc = FakeDocument()
+    fields = ("Country",) if wrong_mirror == "dimension" else ("Region",)
+    masters = _live_library(fields)["masters"]
+    if wrong_mirror == "measure":
+        masters[MEAS_ID]["properties"]["qMeasure"]["qDef"] = "Count(Amount)"
+    doc.props = {key: copy.deepcopy(item["properties"]) for key, item in masters.items()}
+    doc.model_fields = ["Amount", "Country", "Region"]
+    spec = parse_spec(_spec())
+    snapshot, _ = inspection_documents(asyncio.run(capture_live(doc)), APP)
+    reviewed = plan_frontend(spec, snapshot, app_id=APP)
+    assert reviewed["status"] == "reviewable"  # Partial evidence is allowed for preview.
+    inputs = (spec, snapshot, None, reviewed)
+    if wrong_mirror is None:
+        assert run_apply(doc, inputs)["saved"]
+        assert all(doc.props[key] == item["properties"] for key, item in masters.items())
+    else:
+        with pytest.raises(PreflightError, match="No persistent write attempted"):
+            run_apply(doc, inputs)
+        assert not doc.records and not doc.calls and doc.saves == 0
+
+
+def test_field_inventory_drift_during_first_write_is_not_accepted(inputs, monkeypatch):
+    doc = FakeDocument()
+    create = doc.create_library_measure
+
+    async def create_while_fields_change(props):
+        key = await create(props)
+        doc.model_fields.remove("Count")
+        return key
+
+    monkeypatch.setattr(doc, "create_library_measure", create_while_fields_change)
+    with pytest.raises(ApplyError, match="field inventory"):
+        run_apply(doc, inputs)
+    assert len(doc.calls) == 1 and doc.saves == 0
+    assert doc.records[-1]["status"] == "failed"
+    assert doc.records[-1]["attempts"][-1]["status"] == "attempted"
+
+
 def test_live_field_inventory_drift_blocks_apply_before_mutation(inputs):
     doc = FakeDocument()
     baseline = run_apply(doc, inputs)["baseline"]
@@ -1204,7 +1246,9 @@ def test_cancellation_during_save_is_journaled_as_failed(inputs):
     assert "rollback" in record["recovery"]
 
 
-@pytest.mark.parametrize("drift", [None, "before_apply", "before_save", "after_save"])
+@pytest.mark.parametrize(
+    "drift", [None, "before_apply", "before_save", "after_save", "reopen_fields"]
+)
 async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatch, drift):
     from contextlib import asynccontextmanager
     from hashlib import sha256
@@ -1254,6 +1298,8 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
         assert selected is target
         selected.require_operation(operation)
         operations.append(operation)
+        if drift == "reopen_fields" and len(operations) == 3:
+            doc.model_fields.remove("SmokeValue")
         yield SimpleNamespace(open_doc=open_doc)
 
     real_checkpoint = app_frontend.RecoveryJournal.checkpoint
@@ -1289,8 +1335,13 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
         with pytest.raises(app_frontend.ReviewError):
             await app_frontend._apply(target, spec, review, tmp_path, progress=messages.append)
         assert "Reopen check passed; ownership baseline written" not in messages
-        assert doc.saves == (1 if drift == "after_save" else 0)
+        saved = drift in {"after_save", "reopen_fields"}
+        assert doc.saves == int(saved)
         assert not (tmp_path / "baseline.json").exists()
+        if saved:
+            journal = json.loads((tmp_path / "journal.json").read_bytes())
+            assert journal["status"] == "reopen-unverified" and journal["saved"]
+            assert "baseline" not in journal
         if drift == "before_apply":
             assert not doc.calls
     else:
@@ -1306,6 +1357,9 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
         assert messages[-1] == "Reopen check passed; ownership baseline written"
         assert operations == ["read", "frontend_apply", "frontend_apply"]
         baseline = json.loads((tmp_path / "baseline.json").read_text())
+        journal = json.loads((tmp_path / "journal.json").read_bytes())
+        assert journal["status"] == "verified" and journal["baseline"] == baseline
+        assert doc.records[-2]["status"] == "reopen-unverified"
         replay = await app_frontend._plan(target, spec, digest, baseline)
         assert replay["plan"]["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
         assert doc.saves == 1

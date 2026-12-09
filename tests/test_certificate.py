@@ -9,9 +9,10 @@ from uuid import UUID
 
 import pytest
 
+from qlix import broker
 from qlix.cli import main
-from qlix.engine.certificate import _engine_url, _user_header, certificate_session
-from qlix.engine.client import QlikEngineError
+from qlix.engine.certificate import _user_header, canonical_engine_endpoint, certificate_session
+from qlix.engine.client import QlikEngineError, QlikSessionLimitError
 from qlix.engine.inspection import list_fields
 
 APP = UUID("c39c0215-afe5-4a05-ac44-92f3880cfbe8")
@@ -30,7 +31,7 @@ APP = UUID("c39c0215-afe5-4a05-ac44-92f3880cfbe8")
 )
 def test_only_explicit_direct_tls_authorities(url):
     with pytest.raises(ValueError):
-        _engine_url(url, None)
+        canonical_engine_endpoint(url)
 
 
 @pytest.mark.parametrize("user", ["", "j\r\nX-Test: injected", "j; UserId=other"])
@@ -40,7 +41,8 @@ def test_reject_ambiguous_user_assertions(user):
 
 
 @pytest.fixture
-def tls_export(tmp_path):
+def tls_export(tmp_path, monkeypatch):
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
     pytest.importorskip("websockets.asyncio.server")
     openssl = shutil.which("openssl")
     if openssl is None:
@@ -213,6 +215,33 @@ async def test_cli_and_app_reads_over_mutual_tls(tls_export, capsys, monkeypatch
         ("OpenDoc", -1),
         ("GetTablesAndKeys", 7),
     ]
+
+
+@pytest.mark.parametrize("stage", ["open", "inventory"])
+async def test_direct_refusal_blocks_another_session_before_connect(tls_export, stage):
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+    opens = []
+
+    async def engine(ws):
+        opens.append(ws.request.path)
+        if stage == "inventory":
+            await ws.send(json.dumps({"method": "OnConnected"}))
+            assert json.loads(await ws.recv())["method"] == "OpenDoc"
+        await ws.close(code=1001)
+
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        endpoint = f"wss://localhost:{server.sockets[0].getsockname()[1]}"
+        options = {"user_directory": "corp", "user_id": "job", "app": APP}
+        with pytest.raises(QlikSessionLimitError):
+            async with certificate_session(endpoint + "/", directory, **options) as session:
+                await session.open_doc(str(APP))
+        with pytest.raises(ValueError, match="cooldown"):
+            async with certificate_session(endpoint, directory, **options):
+                pytest.fail("opened a refused endpoint")
+        with pytest.raises(ValueError, match="cooldown"):
+            broker.check_session_cooldown(endpoint)  # Also gates the next direct write lease.
+    assert opens == [f"/app/{APP}"]
 
 
 async def test_direct_transport_does_not_follow_redirect(tls_export):
@@ -410,7 +439,8 @@ async def test_direct_rpc_timeout_does_not_consume_the_next_reply(tls_export):
             assert await session.rpc(7, "Second", timeout_ms=1000) == {"method": "Second"}
 
 
-async def test_direct_reload_disconnect_is_uncertain_without_retry(tls_export):
+@pytest.mark.parametrize("code", [1000, 1001])
+async def test_direct_reload_disconnect_is_uncertain_without_retry(tls_export, code):
     from qlix.engine.reload import ReloadUncertainError, reload_open_document
 
     serve = pytest.importorskip("websockets.asyncio.server").serve
@@ -424,15 +454,21 @@ async def test_direct_reload_disconnect_is_uncertain_without_retry(tls_export):
         await ws.send(json.dumps({"id": configure["id"], "result": {}}))
         reload = json.loads(await ws.recv())
         methods.append(reload["method"])
-        await ws.close()
+        await ws.close(code=code)
 
     async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
-        port = server.sockets[0].getsockname()[1]
+        endpoint = f"wss://localhost:{server.sockets[0].getsockname()[1]}"
         async with certificate_session(
-            f"wss://localhost:{port}", directory, user_directory="corp", user_id="job"
+            endpoint, directory, user_directory="corp", user_id="job"
         ) as session:
             with pytest.raises(ReloadUncertainError, match="outcome is uncertain"):
                 await reload_open_document(session, 7, timeout_seconds=2)
+            # Even a handled/reclassified refusal must prevent an immediate new session.
+            if code == 1001:
+                with pytest.raises(ValueError, match="cooldown"):
+                    broker.check_session_cooldown(endpoint)
+            else:
+                broker.check_session_cooldown(endpoint)
     assert methods == ["ConfigureReload", "DoReloadEx"]
 
 

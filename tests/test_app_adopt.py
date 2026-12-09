@@ -181,6 +181,17 @@ def test_pem_cli_adoption_contract(tmp_path, monkeypatch, capsys, drift, plain):
     assert (doc.props, doc.calls, doc.saves, doc.records) == before
 
 
+def test_stale_sheet_cell_cannot_adopt_a_child_of_another_sheet():
+    doc, _ = _deployed()
+    declared = "bi_as_code_pilot__sheet__pilot"
+    child = doc.props[declared]["cells"][0]["name"]
+    doc.parents[child] = "other-sheet"  # Sheet layout still claims the original owner.
+    state = asyncio.run(capture_live(doc))
+    report = app_adopt._adoption_report(parse_spec(SPEC), state, APP)
+    assert {row["id"]: row["status"] for row in report["objects"]}[child] == "different_parent"
+    assert report["status"] == "blocked" and "baseline" not in report
+
+
 def test_missing_differing_or_moved_objects_block_adoption():
     doc, _ = _deployed()
     spec = parse_spec(SPEC)

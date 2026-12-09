@@ -12,13 +12,12 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from . import broker
 from .artifacts import durable_json
 from .dsl.compiler import compile_spec_to_dict
 from .dsl.field_audit import collect_fields
 from .dsl.planner import load_plan_json
 from .dsl.spec import parse_spec
-from .engine.client import Document, EngineSession, QlikSessionLimitError
+from .engine.client import Document, EngineSession
 from .engine.load_script import get_script, save_script
 from .engine.reload import ReloadRejectedError, ReloadUncertainError, reload_open_document
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_ERROR, EXIT_OK
@@ -28,6 +27,7 @@ from .policy import (
     ResolvedTarget,
     TargetRequest,
     direct_endpoint,
+    direct_write_lease,
     open_direct_session,
     resolve_target,
 )
@@ -92,8 +92,8 @@ async def _execute(
     expected_before: str | None = None,
     first_reload_claim: Path | None = None,
     progress: Callable[[str], None] = lambda _: None,
+    on_leased: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    target.require_operation(RELOAD)
     endpoint = direct_endpoint(target)
     app = str(target.app_id)
     binding = {"endpoint": endpoint, "appId": app}
@@ -110,8 +110,7 @@ async def _execute(
         state = "finished; checking result" if finished else "running"
         progress(f"Engine reload: {state} (reported errors: {errors})")
 
-    lease = broker.lock_endpoint(endpoint)
-    try:
+    with direct_write_lease(target, RELOAD, on_acquired=on_leased):
         async with open_direct_session(target, RELOAD) as session:
             document = await session.open_doc(app)
             if first_reload_claim is not None:
@@ -151,11 +150,6 @@ async def _execute(
             await _check_fields(document, fields)
         record["lastReloadTime"] = after
         checkpoint("verified")
-    except QlikSessionLimitError:
-        broker.note_session_limit(endpoint)
-        raise
-    finally:
-        os.close(lease)
     return {
         **record,
         "status": "verified",

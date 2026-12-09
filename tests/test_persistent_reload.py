@@ -290,6 +290,62 @@ async def test_cancellation_propagates_without_save_cancel_or_retry():
     assert_no_writes(engine)
 
 
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({}, None),
+        (
+            {"result": {"qResult": {"qSuccess": True, "qFailureData": {"qErrors": [{}]}}}},
+            ReloadRejectedError,
+        ),
+        (
+            {"result": {"qResult": {"qSuccess": True, "qEndedWithMemoryConstraint": True}}},
+            ReloadRejectedError,
+        ),
+        ({"intermediate": {"qFinished": False, "qErrorData": [{}]}}, ReloadRejectedError),
+        ({"progress": {"qFinished": True}}, ReloadUncertainError),
+    ],
+)
+async def test_temporary_monitor_requires_clean_reload_evidence(options, error):
+    engine = Engine(**options)
+    events = []
+    work = monitored_reload(engine, 7, "SessionApp_test", events.append, poll_seconds=0.005)
+    if error is None:
+        assert await work == SUCCESS
+    else:
+        with pytest.raises(error):
+            await work
+    assert any(e["event"] == "complete" for e in events) is (error is None)
+    assert engine.calls.count("DoReloadEx") == 1
+    assert "DoSave" not in engine.calls and "CancelReload" not in engine.calls
+
+
+async def test_interrupted_temporary_monitor_requests_cancel_without_claiming_completion():
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    class Disposable(Engine):
+        async def rpc(self, handle, method, params, timeout_ms):
+            self.requests.append((method, handle, params))
+            if method == "DoReloadEx":
+                started.set()
+                await cancelled.wait()
+                return SUCCESS
+            if method == "CancelReload":
+                cancelled.set()
+                return {}
+            assert method == "GetProgress"
+            return TERMINAL_CLEAN
+
+    engine, events = Disposable(), []
+    monitor = asyncio.create_task(monitored_reload(engine, 7, "SessionApp_test", events.append))
+    await started.wait()
+    monitor.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await monitor
+    assert engine.calls == ["DoReloadEx", "CancelReload", "GetProgress"]
+    assert not any(event["event"] == "complete" for event in events)
+
+
 async def test_invalid_inputs_never_call_engine():
     engine = Engine()
     for handle, timeout in [(-1, 1), (7, float("nan")), (7, float("inf"))]:

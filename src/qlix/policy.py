@@ -15,8 +15,8 @@ import asyncio
 import os
 import re
 import tomllib
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
@@ -710,6 +710,25 @@ def direct_endpoint(target: ResolvedTarget) -> str:
     if target.transport != "direct" or target.direct is None:
         raise UnsupportedOperationError("This operation requires a direct Engine adapter.")
     return canonical_engine_endpoint(target.direct.engine_url)
+
+
+@contextmanager
+def direct_write_lease(
+    target: ResolvedTarget, operation: str, *, on_acquired: Callable[[], None] | None = None
+) -> Iterator[None]:
+    """Admit a single local writer before it claims a phase, through reopen verification."""
+    target.require_operation(operation)
+    endpoint = direct_endpoint(target)
+    try:
+        lease = broker.lock_endpoint(endpoint)
+    except BlockingIOError:
+        raise ValueError("Endpoint is busy; no write phase started.") from None
+    try:
+        if on_acquired is not None:
+            on_acquired()
+        yield
+    finally:
+        os.close(lease)
 
 
 @asynccontextmanager

@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from qlix.app_inventory import ENGINE_METHODS, read_inventory
-from qlix.engine.client import Document, QlikEngineError
+from qlix.engine.client import Document, QlikEngineError, QlikSessionLimitError
 
 APP = "c39c0215-afe5-4a05-ac44-92f3880cfbe8"
 DOC_HANDLE = 42
@@ -138,6 +138,23 @@ async def test_inventory_reports_sheets_masters_and_variables():
         {"name": "vSales", "definition": "100", "scriptCreated": True},
     ]
     assert len(report["unknowns"]) == 3
+
+
+async def test_refused_master_list_layout_never_uses_the_dead_session_for_cleanup():
+    def refuse(_params, _handle):
+        raise QlikSessionLimitError("session refused")
+
+    engine = Engine(GetLayout=refuse)
+    with pytest.raises(QlikSessionLimitError):
+        await Document(engine, DOC_HANDLE, APP).list_master_ids()
+    assert engine.methods == ["CreateSessionObject", "GetLayout"]
+
+
+async def test_master_list_still_requires_acknowledged_cleanup_on_a_usable_session():
+    engine = Engine(DestroySessionObject={"qSuccess": False})
+    with pytest.raises(QlikEngineError, match="confirm cleanup"):
+        await Document(engine, DOC_HANDLE, APP).list_master_ids()
+    assert engine.methods.count("DestroySessionObject") == 1
 
 
 async def test_inventory_calls_only_the_declared_methods():
