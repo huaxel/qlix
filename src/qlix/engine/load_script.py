@@ -1,6 +1,6 @@
 """QIX load-script primitives; replies may contain private script content."""
 
-from .client import EngineSession, QlikEngineError
+from .client import EngineSession, QlikEngineError, save_document
 
 
 async def get_script(session: EngineSession, handle: int) -> str:
@@ -21,6 +21,4 @@ async def set_script(session: EngineSession, handle: int, script: str) -> None:
 
 
 async def save_script(session: EngineSession, handle: int) -> None:
-    result = await session.rpc(handle, "DoSave")
-    if result != {}:
-        raise QlikEngineError("DoSave did not return the documented empty result.")
+    await save_document(session, handle)

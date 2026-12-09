@@ -178,6 +178,7 @@ def explain_plan(
     ]
     if report.get("scriptPlan", {}).get("syntaxChecked") is True:
         lines.append("Script syntax: accepted in a temporary Engine app.")
+    compiler_upgrade = False
     if report["frontendReview"] is not None:
         counts = report["frontendReview"]["plan"]["summary"]
         lines.append(
@@ -187,6 +188,7 @@ def explain_plan(
         if counts["update"] and phases["frontend"] == "reviewable":
             for key, cause in explain_update_causes(report["frontendReview"]).items():
                 lines.append(f"  {ascii(key)}: {cause}")
+                compiler_upgrade |= cause.startswith("compiler upgrade")
     lines.append(
         "Not verified by this plan: browser rendering or which script produced the loaded model."
     )
@@ -207,6 +209,12 @@ def explain_plan(
     elif phases["reload"] == "first_reload":
         phase = "reload"
         lines.append("Use the same private RUN directory as the verified script save.")
+    elif phases["frontend"] == "reviewable" and compiler_upgrade:
+        lines.append(
+            "No apply command suggested: this review includes compiler-generated changes. "
+            "For a routine YAML edit, plan with the compiler that produced the baseline. "
+            "If migrating, review and approve the full compiler upgrade scope explicitly."
+        )
     elif phases["frontend"] == "reviewable":
         phase = "frontend"
         lines.append(

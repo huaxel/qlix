@@ -66,7 +66,7 @@ capabilities = ["read", "script_save"]
         async def get_app_layout(self):
             return {"qLastReloadTime": "2026-12-09T12:00:00Z"}
 
-        async def rpc(self, handle, method, params=None):
+        async def rpc(self, handle, method, params=None, timeout_ms=None):
             state.calls.append((handle, method))
             if method == "CreateSessionApp":
                 assert handle == -1

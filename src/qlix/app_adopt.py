@@ -30,7 +30,7 @@ from .dsl.planner import (
 )
 from .dsl.runtime import ApplyError, EngineDocument, capture_live, inspection_documents
 from .dsl.spec import FrontendSpec, ValidationError, parse_spec
-from .engine.client import QlikEngineError
+from .engine.client import QlikEngineError, QlikSessionLimitError
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_OK
 from .manifest import load_manifest
 from .policy import (
@@ -62,9 +62,10 @@ def compare(
             expected = preserve_unmanaged_cells(
                 expected, live_properties[key], unmanaged_ids.get(key, set())
             )
+        # The sheet projection follows its cells; only the Engine graph proves parentage.
         if live is None:
             status = "missing"
-        elif (live["kind"], live["sheetId"], _parent(live)) != (
+        elif (live["kind"], live["sheetId"], state["parents"].get(key)) != (
             want["kind"],
             want["sheetId"],
             _parent(want),
@@ -137,6 +138,8 @@ async def broker_adopt(
         report = _adoption_report(spec, await capture_live(doc), app)
     except (ApplyError, PlanningError, ValueError):
         raise ValueError("The Engine inventory could not be compared; nothing adopted.") from None
+    except QlikSessionLimitError:
+        raise QlikSessionLimitError("Session limit during adoption; nothing adopted.") from None
     except QlikEngineError:
         raise ValueError("The Engine refused the read; nothing adopted.") from None
     return {"endpoint": endpoint, "adoption": report}

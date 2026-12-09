@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+from contextlib import asynccontextmanager
 from uuid import UUID
 
 import pytest
@@ -10,6 +12,7 @@ import pytest
 import qlix.policy as policy_mod
 from qlix import broker
 from qlix.direct_config import DirectProfile
+from qlix.engine import certificate
 from qlix.policy import (
     POLICY_FILE_ENV,
     PolicyError,
@@ -382,6 +385,122 @@ def test_write_grant_does_not_imply_read(trusted, project, body):
     write_only = body.replace('capabilities = ["read"]', 'capabilities = ["create"]')
     with pytest.raises(PolicyError, match="does not grant 'read'"):
         resolve(write_policy(trusted, write_only), project)
+
+
+@pytest.fixture
+def direct_target(tmp_path, monkeypatch):
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
+    return ResolvedTarget(
+        name="smoke",
+        transport="direct",
+        connection="work",
+        app_id=UUID(APP),
+        capabilities=policy_mod.ADAPTER_OPERATIONS["direct"],
+        policy_path=tmp_path / "policy.toml",
+        direct=DirectProfile("wss://ENGINE.invalid:4747/", tmp_path, "TEST", "user"),
+    )
+
+
+def writer_can_enter():
+    try:
+        lease = broker.lock_endpoint("wss://engine.invalid:4747")
+    except BlockingIOError:
+        return False
+    os.close(lease)
+    return True
+
+
+@pytest.mark.parametrize("operation", sorted(policy_mod.ADAPTER_OPERATIONS["direct"]))
+async def test_single_session_admits_competing_writer_only_for_nonpersistent_operations(
+    direct_target, monkeypatch, operation
+):
+    observations = []
+
+    @asynccontextmanager
+    async def transport(*args, **kwargs):
+        observations.append(writer_can_enter())
+        try:
+            yield object()
+        finally:
+            observations.append(writer_can_enter())
+
+    monkeypatch.setattr(certificate, "certificate_session", transport)
+    async with policy_mod.open_direct_session(direct_target, operation):
+        observations.append(writer_can_enter())
+    assert observations == [operation in {"read", "script_syntax"}] * 3
+    assert writer_can_enter()
+
+
+async def test_direct_write_scope_remains_exclusive_between_sessions(direct_target, monkeypatch):
+    events = []
+
+    @asynccontextmanager
+    async def transport(*args, **kwargs):
+        events.append("open")
+        yield object()
+        events.append("close")
+
+    def start_phase():
+        assert not writer_can_enter()
+        events.append("phase")
+
+    monkeypatch.setattr(certificate, "certificate_session", transport)
+    with policy_mod.direct_sessions(direct_target, "reload", on_acquired=start_phase) as connect:
+        async with connect():
+            events.append("reload")
+            with pytest.raises(RuntimeError, match="already open"):
+                async with connect():
+                    pytest.fail("overlapping sessions in one write phase")
+        assert not writer_can_enter()  # No handoff gap before reopen.
+        async with connect():
+            events.append("verify")
+        deferred = connect()
+    assert writer_can_enter()
+    with pytest.raises(RuntimeError, match="scope is closed"):
+        async with deferred:
+            pytest.fail("stale session factory opened the Engine")
+    assert events == ["phase", "open", "reload", "close", "open", "verify", "close"]
+
+
+async def test_writer_keeps_lease_until_inflight_session_cleanup_finishes(
+    direct_target, monkeypatch
+):
+    closing, finish = asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def transport(*args, **kwargs):
+        try:
+            yield object()
+        finally:
+            closing.set()
+            await finish.wait()
+
+    async def use(connect):
+        async with connect():
+            pass
+
+    monkeypatch.setattr(certificate, "certificate_session", transport)
+    with policy_mod.direct_sessions(direct_target, "reload") as connect:
+        session_task = asyncio.create_task(use(connect))
+        await asyncio.wait_for(closing.wait(), timeout=3)
+    try:
+        assert not writer_can_enter()
+    finally:
+        finish.set()
+        await session_task
+    assert writer_can_enter()
+
+
+def test_failed_phase_claim_releases_lease_without_connecting(direct_target, monkeypatch):
+    def fail_claim():
+        assert not writer_can_enter()
+        raise OSError("cannot journal")
+
+    monkeypatch.setattr(certificate, "certificate_session", lambda *a, **kw: pytest.fail("opened"))
+    with pytest.raises(OSError, match="cannot journal"):
+        with policy_mod.direct_sessions(direct_target, "script_save", on_acquired=fail_claim):
+            pytest.fail("failed claim admitted a writer")
+    assert writer_can_enter()
 
 
 class FakeAsk:

@@ -9,6 +9,7 @@ import pytest
 
 from qlix import script_apply
 from qlix.cli import main
+from qlix.engine.client import Document, QlikEngineError
 from qlix.script_plan import plan_script
 
 APP = UUID("00000000-0000-0000-0000-000000000001")
@@ -79,7 +80,7 @@ def fake_engine(
             opens += 1
             return SimpleNamespace(handle=7)
 
-        async def rpc(self, handle, method, params=None):
+        async def rpc(self, handle, method, params=None, timeout_ms=None):
             nonlocal current
             assert handle == 7
             if method == "GetScript":
@@ -111,6 +112,15 @@ def fake_engine(
     monkeypatch.setattr(script_apply, "engine_session", engine)
     monkeypatch.setattr(script_apply, "check_script", syntax)
     return calls
+
+
+@pytest.mark.parametrize("reply", [None, False, 0, "", [], {"qReturn": False}, {"qSuccess": True}])
+async def test_document_save_refuses_unrecognized_results_without_retry(reply):
+    session = AsyncMock()
+    session.rpc.return_value = reply
+    with pytest.raises(QlikEngineError, match="save outcome is unknown"):
+        await Document(session, 7, str(APP)).do_save(timeout_ms=321)
+    session.rpc.assert_awaited_once_with(7, "DoSave", [], 321)
 
 
 async def test_live_path_saves_only_after_backup_and_verifies_reopened_script(

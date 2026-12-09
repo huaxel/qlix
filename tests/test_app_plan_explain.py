@@ -123,4 +123,26 @@ def test_upgrade_explanation_separates_compiler_yaml_and_combined_updates():
         sheet + "__obj__rows": "compiler upgrade",
         sheet + "__obj__total": "compiler upgrade + YAML edit",
     }
+    target = ResolvedTarget(
+        "native-contract",
+        "direct",
+        "synthetic",
+        UUID(baseline["appId"]),
+        frozenset({"read", "frontend_apply"}),
+        FIXTURE,
+    )
+    report = {
+        "status": "needs_review",
+        "phases": {"script": "noop", "reload": "unverified", "frontend": "reviewable"},
+        "target": review["target"],
+        "planHash": HASH,
+        "frontendReview": review,
+    }
+    explanation = app_plan.explain_plan(report, target, FIXTURE, Path("review.json"))
+    assert "compiler upgrade + YAML edit" in explanation
+    assert (
+        "No apply command suggested: this review includes compiler-generated changes" in explanation
+    )
+    assert "plan with the compiler that produced the baseline" in explanation
+    assert not any(line.startswith("qlix app apply") for line in explanation.splitlines())
     assert canonical_json(review) == original

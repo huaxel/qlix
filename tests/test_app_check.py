@@ -1368,6 +1368,74 @@ def test_lint_config_refuses_metadata_symlink_outside_its_directory(project, tmp
     assert "stay within its directory" in json.loads(err)["error"]
 
 
+def test_manifest_lint_checks_bad_fixed_and_missing_evidence(
+    project, tmp_path, monkeypatch, capsys
+):
+    root, manifest = project
+    evidence = root / "lint.toml"
+    schema = root / "orders.schema.json"
+    evidence.write_text(
+        'version = 1\n[targets.smoke.qvds]\n"lib://Finance/orders.qvd" = "orders.schema.json"\n'
+    )
+    schema.write_text(
+        json.dumps(
+            {
+                "kind": "qlix/qvd-schema",
+                "schemaVersion": 1,
+                "fields": [{"name": "Amount", "type": "numeric"}, {"name": "Day", "type": "date"}],
+            }
+        )
+    )
+    manifest.write_text(
+        manifest.read_text().replace("version = 1", 'version = 1\nlint_evidence = "lint.toml"')
+    )
+    script = root / "examples/load.qvs"
+    invalid = "LOAD Num#(Amount), Date#(Day) FROM [lib://Finance/orders.qvd] (qvd);\n"
+    script.write_text(invalid)
+    monkeypatch.chdir(tmp_path)
+    argv = ["app", "check", str(manifest)]
+    code, out, err = run_cli(capsys, argv)
+    assert code == 2, err
+    report = json.loads(out)
+    assert report["lintConfig"]["sha256"] == sha256(evidence.read_bytes()).hexdigest()
+    assert [f["code"] for f in report["scriptLint"]["smoke"]["findings"]] == [
+        "redundant_type_interpretation",
+        "redundant_type_interpretation",
+    ]
+
+    code, out, err = run_cli(capsys, [*argv, "--target", "smoke"])
+    assert code == 2, err  # No policy is configured, so lint must run before resolution.
+    assert json.loads(out)["failed"][0]["id"] == "targets.smoke.script.lint"
+
+    script.write_text(invalid.replace("#", ""))
+    code, out, err = run_cli(capsys, argv)
+    assert code == 0, err
+    assert json.loads(out)["status"] == "not_verified"
+
+    script.write_text(invalid.replace("orders.qvd", "unmapped.qvd"))
+    code, out, err = run_cli(capsys, argv)
+    assert code == 2, err
+    assert json.loads(out)["scriptLint"]["smoke"]["findings"][0]["code"] == "qvd_evidence_missing"
+
+    code, out, err = run_cli(capsys, [*argv, "--lint-config", str(evidence)])
+    assert code == 1 and not out
+    assert "lint_evidence" in json.loads(err)["error"]
+
+
+@pytest.mark.parametrize("path", ["../outside.toml", "linked.toml", "missing.toml"])
+def test_manifest_lint_does_not_ignore_invalid_evidence_path(project, tmp_path, capsys, path):
+    root, manifest = project
+    outside = tmp_path / "outside.toml"
+    outside.write_text("version = 1\n")
+    (root / "linked.toml").symlink_to(outside)
+    manifest.write_text(
+        manifest.read_text().replace("version = 1", f'version = 1\nlint_evidence = "{path}"')
+    )
+    code, out, err = run_cli(capsys, ["app", "check", str(manifest)])
+    assert code == 2, err
+    assert "lint_evidence" in json.loads(out)["failed"][0]["detail"]
+
+
 def test_lint_config_refuses_inline_evidence_overrides(project, tmp_path, capsys):
     _, manifest = project
     config = tmp_path / "lint.toml"

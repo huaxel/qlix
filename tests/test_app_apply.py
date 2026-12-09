@@ -1,4 +1,5 @@
 import json
+import os
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
@@ -6,7 +7,9 @@ from uuid import UUID
 import pytest
 
 from qlix import app_apply
+from qlix.app_reload import _execute as execute_reload
 from qlix.cli import main
+from qlix.engine import certificate
 from qlix.script_plan import plan_script
 
 APP = UUID("00000000-0000-0000-0000-000000000001")
@@ -47,6 +50,7 @@ capabilities = ["script_save", "reload", "frontend_apply"]
 '''
     policy.write_text(text)
     monkeypatch.setenv("QLIX_POLICY_FILE", str(policy))
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
     calls = []
     failure = set()
 
@@ -60,20 +64,23 @@ capabilities = ["script_save", "reload", "frontend_apply"]
         if name in failure:
             raise OSError("lost reply")
 
-    async def script_apply(candidate, plan, directory, target, *, progress):
+    async def script_apply(candidate, plan, directory, target, *, progress, on_leased):
+        on_leased()
         assert candidate == SCRIPT and target.app_id == APP and directory == run / "script"
         recorded("script", plan["planHash"])
         return {"status": "verified", "saved": True}
 
     async def reload(
-        target, plan, fields, directory, *, expected_before, first_reload_claim, progress
+        target, plan, fields, directory, *, expected_before, first_reload_claim, progress, on_leased
     ):
+        on_leased()
         assert target.app_id == APP and fields == ("SmokeValue",)
         assert expected_before == (None if first_reload_claim else "before")
         recorded("reload", plan["planHash"])
         return {"status": "verified", "saved": True, "lastReloadTime": "after"}
 
-    async def frontend(target, spec, review, directory, *, progress):
+    async def frontend(target, spec, review, directory, *, progress, on_leased):
+        on_leased()
         recorded("frontend", review["reviewHash"])
         return {"status": "verified", "saved": False}
 
@@ -150,6 +157,26 @@ def test_guarded_resume_requires_fresh_review_after_reload(workflow):
     assert invoke("frontend", stamp="after") == 2
     assert calls == ["script", "reload", "frontend"]
     assert json.loads((run / "run.json").read_text())["phase"] == "frontend"
+
+
+def test_busy_endpoint_preserves_verified_predecessor(workflow, monkeypatch):
+    invoke, calls, _, run, _, _ = workflow
+    assert invoke("script", changed=True) == 0
+    predecessor = (run / "run.json").read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(app_apply.app_reload, "_execute", execute_reload)
+        patch.setattr(
+            certificate, "certificate_session", lambda *a, **k: pytest.fail("opened Engine")
+        )
+        lease = app_apply.broker.lock_endpoint(ENDPOINT)
+        try:
+            assert invoke("reload") == 1
+        finally:
+            os.close(lease)
+    assert (run / "run.json").read_bytes() == predecessor
+    assert not (run / "reload").exists()
+    assert invoke("reload") == 0
+    assert calls == ["script", "reload"]
 
 
 def test_uncertain_phase_is_not_replayed(workflow):

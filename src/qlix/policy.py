@@ -15,8 +15,8 @@ import asyncio
 import os
 import re
 import tomllib
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from ipaddress import ip_address
 from pathlib import Path
@@ -87,6 +87,10 @@ class PolicyError(ValueError):
 
 class UnsupportedOperationError(ValueError):
     """The selected adapter does not implement an authorized operation."""
+
+
+class DirectWriteBusyError(ValueError):
+    """Local contention refused a direct writer before it opened an Engine session."""
 
 
 @dataclass(frozen=True)
@@ -712,24 +716,73 @@ def direct_endpoint(target: ResolvedTarget) -> str:
     return canonical_engine_endpoint(target.direct.engine_url)
 
 
-@asynccontextmanager
-async def open_direct_session(
-    target: ResolvedTarget, operation: str
-) -> AsyncIterator[EngineSession]:
+@contextmanager
+def direct_sessions(
+    target: ResolvedTarget, operation: str, *, on_acquired: Callable[[], None] | None = None
+) -> Iterator[Callable[[], AbstractAsyncContextManager[EngineSession]]]:
+    """Bind one operation to an endpoint. Persistent writers hold one lease across all sessions."""
+    from .engine.certificate import certificate_session
+
     target.require_operation(operation)
     endpoint = direct_endpoint(target)
     direct = target.direct
     assert direct is not None
     if not direct.cert_dir.is_dir():
         raise ValueError(f"Certificate directory is missing: {direct.cert_dir}")
-    from .engine.certificate import certificate_session
 
-    async with certificate_session(
-        endpoint,
-        direct.cert_dir,
-        user_directory=direct.user_directory,
-        user_id=direct.user_id,
-        app=target.app_id,
-        connect_ip=direct.connect_ip,
-    ) as session:
-        yield session
+    active, in_session = True, False
+    lease: int | None = None
+
+    @asynccontextmanager
+    async def connect() -> AsyncIterator[EngineSession]:
+        nonlocal in_session
+        if not active:
+            raise RuntimeError("The direct session scope is closed.")
+        if in_session:
+            raise RuntimeError("A session is already open for this operation.")
+        # flock lasts until the last duplicate fd closes. An in-flight session
+        # can finish cleanup in another task after the operation scope exits.
+        session_lease = os.dup(lease) if lease is not None else None
+        in_session = True
+        try:
+            async with certificate_session(
+                endpoint,
+                direct.cert_dir,
+                user_directory=direct.user_directory,
+                user_id=direct.user_id,
+                app=target.app_id,
+                connect_ip=direct.connect_ip,
+            ) as session:
+                yield session
+        finally:
+            in_session = False
+            if session_lease is not None:
+                os.close(session_lease)
+
+    # New operations are exclusive unless explicitly known not to persist changes.
+    if operation in {READ, SCRIPT_SYNTAX}:
+        if on_acquired is not None:
+            raise ValueError("A nonpersistent operation cannot claim a write phase.")
+    else:
+        try:
+            lease = broker.lock_endpoint(endpoint)
+        except BlockingIOError:
+            raise DirectWriteBusyError("Endpoint is busy; no write phase started.") from None
+    try:
+        if on_acquired is not None:
+            on_acquired()
+        yield connect
+    finally:
+        active = False
+        if lease is not None:
+            os.close(lease)
+
+
+@asynccontextmanager
+async def open_direct_session(
+    target: ResolvedTarget, operation: str
+) -> AsyncIterator[EngineSession]:
+    """Single-session form of the same admission policy, including for writes."""
+    with direct_sessions(target, operation) as connect:
+        async with connect() as session:
+            yield session

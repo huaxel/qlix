@@ -470,8 +470,10 @@ class _ScriptLint:
         targets: Mapping[str, ManifestTarget],
         prefixes: Mapping[tuple[str, str], str],
         config: LintConfig | None,
+        *,
+        configured: bool,
     ) -> _ScriptLint | None:
-        if not args.lint_scripts:
+        if not args.lint_scripts and not configured:
             if args.lint_ref is not None or args.qvd_source or args.require_qvd_evidence:
                 raise ValueError(
                     "--lint-ref, --qvd-source and --require-qvd-evidence require --lint-scripts."
@@ -500,7 +502,7 @@ class _ScriptLint:
             reference,
             {target: bind_qvd_sources(values) for target, values in grouped.items()},
             by_target,
-            args.require_qvd_evidence,
+            configured or args.require_qvd_evidence,
         )
 
     def _lint(self, target: ManifestTarget, path: Path, text: str, root: Path) -> dict[str, object]:
@@ -605,20 +607,26 @@ async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         report.update(buckets.render())
         return report, EXIT_CHECK_FAILED
     report["manifest"]["version"] = manifest.version
+    configured = manifest.lint_evidence is not None
+    if configured and args.lint_config is not None:
+        raise ValueError("--lint-config cannot override Qlikfile lint_evidence.")
+    config_path = manifest.lint_evidence or args.lint_config
     config = None
-    if args.lint_config is not None:
-        if not args.lint_scripts:
+    if config_path is not None:
+        if not args.lint_scripts and not configured:
             raise ValueError("--lint-config requires --lint-scripts.")
         if args.lint_ref is not None or args.qvd_source or args.qvd_prefix:
             raise ValueError(
                 "Do not combine --lint-config with --lint-ref, --qvd-source or --qvd-prefix."
             )
-        config = load_lint_config(args.lint_config, manifest.targets)
+        config = load_lint_config(config_path, manifest.targets)
         report["lintConfig"] = {"file": str(config.path), "sha256": config.sha256}
     prefixes = (
         config.prefixes if config is not None else parse_prefixes(args.qvd_prefix, manifest.targets)
     )
-    script_lint = _ScriptLint.from_args(args, manifest.targets, prefixes, config)
+    script_lint = _ScriptLint.from_args(
+        args, manifest.targets, prefixes, config, configured=configured
+    )
     lint_reports: dict[str, Any] = {}
     if script_lint is not None:
         report["scriptLint"] = lint_reports

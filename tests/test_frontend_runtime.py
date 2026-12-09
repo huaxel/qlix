@@ -441,6 +441,48 @@ def test_preflight_error_keeps_public_reason_and_local_detail(inputs):
     assert "field inventory differs" in str(caught.value)
 
 
+@pytest.mark.parametrize("wrong_mirror", [None, "dimension", "measure"])
+def test_apply_checks_live_reference_even_without_reviewed_library(wrong_mirror):
+    from test_dsl_adoption import MEAS_ID, _live_library, _spec
+
+    doc = FakeDocument()
+    fields = ("Country",) if wrong_mirror == "dimension" else ("Region",)
+    masters = _live_library(fields)["masters"]
+    if wrong_mirror == "measure":
+        masters[MEAS_ID]["properties"]["qMeasure"]["qDef"] = "Count(Amount)"
+    doc.props = {key: copy.deepcopy(item["properties"]) for key, item in masters.items()}
+    doc.model_fields = ["Amount", "Country", "Region"]
+    spec = parse_spec(_spec())
+    snapshot, _ = inspection_documents(asyncio.run(capture_live(doc)), APP)
+    reviewed = plan_frontend(spec, snapshot, app_id=APP)
+    assert reviewed["status"] == "reviewable"  # Partial evidence is allowed for preview.
+    inputs = (spec, snapshot, None, reviewed)
+    if wrong_mirror is None:
+        assert run_apply(doc, inputs)["saved"]
+        assert all(doc.props[key] == item["properties"] for key, item in masters.items())
+    else:
+        with pytest.raises(PreflightError, match="No persistent write attempted"):
+            run_apply(doc, inputs)
+        assert not doc.records and not doc.calls and doc.saves == 0
+
+
+def test_field_inventory_drift_during_first_write_is_not_accepted(inputs, monkeypatch):
+    doc = FakeDocument()
+    create = doc.create_library_measure
+
+    async def create_while_fields_change(props):
+        key = await create(props)
+        doc.model_fields.remove("Count")
+        return key
+
+    monkeypatch.setattr(doc, "create_library_measure", create_while_fields_change)
+    with pytest.raises(ApplyError, match="field inventory"):
+        run_apply(doc, inputs)
+    assert len(doc.calls) == 1 and doc.saves == 0
+    assert doc.records[-1]["status"] == "failed"
+    assert doc.records[-1]["attempts"][-1]["status"] == "attempted"
+
+
 def test_live_field_inventory_drift_blocks_apply_before_mutation(inputs):
     doc = FakeDocument()
     baseline = run_apply(doc, inputs)["baseline"]
@@ -756,6 +798,52 @@ def inline_table():
     return doc, spec, snapshot, library
 
 
+@pytest.mark.parametrize(
+    ("show_others", "readback", "accepted"),
+    [(True, "omitted", True), (True, True, False), (True, None, False), (False, "omitted", False)],
+)
+def test_top_n_suppression_readback(inline_table, monkeypatch, show_others, readback, accepted):
+    doc, spec, snapshot, library = inline_table
+    data = spec.model_dump(mode="json")
+    data["sheets"]["main"]["objects"]["sales_table"].update(
+        type="straight_table", top_n=2, show_others=show_others, sort_by="sales"
+    )
+    spec = parse_spec(data)
+    normalize = doc.normalized
+
+    def engine_readback(properties):
+        result = normalize(properties)
+        if properties["qInfo"]["qType"] == "sn-table":
+            spec = result["qHyperCubeDef"]["qDimensions"][0]["qOtherTotalSpec"]
+            assert spec["qSuppressOther"] is (not show_others)
+            if readback == "omitted":
+                del spec["qSuppressOther"]
+            else:
+                spec["qSuppressOther"] = readback
+        return result
+
+    monkeypatch.setattr(doc, "normalized", engine_readback)
+    initial = (
+        spec,
+        snapshot,
+        library,
+        plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library),
+    )
+    if not accepted:
+        with pytest.raises(ApplyError, match="did not retain intended properties"):
+            run_apply(doc, initial)
+        assert doc.saves == 0
+        return
+
+    applied = run_apply(doc, initial)
+    baseline = applied["baseline"]
+    props = baseline["observedProperties"]["sample__sheet__main__obj__sales_table"]
+    assert "qSuppressOther" not in props["qHyperCubeDef"]["qDimensions"][0]["qOtherTotalSpec"]
+    replay = saved_inputs(doc, spec, baseline)
+    assert all(row["action"] == "noop" for row in replay[3]["entities"])
+    assert doc.saves == 1
+
+
 def test_first_claim_of_conflicting_array_member_value_is_a_plan_conflict(inline_table):
     doc, spec, snapshot, library = inline_table
     initial = (
@@ -894,9 +982,15 @@ def test_cli_dry_run_is_offline_and_apply_requires_hash(inputs, tmp_path, monkey
 
 
 @pytest.mark.parametrize("brokered", [False, True])
-def test_cli_durable_artifacts_and_verified_baseline(inputs, tmp_path, monkeypatch, brokered):
+@pytest.mark.parametrize("acknowledged", [True, False], ids=["acknowledged", "unknown"])
+def test_cli_durable_artifacts_and_verified_baseline(
+    inputs, tmp_path, monkeypatch, capsys, brokered, acknowledged
+):
+    from unittest.mock import AsyncMock
+
     from qlix import frontend_apply as tool
     from qlix.cli import main
+    from qlix.engine.client import Document
 
     doc = FakeDocument()
 
@@ -944,10 +1038,9 @@ def test_cli_durable_artifacts_and_verified_baseline(inputs, tmp_path, monkeypat
 
     doc.before_write = before_write
 
-    async def save():
-        doc.saves += 1
-
-    doc.do_save = save
+    session = AsyncMock()
+    session.rpc.return_value = {} if acknowledged else {"diagnostic": "PRIVATE_SAVE_REPLY"}
+    doc.do_save = Document(session, 7, APP).do_save
     paths = {}
     for key, value in zip(
         ("spec", "snapshot", "library", "plan"), (inputs[0].model_dump(), *inputs[1:]), strict=True
@@ -977,13 +1070,25 @@ def test_cli_durable_artifacts_and_verified_baseline(inputs, tmp_path, monkeypat
             *(["--connection", "work"] if brokered else []),
         ]
     )
-    assert code == 0
+    session.rpc.assert_awaited_once_with(7, "DoSave", [], None)
     run = next((tmp_path / "artifacts").iterdir())
     assert run.stat().st_mode & 0o777 == 0o700
-    for name in ("backup.json", "journal.json", "baseline.json"):
+    for name in ("backup.json", "journal.json"):
         assert (run / name).stat().st_mode & 0o777 == 0o600
-    assert json.loads((run / "journal.json").read_text())["status"] == "verified"
-    assert "observedProperties" in json.loads((run / "baseline.json").read_text())
+    journal = (run / "journal.json").read_text()
+    record = json.loads(journal)
+    output = capsys.readouterr()
+    assert "PRIVATE_SAVE_REPLY" not in journal + output.out + output.err
+    assert record["saveAttempted"] is True
+    if not acknowledged:
+        assert code == 1 and not output.out
+        assert record["status"] == "failed" and record["saved"] is False
+        assert "unknown" in record["recovery"]
+        assert "baseline" not in record and not (run / "baseline.json").exists()
+    else:
+        assert code == 0 and record["status"] == "verified" and record["saved"] is True
+        assert (run / "baseline.json").stat().st_mode & 0o777 == 0o600
+        assert "observedProperties" in json.loads((run / "baseline.json").read_text())
 
 
 def test_engine_ignoring_update_is_detected_before_save(inputs):
@@ -1204,7 +1309,9 @@ def test_cancellation_during_save_is_journaled_as_failed(inputs):
     assert "rollback" in record["recovery"]
 
 
-@pytest.mark.parametrize("drift", [None, "before_apply", "before_save", "after_save"])
+@pytest.mark.parametrize(
+    "drift", [None, "before_apply", "before_save", "after_save", "reopen_fields"]
+)
 async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatch, drift):
     from contextlib import asynccontextmanager
     from hashlib import sha256
@@ -1213,6 +1320,7 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
 
     from qlix import app_frontend
     from qlix.direct_config import DirectProfile
+    from qlix.engine import certificate
     from qlix.policy import ResolvedTarget
 
     monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
@@ -1232,7 +1340,7 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
         policy_path=tmp_path / "policy.toml",
         direct=DirectProfile(endpoint, tmp_path, "TEST", "user"),
     )
-    operations = []
+    opened = []
 
     async def open_doc(app):
         assert app == APP
@@ -1243,17 +1351,18 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
 
     async def app_layout():
         changed = (
-            (drift == "before_apply" and len(operations) > 1)
+            (drift == "before_apply" and len(opened) > 1)
             or (drift == "before_save" and bool(doc.calls))
             or (drift == "after_save" and doc.saves > 0)
         )
         return {"qLastReloadTime": "changed" if changed else "reviewed"}
 
     @asynccontextmanager
-    async def session(selected, operation):
-        assert selected is target
-        selected.require_operation(operation)
-        operations.append(operation)
+    async def session(base, directory, *, app, **kwargs):
+        assert (base, directory, str(app)) == (endpoint, tmp_path, APP)
+        opened.append(str(app))
+        if drift == "reopen_fields" and len(opened) == 3:
+            doc.model_fields.remove("SmokeValue")
         yield SimpleNamespace(open_doc=open_doc)
 
     real_checkpoint = app_frontend.RecoveryJournal.checkpoint
@@ -1262,7 +1371,7 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
         real_checkpoint(journal, record)
         doc.checkpoint(record)
 
-    monkeypatch.setattr(app_frontend, "open_direct_session", session)
+    monkeypatch.setattr(certificate, "certificate_session", session)
     monkeypatch.setattr(app_frontend, "get_script", get_script)
     monkeypatch.setattr(app_frontend.RecoveryJournal, "checkpoint", checkpoint)
     doc.get_app_layout = app_layout
@@ -1289,8 +1398,13 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
         with pytest.raises(app_frontend.ReviewError):
             await app_frontend._apply(target, spec, review, tmp_path, progress=messages.append)
         assert "Reopen check passed; ownership baseline written" not in messages
-        assert doc.saves == (1 if drift == "after_save" else 0)
+        saved = drift in {"after_save", "reopen_fields"}
+        assert doc.saves == int(saved)
         assert not (tmp_path / "baseline.json").exists()
+        if saved:
+            journal = json.loads((tmp_path / "journal.json").read_bytes())
+            assert journal["status"] == "reopen-unverified" and journal["saved"]
+            assert "baseline" not in journal
         if drift == "before_apply":
             assert not doc.calls
     else:
@@ -1304,8 +1418,11 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
             for i, a in enumerate(attempts, 1)
         ]
         assert messages[-1] == "Reopen check passed; ownership baseline written"
-        assert operations == ["read", "frontend_apply", "frontend_apply"]
+        assert opened == [APP, APP, APP]  # Plan, write, then reopen.
         baseline = json.loads((tmp_path / "baseline.json").read_text())
+        journal = json.loads((tmp_path / "journal.json").read_bytes())
+        assert journal["status"] == "verified" and journal["baseline"] == baseline
+        assert doc.records[-2]["status"] == "reopen-unverified"
         replay = await app_frontend._plan(target, spec, digest, baseline)
         assert replay["plan"]["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
         assert doc.saves == 1

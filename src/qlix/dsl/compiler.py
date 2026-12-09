@@ -2194,8 +2194,15 @@ def _compile_table_object(ctx: _ObjectContext, obj_spec: ObjectSpec) -> dict[str
                 "qOtherSortMode": "OTHER_SORT_DESCENDING",
             }
             if obj_spec.show_others:
-                if obj_spec.others_label_expression:
-                    dimension_obj["qOtherLabel"] = {"qExpr": obj_spec.others_label_expression}
+                if expression := obj_spec.others_label_expression:
+                    # The Engine retains qv here and evaluates it only with a leading '='.
+                    expression = expression if expression.startswith("=") else f"={expression}"
+                    dimension_obj["qOtherLabel"] = {"qv": expression}
+                    if obj_spec.type == "table":
+                        # The legacy table renders the client label, not the Engine cell text.
+                        dimension_obj["qDef"]["othersLabel"] = {
+                            "qStringExpression": {"qExpr": expression}
+                        }
                 elif obj_spec.others_label is not None:
                     dimension_obj["qOtherLabel"] = {"qv": obj_spec.others_label}
         dim_objs.append(dimension_obj)

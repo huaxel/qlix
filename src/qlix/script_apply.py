@@ -25,7 +25,12 @@ from .engine.client import (
     engine_session,
 )
 from .engine.load_script import get_script, save_script, set_script
-from .policy import SCRIPT_SAVE, ResolvedTarget, direct_endpoint, open_direct_session
+from .policy import (
+    SCRIPT_SAVE,
+    ResolvedTarget,
+    direct_endpoint,
+    direct_sessions,
+)
 from .script_plan import plan_script, resolve_script_target
 from .stoppable import StopRequested, run_stoppable
 
@@ -72,25 +77,13 @@ async def _apply_direct(
     target: ResolvedTarget,
     *,
     progress: Callable[[str], None] = lambda _: None,
+    on_leased: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    target.require_operation(SCRIPT_SAVE)
     endpoint = direct_endpoint(target)
     if plan["target"] != {"endpoint": endpoint, "appId": str(target.app_id)}:
         raise ValueError("Reviewed script plan does not match the direct endpoint and app.")
-    lease = broker.lock_endpoint(endpoint)
-    try:
-        return await apply_with_sessions(
-            candidate,
-            plan,
-            directory,
-            lambda: open_direct_session(target, SCRIPT_SAVE),
-            progress=progress,
-        )
-    except QlikSessionLimitError:
-        broker.note_session_limit(endpoint)
-        raise
-    finally:
-        os.close(lease)
+    with direct_sessions(target, SCRIPT_SAVE, on_acquired=on_leased) as connect:
+        return await apply_with_sessions(candidate, plan, directory, connect, progress=progress)
 
 
 def prepare_brokered_script(
