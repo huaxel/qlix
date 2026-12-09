@@ -257,6 +257,28 @@ def check_preflight_endpoint(expected: object, actual: str) -> None:
         )
 
 
+def _validate_transient_grant(anchor: UUID | None, digest: str | None) -> None:
+    from qlix.transient_reload import validate_digest
+
+    if (anchor is None) != (digest is None):
+        raise ValueError("Transient reload requires both anchor and SHA-256 startup flags.")
+    if digest is not None:
+        validate_digest(digest)
+
+
+def _prepare_transient_reload(
+    request: dict[str, Any], url: str, allowed_anchor: UUID | None, digest: str | None
+) -> tuple[str, str, str, tuple[str, str] | None]:
+    from qlix.transient_reload import parse_expectation, require_pinned
+
+    check_preflight_endpoint(request.get("endpoint"), url)
+    if allowed_anchor is None or digest is None or request.get("anchor") != str(allowed_anchor):
+        raise ValueError("Broker is not enabled for transient reloads on this route.")
+    script = require_pinned(request.get("text"), digest)
+    raw = request.get("expect")
+    return str(allowed_anchor), script, digest, None if raw is None else parse_expectation(raw)
+
+
 def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
     name = checked_name(name)
     sock = socket_path(name)
@@ -369,7 +391,10 @@ def start(
     chrome_hub_url: str | None = None,
     frontend_write_app: UUID | None = None,
     script_write_app: UUID | None = None,
+    transient_reload_anchor: UUID | None = None,
+    transient_reload_sha256: str | None = None,
 ) -> dict[str, Any]:
+    _validate_transient_grant(transient_reload_anchor, transient_reload_sha256)
     path = root()
     name = checked_name(name)
     url = endpoint(url)
@@ -425,6 +450,8 @@ def start(
             scopes = {
                 "frontend_write_app": frontend_write_app,
                 "script_write_app": script_write_app,
+                "transient_reload_anchor": transient_reload_anchor,
+                "transient_reload_sha256": transient_reload_sha256,
             }
             if any(status.get(key) != (str(app) if app else None) for key, app in scopes.items()):
                 raise ValueError("connection already exists with a different write scope") from None
@@ -456,6 +483,10 @@ def start(
                 cmd.extend(["--frontend-write-app", str(frontend_write_app)])
             if script_write_app is not None:
                 cmd.extend(["--script-write-app", str(script_write_app)])
+            if transient_reload_anchor is not None:
+                cmd.extend(["--transient-reload-anchor", str(transient_reload_anchor)])
+            if transient_reload_sha256 is not None:
+                cmd.extend(["--transient-reload-sha256", transient_reload_sha256])
             # The discovered endpoint travels in the child's environment only: it
             # stays out of argv, the log, and the connection status.
             child_env: dict[str, str] | None = None
@@ -640,7 +671,10 @@ async def serve(
     target: str | None = None,
     frontend_write_app: UUID | None = None,
     script_write_app: UUID | None = None,
+    transient_reload_anchor: UUID | None = None,
+    transient_reload_sha256: str | None = None,
 ) -> None:
+    _validate_transient_grant(transient_reload_anchor, transient_reload_sha256)
     backend, browser, target = _parse_backend(backend, browser, target)
     idle_timeout = _parse_idle_timeout(float(idle_timeout_text))
     sock_path = socket_path(name)
@@ -663,6 +697,9 @@ async def serve(
         state["frontend_write_app"] = str(frontend_write_app)
     if script_write_app is not None:
         state["script_write_app"] = str(script_write_app)
+    if transient_reload_anchor is not None:
+        state["transient_reload_anchor"] = str(transient_reload_anchor)
+        state["transient_reload_sha256"] = transient_reload_sha256
     if backend == "terminal-browser":
         state["browser"] = browser
         state["target"] = target
@@ -743,6 +780,14 @@ async def serve(
         ctx = req.get("context")
         if ctx is not None and not isinstance(ctx, str):
             raise ValueError("context must be a string")
+        if op == "reload_transient":
+            from qlix.transient_reload import reload_transient
+
+            reload_route, script, reload_pin, expect = _prepare_transient_reload(
+                req, url, transient_reload_anchor, transient_reload_sha256
+            )
+            async with isolated_session(reload_route) as session:
+                return await reload_transient(session, script, digest=reload_pin, expect=expect)
         if op not in (
             "apps",
             "use",
@@ -950,7 +995,7 @@ async def serve(
             return {"disconnecting": name, "pid": state["pid"]}
         if stop.is_set():
             raise ValueError("connection is " + state["state"])
-        is_write = op in {"apply_frontend", "apply_script"}
+        is_write = op in {"apply_frontend", "apply_script", "reload_transient"}
         if is_write and serial_users:
             raise BrokerBusyError("Connection is busy; no write started. Retry when idle.")
         async with serialized():
@@ -1195,6 +1240,12 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
     a.add_argument(
         "--script-write-app", type=UUID, help="allow reviewed script saves to this app only"
     )
+    a.add_argument(
+        "--transient-reload-anchor",
+        type=UUID,
+        help="opt in to transient reload on this route only (requires SHA-256 pin)",
+    )
+    a.add_argument("--transient-reload-sha256", help="SHA-256 of exact reviewed script")
     r = sub.add_parser("reconnect")
     r.add_argument("name")
     r.add_argument("--url", help="override endpoint URL (defaults to current connection URL)")
@@ -1304,6 +1355,8 @@ def run_command(args: argparse.Namespace) -> Any:
             target=args.target,
             frontend_write_app=args.frontend_write_app,
             script_write_app=args.script_write_app,
+            transient_reload_anchor=args.transient_reload_anchor,
+            transient_reload_sha256=args.transient_reload_sha256,
         )
     if op == "reconnect":
         if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -1362,8 +1415,18 @@ def run_command(args: argparse.Namespace) -> Any:
 if __name__ == "__main__":
     os.umask(0o077)
     write_scopes: dict[str, UUID] = {}
-    while len(sys.argv) >= 6 and sys.argv[-2] in {"--frontend-write-app", "--script-write-app"}:
-        write_scopes[sys.argv[-2]] = UUID(sys.argv[-1])
+    digest = None
+    while len(sys.argv) >= 6 and sys.argv[-2] in {
+        "--frontend-write-app",
+        "--script-write-app",
+        "--transient-reload-anchor",
+        "--transient-reload-sha256",
+    }:
+        flag, value = sys.argv[-2:]
+        if flag == "--transient-reload-sha256":
+            digest = value
+        else:
+            write_scopes[flag] = UUID(value)
         del sys.argv[-2:]
     if len(sys.argv) in (4, 5, 7):
         # Keep the deadline armed through asyncio.run's own task cancellation.
@@ -1388,6 +1451,8 @@ if __name__ == "__main__":
                     target=target_arg,
                     frontend_write_app=write_scopes.get("--frontend-write-app"),
                     script_write_app=write_scopes.get("--script-write-app"),
+                    transient_reload_anchor=write_scopes.get("--transient-reload-anchor"),
+                    transient_reload_sha256=digest,
                 )
             )
         finally:

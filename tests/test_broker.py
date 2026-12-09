@@ -1412,6 +1412,45 @@ class Lifecycle(unittest.TestCase):
             finally:
                 self._call(env, "disconnect", "work")
 
+    def test_transient_reload_broker_refuses_unreviewed_content_before_engine(self):
+        anchor = "00000000-0000-0000-0000-000000000001"
+        url = "https://example.invalid/proxy"
+        digest = "0" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            env = make_env(tmp)
+            args = ["connect", "work", "--url", url, "--wait"]
+            refused = subprocess.run(
+                [*CLI, *args, "--transient-reload-anchor", anchor],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("requires both", refused.stderr)
+            status = self._call(
+                env, *args, "--transient-reload-anchor", anchor, "--transient-reload-sha256", digest
+            )
+            try:
+                self.assertEqual(status["transient_reload_anchor"], anchor)
+                self.assertEqual(status["transient_reload_sha256"], digest)
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(3)
+                    client.connect(str(Path(tmp) / "runtime/work.sock"))
+                    request = {
+                        "op": "reload_transient",
+                        "endpoint": url,
+                        "anchor": anchor,
+                        "text": "unreviewed",
+                    }
+                    client.sendall(json.dumps(request).encode() + b"\n")
+                    with client.makefile("rb") as reply:
+                        error = json.loads(reply.readline())
+                self.assertIn("pinned", error["error"])
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 0)
+            finally:
+                self._call(env, "disconnect", "work")
+
     def test_script_save_reuses_one_login_and_reopens_the_saved_app(self):
         app = "00000000-0000-0000-0000-000000000001"
         url = "https://example.invalid/proxy"
