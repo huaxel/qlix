@@ -41,14 +41,18 @@ SCRIPT_SAVE = "script_save"
 SCRIPT_SYNTAX = "script_syntax"
 RELOAD = "reload"
 FRONTEND_APPLY = "frontend_apply"
-KNOWN_CAPABILITIES = frozenset({READ, SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY, CREATE})
+VARIABLE_CREATE = "variable_create"
+KNOWN_CAPABILITIES = frozenset(
+    {READ, SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY, CREATE, VARIABLE_CREATE}
+)
 PREFLIGHT_OPERATIONS = frozenset({READ})
 TRANSPORTS = ("sso", "direct")
 
 # Operations implemented by the target-aware adapters, not permission grants.
 ADAPTER_OPERATIONS: dict[str, frozenset[str]] = {
     "sso": PREFLIGHT_OPERATIONS | {SCRIPT_SYNTAX},
-    "direct": PREFLIGHT_OPERATIONS | {SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY},
+    "direct": PREFLIGHT_OPERATIONS
+    | {SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY, VARIABLE_CREATE},
 }
 
 _CONNECTION_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
@@ -63,6 +67,7 @@ _TARGET_KEYS = frozenset(
         "app",
         "capabilities",
         "create_name",
+        "variable_create_sha256",
         "profile",
         "engine_url",
         "cert_dir",
@@ -97,6 +102,7 @@ class PolicyTarget:
     endpoint: str | None = None
     direct: DirectProfile | None = None
     create_name: str | None = None
+    variable_create_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -129,6 +135,8 @@ class ResolvedTarget:
     policy_path: Path
     endpoint: str | None = None
     direct: DirectProfile | None = None
+
+    variable_create_sha256: str | None = None
 
     def require_grant(self, operation: str) -> None:
         """Check trusted policy independently of adapter support."""
@@ -286,6 +294,20 @@ def _parse_target(name: str, raw: object, *, manifest_path: Path | None) -> Poli
     else:
         app_ids, default_app = _apps(name, raw.get("apps"), raw.get("app"))
 
+    digest = raw.get("variable_create_sha256")
+    if VARIABLE_CREATE in capabilities:
+        if (
+            transport != "direct"
+            or len(app_ids) != 1
+            or not isinstance(digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        ):
+            raise PolicyError(
+                "Variable creation requires one direct app and an exact payload SHA-256."
+            )
+    elif digest is not None:
+        raise PolicyError("Unexpected variable_create_sha256 without variable_create grant.")
+
     if transport == "sso":
         if raw.keys() & _INLINE_DIRECT_KEYS or "profile" in raw:
             raise PolicyError(
@@ -336,6 +358,7 @@ def _parse_target(name: str, raw: object, *, manifest_path: Path | None) -> Poli
         default_app=default_app,
         direct=direct,
         create_name=create_name,
+        variable_create_sha256=digest,
     )
 
 
@@ -526,10 +549,11 @@ def resolve_target(
         policy_path=policy.path,
         endpoint=target.endpoint,
         direct=target.direct,
+        variable_create_sha256=target.variable_create_sha256,
     )
     resolved.require_operation(operation)
     if (
-        operation in {SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY}
+        operation in {SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY, VARIABLE_CREATE}
         and resolved.direct is not None
     ):
         for name in ("root.pem", "client.pem", "client_key.pem"):
