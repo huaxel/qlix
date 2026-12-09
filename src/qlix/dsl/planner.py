@@ -148,6 +148,47 @@ def matches_declared(expected: Any, actual: Any) -> bool:
     return canonical_json(expected) == canonical_json(actual)
 
 
+def matches_declared_preserving_atomic_lists(expected: Any, actual: Any) -> bool:
+    """Require exact list-member dictionaries for conservative adoption.
+
+    Additive dictionary defaults remain acceptable outside lists, where recursive
+    writes preserve undeclared keys. Inside a list, every non-generated member must
+    be declared before adoption; this avoids accepting a partial claim whose later
+    structural edit may require atomic replacement.
+    """
+
+    def compare(left: Any, right: Any, *, in_list: bool = False) -> bool:
+        if isinstance(left, dict):
+            if not isinstance(right, dict):
+                return False
+            left_keys = set(left) - GENERATED_OBJECT_KEYS
+            right_keys = set(right) - GENERATED_OBJECT_KEYS
+            if in_list and left_keys != right_keys:
+                return False
+            return all(
+                key in right and compare(value, right[key], in_list=in_list)
+                for key, value in left.items()
+                if key not in GENERATED_OBJECT_KEYS
+            )
+        if isinstance(left, list):
+            return (
+                isinstance(right, list)
+                and len(left) == len(right)
+                and all(
+                    compare(item, other, in_list=True)
+                    for item, other in zip(left, right, strict=True)
+                )
+            )
+        if type(left) in (int, float) and type(right) in (int, float):
+            # Keep the observed payload within JSON's finite-number domain before
+            # applying the float round-trip tolerance.
+            canonical_json(right)
+            return numbers_equivalent(left, right)
+        return canonical_json(left) == canonical_json(right)
+
+    return compare(expected, actual)
+
+
 def _project_owned(declared: Any, observed: Any) -> Any:
     if isinstance(declared, dict):
         return {key: _project_owned(value, observed[key]) for key, value in declared.items()}
@@ -196,7 +237,11 @@ def _normalized_target(desired: Any, declared: Any, observed: Any) -> Any:
 
 
 def ownership_baseline(
-    spec: FrontendSpec, app_id: str, observed_properties: dict[str, dict[str, Any]] | None = None
+    spec: FrontendSpec,
+    app_id: str,
+    observed_properties: dict[str, dict[str, Any]] | None = None,
+    *,
+    strict_arrays: bool = False,
 ) -> dict[str, Any]:
     """Create an explicit REVIEWED ownership claim, not proof of application/approval.
 
@@ -229,7 +274,10 @@ def ownership_baseline(
             expected = entity["properties"]
             if entity["kind"] == "sheet":
                 expected = preserve_unmanaged_cells(expected, actual, unmanaged.get(key, set()))
-            if not matches_declared(without_generated_ids(expected), actual) and not (
+            matches = (
+                matches_declared_preserving_atomic_lists if strict_arrays else matches_declared
+            )
+            if not matches(without_generated_ids(expected), actual) and not (
                 entity["kind"] == "object"
                 and _matches_stacked_mode_migration(entity["properties"], actual)
             ):
@@ -479,14 +527,68 @@ def _owned_differences(
     return []
 
 
+def _list_member_identity(value: Any) -> tuple[str, ...] | None:
+    """Return a stable identity for an ordered Engine object-array member."""
+    if not isinstance(value, dict):
+        return None
+    library_id = value.get("qLibraryId")
+    if isinstance(library_id, str) and library_id:
+        return ("library", library_id)
+    info = value.get("qInfo")
+    object_id = info.get("qId") if isinstance(info, dict) else None
+    if isinstance(object_id, str) and object_id:
+        return ("object", object_id)
+    action_type = value.get("actionType")
+    if isinstance(action_type, str) and action_type:
+        discriminator = next(
+            (
+                value[key]
+                for key in ("variable", "field", "bookmark")
+                if isinstance(value.get(key), str) and value[key]
+            ),
+            "",
+        )
+        return ("action", action_type, discriminator)
+    definition = value.get("qDef")
+    if isinstance(definition, dict):
+        fields = definition.get("qFieldDefs")
+        if isinstance(fields, list) and all(isinstance(field, str) for field in fields):
+            return ("dimension", canonical_json(fields))
+        expression = definition.get("qDef")
+        if isinstance(expression, str) and expression:
+            return ("measure", expression)
+    return None
+
+
 def _merge_target(
-    desired: Any, current: Any, previous: Any, cp: bool = True, pp: bool = True, path: str = ""
+    desired: Any,
+    current: Any,
+    previous: Any,
+    cp: bool = True,
+    pp: bool = True,
+    path: str = "",
+    *,
+    previous_observed: Any | None = None,
+    retire_missing: bool = False,
 ) -> tuple[Any, list[dict[str, Any]]]:
     """Preserve unmanaged siblings and refuse newly-owned incompatible existing values."""
+    if previous_observed is None:
+        previous_observed = previous
     if isinstance(desired, dict) and (not cp or isinstance(current, dict)):
         merged = copy.deepcopy(current) if cp else {}
         conflicts: list[dict[str, Any]] = []
         old = previous if pp and isinstance(previous, dict) else {}
+        observed = previous_observed if isinstance(previous_observed, dict) else {}
+        if retire_missing:
+            for key in sorted(set(old) - set(desired) - GENERATED_OBJECT_KEYS):
+                if key not in merged or key not in observed:
+                    continue
+                if _same_property_value(merged[key], observed[key]):
+                    merged.pop(key)
+                else:
+                    conflicts.append(
+                        _change(_pointer(path, key), observed[key], merged[key], True, True)
+                    )
         for key in sorted(desired):
             if key in GENERATED_OBJECT_KEYS and key in merged:
                 # Keep the Engine's own value: qlix does not own client cell IDs.
@@ -498,9 +600,45 @@ def _merge_target(
                 key in merged,
                 key in old,
                 _pointer(path, key),
+                previous_observed=observed.get(key),
+                retire_missing=retire_missing,
             )
             conflicts.extend(issues)
         return merged, conflicts
+    if (
+        isinstance(desired, list)
+        and isinstance(current, list)
+        and isinstance(previous, list)
+        and isinstance(previous_observed, list)
+        and len(desired) == len(current) == len(previous) == len(previous_observed)
+    ):
+        desired_ids = [_list_member_identity(item) for item in desired]
+        current_ids = [_list_member_identity(item) for item in current]
+        previous_ids = [_list_member_identity(item) for item in previous]
+        observed_ids = [_list_member_identity(item) for item in previous_observed]
+        if (
+            all(identity is not None for identity in desired_ids)
+            and desired_ids == current_ids == previous_ids == observed_ids
+            and len(set(desired_ids)) == len(desired_ids)
+        ):
+            merged_items = []
+            conflicts = []
+            for index, (want_item, current_item, old_item, observed_item) in enumerate(
+                zip(desired, current, previous, previous_observed, strict=True)
+            ):
+                merged_item, issues = _merge_target(
+                    want_item,
+                    current_item,
+                    old_item,
+                    True,
+                    True,
+                    _pointer(path, str(index)),
+                    previous_observed=observed_item,
+                    retire_missing=True,
+                )
+                merged_items.append(merged_item)
+                conflicts.extend(issues)
+            return merged_items, conflicts
     if cp:
         if _same_property_value(current, desired):
             return copy.deepcopy(current), []
@@ -652,7 +790,10 @@ def _resolve_baseline(
             observations = _mapping(baseline["observedProperties"], "observedProperties")
             upgrading = False
             try:
-                verified = ownership_baseline(old_spec, app_id, observations)["observedProperties"]
+                # Previously observed Engine-added array keys are not newly owned.
+                verified = ownership_baseline(old_spec, app_id, observations, strict_arrays=False)[
+                    "observedProperties"
+                ]
             except PlanningError as exc:
                 if not _validate_released_baseline(baseline["spec"], observations, previous):
                     raise PlanningError(
@@ -708,6 +849,7 @@ def _resolve_baseline(
                     desired[key]["properties"] = _normalized_target(
                         desired[key]["properties"], entity["properties"], observed
                     )
+                entity["ownedProperties"] = copy.deepcopy(entity["properties"])
                 entity["properties"] = observed
     return previous
 
@@ -1010,7 +1152,10 @@ def _plan_entities(
                 item["drift"] = drift
             else:
                 merged, conflicts = _merge_target(
-                    want["properties"], live["properties"], old["properties"]
+                    want["properties"],
+                    live["properties"],
+                    old.get("ownedProperties", old["properties"]),
+                    previous_observed=old["properties"],
                 )
                 if conflicts:
                     item["reasons"].append(
@@ -1018,7 +1163,9 @@ def _plan_entities(
                     )
                     item["collisions"] = conflicts
                 else:
-                    _retire_named_button_target(want["properties"], old["properties"], merged)
+                    _retire_named_button_target(
+                        want["properties"], old.get("ownedProperties", old["properties"]), merged
+                    )
                     changes = _changes(live["properties"], merged)
                     item.update(action="update" if changes else "noop", changes=changes)
                     if changes:
@@ -1184,7 +1331,7 @@ def plan_frontend(
             "Offline snapshots and ownership claims are not live verification or approval.",
             "inspect_app enumerates cells, not hidden/non-cell children or every generic object ID.",
             "Future apply must enumerate live global IDs/children/masters and recheck all preconditions.",
-            "Arrays are atomic ownership units; engine-normalized array defaults may require reconciliation.",
+            "Only ordered arrays with unique stable member identities are recursively merged; structural or unidentified arrays remain atomic.",
         ],
     }
     plan["planHash"] = _hash(plan)

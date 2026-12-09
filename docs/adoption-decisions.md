@@ -1,25 +1,30 @@
 # Adopting an app qlix did not create
 
-**Status: implemented; adopted one live sheet, never wrote to the app.** Identity
-pinning, library references, and unmanaged declarations are implemented and
-covered by tests. A read-only adoption of one real production sheet passed and
-replans as a no-op; no apply ran. Extension pass-through stays a non-goal. The
-`listbox` object type is separate and already implemented (see
+**Status: implemented; read-only whole-app adoption verified, never wrote to the app.**
+Identity pinning, library references, unmanaged declarations, and conservative
+object scaffolding are implemented and covered by tests. The latest Koios HR V1
+scaffold proposes 124 objects across 42 sheets; read-only adoption matches all
+166 entities and replans as a no-op. No apply ran. Extension pass-through stays
+a non-goal. The `listbox` object type is separately supported (see
 [what is not blocked](#what-is-not-blocked)).
 
 The evidencing case is the live app **Koios HR V1**
 (`d349c90d-7950-4634-b457-11fa364523d8`), captured read-only with 0.5.1:
 42 sheets, 1 044 objects, 203 master items, 243 model fields.
 
-## What actually blocks adoption
+## Original blockers discovered before implementation
 
-| Observation | Count | Consequence today |
+The counts below describe the initial state, before identity pinning, library
+references, listboxes and unmanaged declarations were implemented. They are
+historical evidence, not the current coverage summary.
+
+| Observation | Count | Consequence before the adoption primitives |
 | --- | --- | --- |
 | Bindings that point at an **existing** app library GUID (`qLibraryId`) | **833 of 1 229** (196 dimensions, 260 measures, 377 list objects) | A spec always emits its own synthetic master ID (`<app>__dim__<key>`), so every adopted object reports `differs` |
 | Objects of types the compiler cannot emit | 546 (409 `listbox`, 129 `qlik-button-for-navigation`, 8 others) | `listbox` is now a supported type; the rest are extension or edge types |
 | Sheets fully expressible as they stand | 2 of 42 | Adoption is per-object opt-in, so this bounds ambition rather than blocking it |
 
-Two blockers hide behind those counts, and they run in order:
+The two root causes behind those initial counts were:
 
 1. **Identity.** Every ID is derived from the specification key
    (`<app>__sheet__<key>`, `<sheet>__obj__<key>`), so an adopted sheet or object
@@ -30,8 +35,9 @@ Two blockers hide behind those counts, and they run in order:
    so a reference to an existing library item was impossible (see
    [Decision A](#decision-a--reference-an-existing-library-item-by-id)).
 
-Chart types never were the blocker: they apply to objects whose type the
-compiler already supports.
+These initial counts mixed identity, library ownership, and type support. The
+current scaffold handles a verified subset; exact property and atomic-array parity
+still gates every proposed declaration.
 
 ## Decision 0 — pin an existing sheet or object ID
 
@@ -340,32 +346,54 @@ declares nothing unmanaged, and the plan is still `no_changes_observed`.
 
 ## Automated declaration (`--declare`)
 
-Hand-promoting 605 cells is not a plan, so `app scaffold-sheet --declare` proposes
-a declaration for every object it can reproduce: text tiles, tables, pivots and
-filter panes with their child listboxes (inline and referenced members, declared
-sort criteria, verbatim number formats, child titles). The rule is that a
-declaration survives only if compiling it reproduces the live object; everything
-else is demoted back to `unmanaged` with a reason, repeating until stable.
+Hand-promoting 605 cells is not a plan, so `app scaffold-sheet --declare` proposes declarations for supported objects only
+when their compiled properties reproduce the export. For adoption safety, object
+arrays must match exactly at each member dictionary: an unmodeled live-only member
+key could otherwise be lost if a later structural edit replaces the array.
+Everything else is demoted to `unmanaged` with a reason.
 
-On Koios HR V1 that yields **164 declared objects (573 entities including child
-listboxes)** out of 605 cells, and the result adopts as written:
+On Koios HR V1 the current converter yields **201 declared objects / 610 frontend
+entities** (including 409 nested filter-child listboxes) out of 605 top-level
+cells; 44 native action buttons have supported `setVariable` actions. Read-only
+adoption and planning succeed:
 
 | Check | Result |
 | --- | --- |
-| `app scaffold-sheet --declare --all` | 164 objects / 573 entities declared, 441 unmanaged |
-| `app adopt` | `adoptable` — **167/167 entities `matches`** |
-| `app plan --baseline` | `no_changes_observed`, 10 referenced masters |
+| `app scaffold-sheet --declare --all` | 201 objects / 610 frontend entities declared, 404 top-level cells unmanaged |
+| `app adopt` | `adoptable` — **652/652 entities `matches`** (42 sheets plus 610 frontend entities) |
+| `app plan --baseline` | `no_changes_observed`; script `noop`, frontend `noop`, reload `unverified` |
 
-What stays unmanaged, and why:
+What stays unmanaged, and why, in the current export:
 
 | Reason | Count |
 | --- | --- |
-| extension or unsupported type (nav and action buttons, Vizlib, SenseNova, KPI, bar, line, pie, container, variable input, auto-chart) | ~270 |
-| table with more than one measure | 17 |
-| text tile without markdown | 22 |
-| does not reproduce the live object | 83 |
+| Unsupported extensions and edge types (navigation bundle, Vizlib/SenseNova, containers, variable input, auto-chart, map, waterfall, combo, etc.) | 172 |
+| Two legacy action buttons without literal labels | 2 |
+| Bar charts refused by conservative shape checks (label settings, dimension count, title expression) | 28 |
+| Text tiles without markdown | 22 |
+| KPI without exactly one measure | 8 |
+| Object-property or atomic-array mismatch (including 12 auto-chart KPIs and charts not yet at exact parity) | 170 |
+| Pivot with more than one measure | 1 |
+| Expression sort criterion without a value | 1 |
 
-Three facts the converter forced into the open:
+The scaffold verifies every compiled nested child listbox against the export
+before retaining its filter pane. It now reproduces all 409 filter-child
+listboxes, including the per-child sort criterion, detail flags, and Qlik's
+standard list-object defaults; this moved all 77 previously demoted filter panes
+into the declared subset. Unsupported bar shapes and other mismatches are still
+refused locally, rather than invalidating unrelated objects. Table sort keys can
+override a dimension's sort mode, including `load_order`; that mode is now
+representable, but the affected table still differs on other properties, and a
+second table's custom `qSortByExpression` criterion is not yet represented.
+
+Twelve `kpi` objects are stored in `auto-chart` sheet cells. The DSL now has a
+narrow `cell_type: auto-chart` override for KPIs whose resolved `visualization`
+is `kpi`, so the stored cell value itself can be preserved. Those 12 still remain
+unmanaged because their object properties do not yet reproduce; the current
+mismatch count includes them. The unsupported-type row separately includes nine
+objects whose Engine object type itself is `auto-chart`.
+
+Five facts the converter forced into the open:
 
 1. **Cell `bounds` are not derivable on every sheet.** A responsive sheet with its
    own height, or one on the large grid resolution, projects `rowspan: 1` to 6.55%
@@ -383,6 +411,33 @@ Three facts the converter forced into the open:
    properties — and the real cause was this conflation.
 3. **A child's title can be an expression** (`$(t.Month)`), which the label
    fallback used to mangle into text.
+4. **Filter children carry substantial Engine state even when visually simple.**
+   The 409 listboxes share Qlik defaults such as `qOtherTotalSpec`, `qExpressions`,
+   `qNumberPresentations`, and `qActiveField`, plus an explicit combined numeric,
+   ASCII, and load-order sort. The converter now captures per-child sort and detail
+   state and emits the common defaults instead of treating them as live-only drift.
+5. **Cube measures also carry saved defaults beyond their expression.** The compiler
+   emits the observed `qMiniChartDef`, `qTrendLines`, and `qDef` defaults for
+   accumulation, active expression, expressions, and tags; KPIs also receive the
+   observed measure-axis and conditional-coloring defaults. Table mini-chart defaults
+   differ from other cube types. This improves mismatch diagnostics but did not
+   increase Koios coverage: the remaining KPI candidates still differ on properties
+   such as `qNumFormat`, `quarantine`, or attribute expressions. These defaults
+   were verified in the Koios capture; cube types absent from that capture have not
+   been independently checked against an Engine readback. The KPI `quarantine`
+   member is not a simple mirror of `qDef.qNumFormat` in the capture (96 present,
+   none equal), so it is deliberately not synthesized from the declared format.
+
+For tables, the scaffold also captures valid live pixel widths using per-column
+DSL settings and maps `qInterColumnSortOrder` into ordered `sort_keys`. The sort
+priority schema now supports up to 100 columns; this app needed prefixes as long
+as 20. Table sort keys can override per-dimension modes, including `load_order`.
+The converter also preserves explicit single-mode numeric, ASCII, and frequency
+sorts, plus load-order direction; malformed permutations and sort directions are
+refused before comparison. Mixed criteria that have no DSL form and custom
+expression criteria remain unsupported, and exact array-member checks still gate
+every declaration. The Koios tables noted above continue to fail on other
+properties, so this extraction fix does not change current coverage.
 
 Three more invented defaults blocked most remaining objects, and removing them
 took the declared count from 96 to 164:
@@ -395,8 +450,9 @@ took the declared count from 96 to 164:
 
 ## Independent review
 
-The change set was reviewed read-only by a second model before landing. Two
-blockers were confirmed in the code and fixed, not argued away:
+The original adoption implementation was reviewed read-only by a second model
+before its first commit. Two blockers were confirmed in the code and fixed, not
+argued away:
 
 1. **Apply could never verify a specification that used `unmanaged`.** Final
    verification recompiles the spec, so a sheet with preserved cells and live
@@ -414,8 +470,9 @@ plan without a library inventory says so in `limitations`; a descending default
 sort keeps its text tie-breaker; `othersLabel` follows one rule across object
 types; `show_details` is refused where it is not emitted; a declared pivot
 criterion cannot be mixed with a measure sort; inline members may not carry
-master-only fields; a broker adoption reply must state its `unmanaged` outcome;
-and `app scaffold-sheet` refuses a non-regular export file.
+master-only fields; adoption requires exact array-member properties; renderer
+versions are omitted unless declared; a broker adoption reply must state its
+`unmanaged` outcome; and `app scaffold-sheet` refuses a non-regular export file.
 
 One finding was accepted as documented rather than changed: a nested child of a
 declared-unmanaged object is implied. That is the point — a filter pane's
@@ -423,10 +480,11 @@ listbox is not addressable — but it does mean a *new* child under an unmanaged
 parent is not reviewed. The scaffold's `type` field is likewise recorded, not
 enforced.
 
-## Landing rehearsal against the released 0.5.2
+## Historical landing rehearsal against the released 0.5.2
 
-The change set was replayed onto `v0.5.2` (`2bd28e5`) in a throwaway checkout,
-the way it would land:
+Before the later scaffold-conversion work, the initial adoption change set was
+replayed onto `v0.5.2` (`2bd28e5`) in a throwaway checkout. This was not a rehearsal
+of the current uncommitted changes:
 
 | Result | Detail |
 | --- | --- |
@@ -435,25 +493,35 @@ the way it would land:
 | Suite on the release | **723 passed**, 6 subtests (669 from 0.5.2 plus 54 here) |
 | Checks | `ruff check`, `ruff format --check`, `mypy src` (57 files), 65 node tests, `uv build`, `scripts/check-wheel-skill.sh` all pass |
 
-So this branch is rebase-ready: the dirty work is a working-tree change, and the
-only manual step when landing is the backlog section. The released `qlix
+That rehearsal covered only the initial adoption change set; later converter and
+parity work must be checked independently before landing. The released `qlix
 inventory` command reads app structure like `app scaffold-sheet` does, but they
 answer different questions — inventory reports masters/variables for a human,
-the scaffold writes sheet YAML for adoption — so nothing here duplicates it.
+while the scaffold writes sheet YAML for adoption.
 
 ## Still open after this slice
 
-- **Chart promotion** for the remaining 604 cells: the scaffold covers them as
-  unmanaged, and converting a chart is the `app scaffold` work described in the
-  reconciliation note. Two objects (a note tile and a pivot) are under management
-  so far, plus all 42 sheets as preserved-unmanaged.
-- **A live write rehearsal** on a disposable app, not this one.
-- **Export-generated unmanaged entries** — delivered as `qlix app scaffold-sheet`:
-  from a saved export it pins each live sheet ID and declares every cell unmanaged,
-  offline. On Koios HR V1 it scaffolded all 42 sheets (605 top-level cells); the app
-  then adopted read-only with 42/42 sheets matching and a no-op plan. See
-  [scaffold reconciliation](scaffold-reconciliation.md) for how it relates to the
-  `app scaffold` work on the other branch.
+- **404 top-level cells remain unmanaged** in the current export. They include
+  unsupported types, cells the schema cannot yet express, and objects that fail
+  exact round-trip checks. Promoting more types must preserve the rule that a
+  generated declaration is adoptable and safe to apply.
+- **A live write rehearsal** on a disposable app, not this production app. All
+  observed app checks so far are read-only adopt/plan operations.
+- **Array merge/write behavior still needs a live rehearsal.** Adoption and
+  scaffold generation require exact dictionary keys within arrays. At apply time,
+  the planner recursively merges same-order arrays only when every member has a
+  unique stable identity (`qLibraryId`, object ID, action identity, field list, or
+  measure expression) and that identity agrees across desired/current/baseline;
+  this preserves Engine-added member keys during ordinary edits. The prior
+  declared members and the observed baseline values are tracked separately: a
+  newly claimed member field that already differs from the desired value
+  conflicts, and removing a previously declared field retires it only if its
+  observed value has not drifted. Reorders, membership changes, and unidentified
+  arrays remain atomic replacements. Verify these semantics against a disposable
+  Engine before relying on them for writes.
+- **Landing the current working-tree changes**: the historical 0.5.2 rehearsal
+  predates them; no current branch-level rebase rehearsal, commit, push, or merge
+  is implied by that result.
 
 ## Evidence
 

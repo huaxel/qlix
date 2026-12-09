@@ -12,11 +12,18 @@ honest about what stayed unmanaged. Nothing here connects to Qlik.
 
 from __future__ import annotations
 
+import copy
 import json
 from typing import Any
 
 from .dsl.compiler import FORMAT_MAP, compile_spec
-from .dsl.planner import matches_declared, without_generated_ids
+from .dsl.planner import (
+    GENERATED_OBJECT_KEYS,
+    _cell_type_matches,
+    _same_property_value,
+    matches_declared_preserving_atomic_lists,
+    without_generated_ids,
+)
 from .dsl.spec import QlikSpecError, parse_spec
 
 #: Engine visualization type -> DSL object type, for shapes this converter handles.
@@ -25,6 +32,7 @@ _DECLARABLE = {
     "linechart": "line",
     "piechart": "pie",
     "text-image": "text",
+    "action-button": "button",
     "table": "table",
     "filterpane": "filter",
     "pivot-table": "pivot",
@@ -73,7 +81,9 @@ def _number_format(definition: dict[str, Any]) -> tuple[str, dict[str, Any] | No
     if matched is not None:
         return matched, None
     allowed = {"qType", "qnDec", "qUseThou", "qFmt", "qDec", "qThou"}
-    override = {key: value for key, value in raw.items() if key in allowed}
+    if not isinstance(raw, dict) or set(raw) - allowed:
+        raise _Skip("number format contains unsupported properties")
+    override = dict(raw)
     if "qType" not in override:
         raise _Skip("unrecognised number format")
     return "decimal", override
@@ -152,6 +162,9 @@ class ObjectBuilder:
                 "expression": measure.get("qDef") or "1",
                 "format": preset,
             }
+            label_expression = measure.get("qLabelExpression")
+            if isinstance(label_expression, str) and label_expression:
+                specification["label_expression"] = label_expression
             if override is not None:
                 specification["number_format"] = override
             cache_key = json.dumps(specification, sort_keys=True)
@@ -187,7 +200,7 @@ class ObjectBuilder:
         if slug[0].isdigit():
             slug = f"{prefix}_{slug}"
         key, suffix = slug, 2
-        while key in used:
+        while key in self.dimensions or key in self.measures or key in used:
             key = f"{slug}_{suffix}"
             suffix += 1
         return key
@@ -219,6 +232,14 @@ def _common(
         declaration["title_expression"] = title["qStringExpression"]["qExpr"]
     elif isinstance(title, str) and title:
         declaration["title"] = title
+    for field in ("subtitle", "footnote"):
+        value = properties.get(field)
+        if isinstance(value, str) and value:
+            declaration[field] = value
+        elif isinstance(value, dict):
+            expression = (value.get("qStringExpression") or {}).get("qExpr")
+            if isinstance(expression, str) and expression:
+                declaration[f"{field}_expression"] = expression
 
 
 def _cube_arguments(
@@ -287,9 +308,61 @@ def _filter_declaration(
         entry: dict[str, Any] = {"qLibraryId": library_id, "qDef": definition}
         if not library_id and not definition.get("qFieldDefs"):
             raise _Skip("child listbox without a field or library ID")
-        title = child_properties.get("title")
+        field_labels = definition.get("qFieldLabels")
+        if "qFieldLabels" in definition and (
+            not isinstance(field_labels, list)
+            or not all(isinstance(label, str) for label in field_labels)
+        ):
+            raise _Skip("child listbox field labels are not a string list")
+
+        field_defs = definition.get("qFieldDefs") or []
+        if library_id:
+            master = library.get(library_id) or {}
+            master_dim = (master.get("properties") or {}).get("qDim") or {}
+            field_defs = master_dim.get("qFieldDefs") or field_defs
+        field_count = max(1, len(field_defs))
+        if field_count > 1:
+            raise _Skip("grouped master dimensions are not supported by the scaffold")
+        if field_labels and len(field_labels) != field_count:
+            raise _Skip("child listbox field-label count differs from its dimension")
+
         key = builder.dimension(entry, library)
+        if key in dimensions:
+            raise _Skip("filter pane has multiple children for the same dimension")
         dimensions.append(key)
+        # The child can override the master dimension's field labels. Preserve that
+        # per-object value rather than silently inheriting the master's mirror.
+        if "qFieldLabels" in definition:
+            listbox_options.setdefault(key, {})["field_labels"] = field_labels
+        else:
+            listbox_options.setdefault(key, {})["omit_field_labels"] = True
+        expression = definition.get("qLabelExpression")
+        if isinstance(expression, str) and expression.strip():
+            listbox_options.setdefault(key, {})["label_expression"] = expression
+        criteria = definition.get("qSortCriterias")
+        if criteria:
+            listbox_options.setdefault(key, {})["sort_criterion"] = _sort_criterion(
+                {"qDef": definition}
+            )
+        for property_name, option_name in (
+            ("showDetails", "show_details"),
+            ("showDetailsExpression", "show_details_expression"),
+        ):
+            if property_name in child_properties:
+                value = child_properties[property_name]
+                if not isinstance(value, bool):
+                    raise _Skip(f"child listbox {property_name} is not boolean")
+                listbox_options.setdefault(key, {})[option_name] = value
+
+        frequency_mode = list_object.get("qFrequencyMode")
+        frequency_enabled = list_object.get("frequencyEnabled")
+        if frequency_enabled is not None and not isinstance(frequency_enabled, bool):
+            raise _Skip("child listbox frequencyEnabled is not boolean")
+        if frequency_mode in ("N", "V", "P") and frequency_enabled is not None:
+            frequency = {"N": "none", "V": "count", "P": "percent"}[frequency_mode]
+            listbox_options.setdefault(key, {})["frequency"] = frequency
+
+        title = child_properties.get("title")
         if isinstance(title, dict):
             expression = (title.get("qStringExpression") or {}).get("qExpr")
             if isinstance(expression, str) and expression:
@@ -345,16 +418,98 @@ def _pivot_declaration(
     return declaration
 
 
+def _table_sort_keys(cube: dict[str, Any], column_keys: list[str]) -> list[dict[str, str]]:
+    order = cube.get("qInterColumnSortOrder")
+    natural = list(range(len(column_keys)))
+    if order is None:
+        return []
+    if not isinstance(order, list) or any(type(index) is not int for index in order):
+        raise _Skip("table inter-column sort order is not an integer list")
+    if sorted(order) != natural:
+        raise _Skip("table inter-column sort order is not a column permutation")
+    if len(order) > 100:
+        raise _Skip("table has more than 100 sortable columns")
+
+    dimensions = cube.get("qDimensions") or []
+    measures = cube.get("qMeasures") or []
+    keys: list[dict[str, str]] = []
+    for index in order:
+        is_dimension = index < len(dimensions)
+        if is_dimension:
+            definition = dimensions[index].get("qDef") or {}
+            criteria = definition.get("qSortCriterias") or []
+            criterion = criteria[0] if criteria else {}
+        else:
+            criterion = measures[index - len(dimensions)].get("qSortBy") or {}
+        directions = [
+            value
+            for name in ("qSortByNumeric", "qSortByAscii", "qSortByFrequency")
+            if (value := criterion.get(name)) is not None
+        ]
+        if any(type(value) is not int or value not in (-1, 1) for value in directions):
+            raise _Skip("table sort direction cannot be represented by one DSL direction")
+        if len(set(directions)) > 1:
+            raise _Skip("table sort direction cannot be represented by one DSL direction")
+        load_order = criterion.get("qSortByLoadOrder")
+        if load_order is not None and (type(load_order) is not int or load_order not in (-1, 1)):
+            raise _Skip("table load-order direction cannot be represented")
+        if directions and load_order not in (None, 1):
+            raise _Skip("table sort combines an unsupported load-order direction")
+        direction = (
+            directions[0]
+            if directions
+            else (
+                load_order
+                if is_dimension and load_order is not None
+                else (-1 if not is_dimension else 1)
+            )
+        )
+        sort_key = {"column": column_keys[index], "direction": "desc" if direction == -1 else "asc"}
+        if is_dimension:
+            modes = {
+                "qSortByNumeric": "numeric",
+                "qSortByAscii": "ascii",
+                "qSortByFrequency": "frequency",
+            }
+            active_modes = [mode for key, mode in modes.items() if key in criterion]
+            if len(active_modes) == 1:
+                sort_key["mode"] = active_modes[0]
+            elif not active_modes and load_order is not None:
+                sort_key["mode"] = "load_order"
+        keys.append(sort_key)
+    return keys
+
+
 def _table_declaration(
     builder: ObjectBuilder, properties: dict[str, Any], library: dict[str, Any]
 ) -> dict[str, Any]:
     cube = properties.get("qHyperCubeDef") or {}
     dimensions, measures = _cube_arguments(builder, cube, library)
     declaration: dict[str, Any] = {"type": "table", "dimensions": dimensions}
-    if measures:
-        if len(measures) > 1:
-            raise _Skip("table with more than one measure")
+    if len(measures) == 1:
         declaration["measure"] = measures[0]
+    elif measures:
+        declaration["measures"] = measures
+    column_keys = [*dimensions, *measures]
+    widths = cube.get("columnWidths")
+    has_styled_widths = isinstance(widths, list) and any(width != -1 for width in widths)
+    if len(set(column_keys)) != len(column_keys) and (
+        cube.get("qInterColumnSortOrder") is not None or has_styled_widths
+    ):
+        raise _Skip("table repeats columns that cannot be styled or sorted independently")
+    sort_keys = _table_sort_keys(cube, column_keys)
+    if sort_keys:
+        declaration["sort_keys"] = sort_keys
+    if isinstance(widths, list) and len(widths) == len(column_keys):
+        styled_widths = sum(width != -1 for width in widths)
+        if styled_widths > 40:
+            raise _Skip("table has more than 40 styled columns")
+        for key, width in zip(column_keys, widths, strict=True):
+            if width == -1:
+                continue
+            if type(width) is not int or not 20 <= width <= 2000:
+                raise _Skip("table column width is outside the DSL pixel range")
+            declaration.setdefault("columns", {})[key] = {"width": width}
     totals = properties.get("totals") or {}
     if totals.get("label"):
         declaration["table_totals_label"] = totals["label"]
@@ -365,6 +520,206 @@ def _table_declaration(
 
 
 _KPI_FONT = {"S": "small", "M": "medium", "L": "large"}
+
+
+def _bar_declaration(
+    builder: ObjectBuilder, properties: dict[str, Any], library: dict[str, Any]
+) -> dict[str, Any]:
+    cube = properties.get("qHyperCubeDef") or {}
+    dimensions, measures = _cube_arguments(builder, cube, library)
+    if len(dimensions) != 1:
+        raise _Skip("bar chart without exactly one dimension")
+    if not measures:
+        raise _Skip("bar chart without measures")
+    title = properties.get("title")
+    if isinstance(title, dict):
+        expression = (title.get("qStringExpression") or {}).get("qExpr")
+        if isinstance(expression, str) and expression != expression.strip():
+            raise _Skip("bar title expression contains surrounding whitespace")
+    bar_grouping = properties.get("barGrouping") or {}
+    if not isinstance(bar_grouping, dict):
+        raise _Skip("bar grouping is not a mapping")
+    raw_grouping = bar_grouping.get("grouping")
+    if raw_grouping is None:
+        grouping = "stacked" if cube.get("qMode") == "S" else "grouped"
+    elif isinstance(raw_grouping, str) and raw_grouping in _BAR_GROUPING:
+        grouping = _BAR_GROUPING[raw_grouping]
+    else:
+        raise _Skip(f"unsupported bar grouping {raw_grouping!r}")
+    if grouping in ("stacked", "percent") and len(measures) < 2:
+        raise _Skip("stacked bar chart without multiple measures")
+    data_point = properties.get("dataPoint") or {}
+    if not isinstance(data_point, dict):
+        raise _Skip("bar dataPoint is not a mapping")
+    show_labels = data_point.get("showLabels") is True
+    show_segment_labels = data_point.get("showSegmentLabels") is True
+    if show_segment_labels and (grouping not in ("stacked", "percent") or not show_labels):
+        raise _Skip("bar label settings do not match the grouping")
+    declaration: dict[str, Any] = {
+        "type": "bar",
+        "dimensions": dimensions,
+        "measures": measures,
+        "grouping": grouping,
+    }
+    orientation = properties.get("orientation")
+    if orientation in ("horizontal", "vertical"):
+        declaration["orientation"] = orientation
+    if isinstance(data_point.get("showLabels"), bool):
+        declaration["show_labels"] = data_point["showLabels"]
+    # The compiler emits true even on grouped bars when the option is absent.
+    if data_point.get("showTotalLabels") is False:
+        declaration["bar_show_total_labels"] = False
+    if isinstance(data_point.get("showSegmentLabels"), bool):
+        declaration["bar_show_segment_labels"] = data_point["showSegmentLabels"]
+    version = properties.get("version")
+    if isinstance(version, str) and version:
+        declaration["renderer_version"] = version
+    _common(declaration, properties, emits_show_details=False)
+    return declaration
+
+
+def _axis_chart_declaration(
+    builder: ObjectBuilder,
+    properties: dict[str, Any],
+    library: dict[str, Any],
+    chart_type: str,
+) -> dict[str, Any]:
+    cube = properties.get("qHyperCubeDef") or {}
+    dimensions, measures = _cube_arguments(builder, cube, library)
+    if chart_type == "pie" and len(dimensions) != 1:
+        raise _Skip("pie chart without exactly one dimension")
+    if chart_type == "line" and not 1 <= len(dimensions) <= 2:
+        raise _Skip("line chart without one or two dimensions")
+    if chart_type == "line" and len(dimensions) == 2 and len(measures) != 1:
+        raise _Skip("a two-dimension line chart requires exactly one measure")
+    if not measures or (chart_type == "pie" and len(measures) != 1):
+        raise _Skip(f"{chart_type} chart has unsupported measure arity")
+
+    declaration: dict[str, Any] = {
+        "type": chart_type,
+        "dimensions": dimensions,
+        **({"measure": measures[0]} if len(measures) == 1 else {"measures": measures}),
+    }
+    version = properties.get("version")
+    if isinstance(version, str) and version:
+        declaration["renderer_version"] = version
+    legend = properties.get("legend")
+    if isinstance(legend, dict):
+        show, dock, show_title = legend.get("show"), legend.get("dock"), legend.get("showTitle")
+        if (
+            isinstance(show, bool)
+            and dock in ("auto", "right", "left", "bottom", "top")
+            and isinstance(show_title, bool)
+        ):
+            declaration["legend"] = {
+                "show": show,
+                "dock": dock,
+                "show_title": show_title,
+            }
+
+    if chart_type == "pie":
+        data_point = properties.get("dataPoint") or {}
+        donut = properties.get("donut") or {}
+        if not isinstance(data_point, dict) or not isinstance(data_point.get("auto"), bool):
+            raise _Skip("pie data-point auto mode is not a boolean")
+        if data_point.get("labelMode") not in ("none", "share", "value"):
+            raise _Skip("pie label mode is not represented by the DSL")
+        if not isinstance(donut, dict) or not isinstance(donut.get("showAsDonut"), bool):
+            raise _Skip("pie donut setting is not a boolean")
+        declaration["pie_label_mode"] = data_point["labelMode"]
+        declaration["pie_auto"] = data_point["auto"]
+        declaration["pie_as_donut"] = donut["showAsDonut"]
+    else:
+        line_type = properties.get("lineType")
+        if line_type is not None:
+            if line_type not in ("line", "area"):
+                raise _Skip("line style is not represented by the DSL")
+            declaration["line_style"] = line_type
+        data_point = properties.get("dataPoint") or {}
+        if not isinstance(data_point, dict):
+            raise _Skip("line dataPoint is not a mapping")
+        if isinstance(data_point.get("show"), bool):
+            declaration["line_show_points"] = data_point["show"]
+        if isinstance(data_point.get("showLabels"), bool):
+            declaration["line_show_labels"] = data_point["showLabels"]
+        null_mode = properties.get("nullMode")
+        if null_mode in ("gap", "connect", "zero"):
+            declaration["null_mode"] = null_mode
+        prefer_continuous = properties.get("preferContinuousAxis")
+        if isinstance(prefer_continuous, bool):
+            declaration["line_prefer_continuous_axis"] = prefer_continuous
+        dimension_axis = properties.get("dimensionAxis") or {}
+        measure_axis = properties.get("measureAxis") or {}
+        if isinstance(dimension_axis, dict):
+            axis_display = dimension_axis.get("show")
+            if axis_display in ("all", "labels", "title", "none"):
+                declaration["dimension_axis_display"] = axis_display
+            label = dimension_axis.get("label")
+            if isinstance(label, str) and label != "auto":
+                declaration["x_axis_label"] = label
+        if isinstance(measure_axis, dict):
+            axis_display = measure_axis.get("show")
+            if axis_display in ("all", "labels", "title", "none"):
+                declaration["measure_axis_display"] = axis_display
+            label = measure_axis.get("label")
+            if isinstance(label, str) and label != "auto":
+                declaration["y_axis_label"] = label
+        if properties.get("stackedArea") is True:
+            if line_type != "area":
+                raise _Skip("stackedArea is enabled without an area line style")
+            declaration["line_stacked_area"] = True
+        if properties.get("separateStacking") is True:
+            declaration["line_separate_stacking"] = True
+
+    show_details = properties.get("showDetails")
+    if chart_type == "line" and isinstance(show_details, bool):
+        declaration["chart_show_details"] = show_details
+    _common(declaration, properties, emits_show_details=False)
+    return declaration
+
+
+def _button_declaration(properties: dict[str, Any]) -> dict[str, Any]:
+    style = properties.get("style") or {}
+    if not isinstance(style, dict) or not isinstance(style.get("label"), str):
+        raise _Skip("button without a literal label")
+    if style.get("showLabel") is not True:
+        raise _Skip("button label visibility is not explicitly enabled")
+    if properties.get("useEnabledCondition") is True:
+        raise _Skip("button with a calculated enabled condition")
+    navigation = properties.get("navigation") or {}
+    if not isinstance(navigation, dict) or navigation.get("action") != "none":
+        raise _Skip("button with navigation is not handled by this converter")
+    actions = properties.get("actions")
+    if not isinstance(actions, list) or not actions:
+        raise _Skip("button without supported actions")
+    button_actions: list[dict[str, Any]] = []
+    for action in actions:
+        if not isinstance(action, dict) or action.get("actionType") != "setVariable":
+            raise _Skip("button with an unsupported action type")
+        variable, value = action.get("variable"), action.get("value")
+        label, show_system = action.get("actionLabel"), action.get("showSystemVariables")
+        if not isinstance(variable, str) or not isinstance(value, str):
+            raise _Skip("setVariable action without string variable and value")
+        if not isinstance(label, str) or not isinstance(show_system, bool):
+            raise _Skip("setVariable action without label and system-variable settings")
+        button_actions.append(
+            {
+                "variable": variable,
+                "value": value,
+                "action_label": label,
+                "show_system_variables": show_system,
+            }
+        )
+    declaration: dict[str, Any] = {
+        "type": "button",
+        "button_label": style["label"],
+        "button_actions": button_actions,
+    }
+    version = properties.get("version")
+    if isinstance(version, str) and version:
+        declaration["renderer_version"] = version
+    _common(declaration, properties, emits_show_details=False)
+    return declaration
 
 
 def _kpi_declaration(
@@ -402,54 +757,6 @@ def _kpi_declaration(
     return declaration
 
 
-def _axis_declaration(
-    dsl_type: str,
-    builder: ObjectBuilder,
-    properties: dict[str, Any],
-    library: dict[str, Any],
-) -> dict[str, Any]:
-    cube = properties.get("qHyperCubeDef") or {}
-    dimensions, measures = _cube_arguments(builder, cube, library)
-    if dsl_type == "bar":
-        if len(dimensions) != 1 or not measures:
-            raise _Skip(
-                f"bar chart shape ({len(dimensions)} dimensions, {len(measures)} measures) "
-                "is not representable"
-            )
-    elif dsl_type == "line":
-        if not 1 <= len(dimensions) <= 2 or not measures:
-            raise _Skip(
-                f"line chart shape ({len(dimensions)} dimensions, {len(measures)} measures) "
-                "is not representable"
-            )
-        if len(dimensions) == 2 and len(measures) != 1:
-            raise _Skip("a two-dimension line chart requires exactly one measure")
-    elif dsl_type == "pie" and (len(dimensions) != 1 or len(measures) != 1):
-        raise _Skip(
-            f"pie chart shape ({len(dimensions)} dimensions, {len(measures)} measures) "
-            "is not representable"
-        )
-    declaration: dict[str, Any] = {"type": dsl_type}
-    if len(dimensions) == 1:
-        declaration["dimension"] = dimensions[0]
-    else:
-        declaration["dimensions"] = dimensions
-    if len(measures) == 1:
-        declaration["measure"] = measures[0]
-    else:
-        declaration["measures"] = measures
-    if dsl_type == "bar" and len(measures) >= 2:
-        declared = properties.get("barGrouping")
-        raw = declared.get("grouping") if isinstance(declared, dict) else None
-        grouping = _BAR_GROUPING.get(raw) if isinstance(raw, str) else None
-        if grouping is None and cube.get("qMode") == "S":
-            grouping = "stacked"
-        if grouping is not None:
-            declaration["grouping"] = grouping
-    _common(declaration, properties, emits_show_details=False)
-    return declaration
-
-
 def _declaration_for(
     builder: ObjectBuilder,
     cell: dict[str, Any],
@@ -462,16 +769,20 @@ def _declaration_for(
     dsl_type = _DECLARABLE.get(kind) if isinstance(kind, str) else None
     if dsl_type is None:
         raise _Skip(f"unsupported object type {kind!r}")
-    if dsl_type in ("bar", "line", "pie"):
-        declaration = _axis_declaration(dsl_type, builder, properties, library)
-    elif dsl_type == "text":
+    if dsl_type == "text":
         declaration = _text_properties(properties)
+    elif dsl_type == "button":
+        declaration = _button_declaration(properties)
     elif dsl_type == "filter":
         declaration = _filter_declaration(builder, properties, live.get("children") or [], library)
     elif dsl_type == "pivot":
         declaration = _pivot_declaration(builder, properties, library)
     elif dsl_type == "kpi":
         declaration = _kpi_declaration(builder, properties, library)
+    elif dsl_type == "bar":
+        declaration = _bar_declaration(builder, properties, library)
+    elif dsl_type in ("line", "pie"):
+        declaration = _axis_chart_declaration(builder, properties, library, dsl_type)
     else:
         declaration = _table_declaration(builder, properties, library)
     declaration["id"] = cell["name"]
@@ -503,7 +814,27 @@ def declare_sheet_objects(
         live = index.get(object_id) or {}
         try:
             _position(cell)
+            # A cell's stored type is state too: an auto-chart cell keeps "auto-chart"
+            # while its object resolves to a concrete type, and no DSL type reproduces
+            # that cell. Refuse rather than claim a cell that would be rewritten.
+            cell_type = cell.get("type")
+            live_properties = live.get("properties") or {}
+            object_type = (live_properties.get("qInfo") or {}).get("qType")
+            auto_chart_kpi = (
+                cell_type == "auto-chart"
+                and object_type == "kpi"
+                and live_properties.get("visualization") == "kpi"
+            )
+            if (
+                isinstance(cell_type, str)
+                and isinstance(object_type, str)
+                and not _cell_type_matches(cell_type, object_type)
+                and not auto_chart_kpi
+            ):
+                raise _Skip(f"cell type {cell_type!r} differs from object type {object_type!r}")
             declaration = _declaration_for(builder, cell, live, library)
+            if auto_chart_kpi:
+                declaration["cell_type"] = "auto-chart"
             key = builder.unique("obj", object_id, declared)
             declared[key] = declaration
         except _Skip as exc:
@@ -520,15 +851,148 @@ def _live_properties(index: dict[str, dict[str, Any]]) -> dict[str, dict[str, An
     }
 
 
-def _compiled_objects(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def _live_child_ids(index: dict[str, dict[str, Any]]) -> dict[str, set[str]]:
+    """Return direct nested-object IDs for each live parent."""
+    result: dict[str, set[str]] = {}
+    for parent_id, node in index.items():
+        children = node.get("children") or []
+        result[parent_id] = {
+            child_id
+            for child in children
+            if isinstance(child, dict) and isinstance((child_id := child.get("id")), str)
+        }
+    return result
+
+
+def _compiled_objects(
+    spec: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, dict[str, Any]]]]:
     compiled = compile_spec(parse_spec(spec))
     objects: dict[str, dict[str, Any]] = {}
+    children: dict[str, dict[str, dict[str, Any]]] = {}
+
+    def collect(node: dict[str, Any], parent_id: str | None = None) -> None:
+        object_id = node["id"]
+        properties = node["properties"]
+        objects[object_id] = properties
+        if parent_id is not None:
+            children.setdefault(parent_id, {})[object_id] = properties
+        for nested in node.get("children") or []:
+            collect(nested, object_id)
+
     for sheet in compiled["sheets"]:
         for child in sheet["children"]:
-            objects[child["id"]] = child["properties"]
-            for nested in child.get("children") or []:
-                objects[nested["id"]] = nested["properties"]
-    return objects
+            collect(child)
+    return objects, children
+
+
+def _invalid_declarations(
+    spec: dict[str, Any],
+    declarations: list[tuple[str, str, dict[str, Any]]],
+) -> list[tuple[str, str, dict[str, Any], QlikSpecError | ValueError]]:
+    """Retain declarations incrementally and isolate individual or interaction failures."""
+    invalid: list[tuple[str, str, dict[str, Any], QlikSpecError | ValueError]] = []
+
+    def compiles(
+        subset: list[tuple[str, str, dict[str, Any]]],
+    ) -> QlikSpecError | ValueError | None:
+        candidate = copy.deepcopy(spec)
+        for sheet in candidate["sheets"].values():
+            sheet["objects"] = {}
+        for sheet_key, object_key, declaration in subset:
+            candidate["sheets"][sheet_key]["objects"][object_key] = declaration
+        _prune(candidate)
+        try:
+            _compiled_objects(candidate)
+        except (QlikSpecError, ValueError) as error:
+            return error
+        return None
+
+    def isolate(
+        subset: list[tuple[str, str, dict[str, Any]]],
+    ) -> tuple[
+        list[tuple[str, str, dict[str, Any]]],
+        list[tuple[str, str, dict[str, Any], QlikSpecError | ValueError]],
+    ]:
+        if not subset:
+            return [], []
+        error = compiles(subset)
+        if error is None:
+            return subset, []
+        if len(subset) == 1:
+            sheet_key, object_key, declaration = subset[0]
+            return [], [(sheet_key, object_key, declaration, error)]
+        midpoint = len(subset) // 2
+        left, left_invalid = isolate(subset[:midpoint])
+        right, right_invalid = isolate(subset[midpoint:])
+        if compiles([*left, *right]) is None:
+            return [*left, *right], [*left_invalid, *right_invalid]
+
+        # Each half is valid alone, so the remaining failure is an interaction
+        # across the split. Keep the left side and admit right-side objects one by
+        # one; conflicting right-side objects are demoted in deterministic order.
+        accepted = list(left)
+        cross_invalid = []
+        for sheet_key, object_key, declaration in right:
+            error = compiles([*accepted, (sheet_key, object_key, declaration)])
+            if error is None:
+                accepted.append((sheet_key, object_key, declaration))
+            else:
+                cross_invalid.append((sheet_key, object_key, declaration, error))
+        return accepted, [*left_invalid, *right_invalid, *cross_invalid]
+
+    _, invalid = isolate(declarations)
+    return invalid
+
+
+def _mismatch_paths(expected: Any, actual: Any, *, limit: int = 4) -> list[str]:
+    """Return bounded property paths without exposing live property values."""
+    paths: list[str] = []
+
+    def pointer(path: str, part: str | int) -> str:
+        escaped = str(part).replace("~", "~0").replace("/", "~1")
+        return f"{path}/{escaped}"
+
+    def add(path: str) -> None:
+        if len(paths) < limit:
+            paths.append(path or "/")
+
+    def visit(left: Any, right: Any, path: str = "", *, in_list: bool = False) -> None:
+        if len(paths) >= limit:
+            return
+        if isinstance(left, dict):
+            if not isinstance(right, dict):
+                add(path)
+                return
+            left_keys = set(left) - GENERATED_OBJECT_KEYS
+            right_keys = set(right) - GENERATED_OBJECT_KEYS
+            if in_list:
+                for key in sorted(left_keys - right_keys):
+                    add(pointer(path, key))
+                for key in sorted(right_keys - left_keys):
+                    add(pointer(path, key))
+            for key in sorted(left_keys & right_keys):
+                visit(left[key], right[key], pointer(path, key), in_list=in_list)
+                if len(paths) >= limit:
+                    return
+            if not in_list:
+                for key in sorted(left_keys - right_keys):
+                    add(pointer(path, key))
+        elif isinstance(left, list):
+            if not isinstance(right, list):
+                add(path)
+            elif len(left) != len(right):
+                add(pointer(path, "length"))
+            else:
+                for index, (left_item, right_item) in enumerate(zip(left, right, strict=True)):
+                    visit(left_item, right_item, pointer(path, index), in_list=True)
+                    if len(paths) >= limit:
+                        return
+        elif not _same_property_value(left, right):
+            add(path)
+
+    visit(expected, actual)
+    return paths
 
 
 def _unmanaged_entry(object_id: str, live: dict[str, dict[str, Any]]) -> dict[str, str]:
@@ -546,22 +1010,30 @@ def _demote_failures(
     spec: dict[str, Any],
     live: dict[str, dict[str, Any]],
     report: dict[str, str],
+    live_children: dict[str, set[str]] | None = None,
 ) -> bool:
     """Move every declaration that does not reproduce its live object to unmanaged."""
+    # Builders may register a master before a later guard rejects its object. Such
+    # orphaned masters are not part of the desired spec and must not block survivors.
+    _prune(spec)
     try:
-        compiled = _compiled_objects(spec)
+        compiled, nested_by_parent = _compiled_objects(spec)
     except (QlikSpecError, ValueError) as exc:
-        # A specification that does not parse cannot be adopted. Demote everything once;
-        # if nothing was left to demote, the failure is not about a single object.
-        demoted_any = False
-        for sheet in spec["sheets"].values():
-            for key, declaration in list(sheet["objects"].items()):
-                sheet["unmanaged"].append(_unmanaged_entry(declaration["id"], live))
-                report[declaration["id"]] = f"invalid: {exc}"
-                del sheet["objects"][key]
-                demoted_any = True
-        if not demoted_any:
-            raise ScaffoldError(f"The scaffolded specification is invalid: {exc}") from exc
+        declarations = [
+            (sheet_key, object_key, declaration)
+            for sheet_key, sheet in spec["sheets"].items()
+            for object_key, declaration in sheet["objects"].items()
+        ]
+        invalid = _invalid_declarations(spec, declarations)
+        if not invalid:
+            raise ScaffoldError(
+                f"The scaffolded specification is invalid for interacting declarations: {exc}"
+            ) from exc
+        for sheet_key, object_key, declaration, error in invalid:
+            sheet = spec["sheets"][sheet_key]
+            sheet["unmanaged"].append(_unmanaged_entry(declaration["id"], live))
+            report[declaration["id"]] = f"invalid: {error}"
+            del sheet["objects"][object_key]
         return True
     demoted = False
     for sheet in spec["sheets"].values():
@@ -573,10 +1045,36 @@ def _demote_failures(
                 reason = "not compiled"
             elif actual is None:
                 reason = "not in the export"
-            elif matches_declared(without_generated_ids(expected), actual):
-                continue
-            else:
+            elif not matches_declared_preserving_atomic_lists(
+                without_generated_ids(expected), actual
+            ):
+                paths = _mismatch_paths(without_generated_ids(expected), actual)
                 reason = "does not reproduce the live object"
+                if paths:
+                    reason += f" at {', '.join(paths)}"
+            else:
+                reason = None
+            if reason is None and live_children is not None:
+                declared_child_ids = set(nested_by_parent.get(object_id, {}))
+                observed_child_ids = live_children.get(object_id, set())
+                if declared_child_ids != observed_child_ids:
+                    reason = "nested child inventory differs from the live object"
+            if reason is None:
+                for child_id, child_expected in nested_by_parent.get(object_id, {}).items():
+                    child_actual = live.get(child_id)
+                    if child_actual is None:
+                        reason = f"nested child {child_id!r} is not in the export"
+                        break
+                    if not matches_declared_preserving_atomic_lists(
+                        without_generated_ids(child_expected), child_actual
+                    ):
+                        paths = _mismatch_paths(without_generated_ids(child_expected), child_actual)
+                        reason = f"nested child {child_id!r} does not reproduce the live object"
+                        if paths:
+                            reason += f" at {', '.join(paths)}"
+                        break
+            if reason is None:
+                continue
             sheet["unmanaged"].append(_unmanaged_entry(object_id, live))
             report[object_id] = reason
             del sheet["objects"][key]
@@ -622,8 +1120,9 @@ def reconcile(
     until stable, because dropping a declaration can leave a shared dimension unused.
     """
     live = _live_properties(index)
+    live_children = _live_child_ids(index)
     report: dict[str, str] = {}
-    while _demote_failures(spec, live, report):
+    while _demote_failures(spec, live, report, live_children):
         _prune(spec)
     _prune(spec)
     for sheet in spec["sheets"].values():

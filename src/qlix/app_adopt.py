@@ -22,7 +22,7 @@ from .dsl.planner import (
     _snapshot_index,
     _target_index,
     canonical_json,
-    matches_declared,
+    matches_declared_preserving_atomic_lists,
     ownership_baseline,
     preserve_unmanaged_cells,
     unmanaged_sheet_ids,
@@ -70,7 +70,9 @@ def compare(
             _parent(want),
         ):
             status = "different_parent"
-        elif not matches_declared(without_generated_ids(expected), live_properties[key]):
+        elif not matches_declared_preserving_atomic_lists(
+            without_generated_ids(expected), live_properties[key]
+        ):
             status = "differs"
         else:
             status = "matches"
@@ -113,7 +115,7 @@ def _adoption_report(spec: FrontendSpec, state: dict[str, Any], app: str) -> dic
         "status": "adoptable" if adoptable else "blocked",
     }
     if report["status"] == "adoptable":
-        report["baseline"] = ownership_baseline(spec, app, matched)
+        report["baseline"] = ownership_baseline(spec, app, matched, strict_arrays=True)
     return report
 
 
@@ -204,7 +206,7 @@ def validate_broker_adoption(
         ):
             raise ValueError(error)
         try:
-            verified = ownership_baseline(spec, app, observed)
+            verified = ownership_baseline(spec, app, observed, strict_arrays=True)
             if canonical_json(baseline) != canonical_json(verified):
                 raise ValueError(error)
         except PlanningError:

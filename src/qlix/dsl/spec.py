@@ -557,8 +557,8 @@ class MeasureSpec(StrictBaseModel):
     number_format: NumberFormatSpec | None = Field(
         default=None,
         description=(
-            "Declare the object-level number format verbatim instead of deriving it "
-            "from 'format'. Needed only for a live measure with a custom format."
+            "Declare the Qlik number format verbatim on the master measure and its "
+            "referencing objects instead of deriving it from 'format'."
         ),
     )
     grain: str | None = Field(default=None, min_length=1, max_length=128)
@@ -672,6 +672,8 @@ class SetVariableActionSpec(StrictBaseModel):
 
     variable: str
     value: str = Field(min_length=1)
+    action_label: str = ""
+    show_system_variables: bool = Field(default=False, strict=True)
 
     @field_validator("variable")
     @classmethod
@@ -1115,7 +1117,7 @@ class DimensionReferenceLineSpec(StrictBaseModel):
 
 
 class ListboxOptionsSpec(StrictBaseModel):
-    """Per-dimension display overrides for one child listbox of a filter pane."""
+    """Per-dimension display overrides for a listbox, including filter children."""
 
     model_config = ConfigDict(
         json_schema_extra=cast(
@@ -1131,18 +1133,44 @@ class ListboxOptionsSpec(StrictBaseModel):
                             "auto_confirm",
                             "dense",
                             "histogram",
+                            "show_details",
+                            "show_details_expression",
                         )
                     ],
                     *[
                         {"required": [name], "properties": {name: {"type": "string"}}}
                         for name in ("frequency", "layout", "layout_order")
                     ],
+                    *[
+                        {
+                            "required": [name],
+                            "properties": {name: {"type": "string", "minLength": 1}},
+                        }
+                        for name in ("title", "title_expression")
+                    ],
+                    {"required": ["sort_criterion"]},
+                    {
+                        "required": ["field_labels"],
+                        "properties": {
+                            "field_labels": {"type": "array", "items": {"type": "string"}}
+                        },
+                    },
+                    {
+                        "required": ["omit_field_labels"],
+                        "properties": {"omit_field_labels": {"const": True}},
+                    },
+                    {
+                        "required": ["label_expression"],
+                        "properties": {"label_expression": {"type": "string", "minLength": 1}},
+                    },
                     {
                         "required": ["grid_limit"],
                         "properties": {"grid_limit": {"not": {"type": "null"}}},
                     },
                 ],
                 "allOf": [
+                    {"not": {"required": ["field_labels", "omit_field_labels"]}},
+                    {"not": {"required": ["title", "title_expression"]}},
                     {
                         "if": {
                             "required": ["layout_order"],
@@ -1195,6 +1223,12 @@ class ListboxOptionsSpec(StrictBaseModel):
     #: either a literal string or an expression such as ``$(t.Month)``.
     title: str | None = Field(default=None, min_length=1)
     title_expression: str | None = Field(default=None, min_length=1)
+    field_labels: list[str] | None = Field(default=None)
+    omit_field_labels: Literal[True] | None = None
+    label_expression: str | None = Field(default=None, min_length=1)
+    sort_criterion: PivotSortCriterionSpec | None = None
+    show_details: bool | None = Field(default=None, strict=True)
+    show_details_expression: bool | None = Field(default=None, strict=True)
 
     @model_validator(mode="after")
     def nonempty(self) -> ListboxOptionsSpec:
@@ -1213,9 +1247,17 @@ class ListboxOptionsSpec(StrictBaseModel):
                 self.histogram,
                 self.title,
                 self.title_expression,
+                self.field_labels is not None,
+                self.omit_field_labels if self.omit_field_labels else None,
+                self.label_expression,
+                self.sort_criterion,
+                self.show_details,
+                self.show_details_expression,
             )
         ):
             raise ValueError("Listbox options must declare at least one setting.")
+        if self.omit_field_labels is not None and self.field_labels is not None:
+            raise ValueError("omit_field_labels cannot be combined with field_labels.")
         if self.layout_order is not None and self.layout != "grid":
             raise ValueError("Listbox layout_order requires grid layout.")
         if self.grid_limit is not None and (self.layout != "grid" or self.layout_order is None):
@@ -1659,12 +1701,13 @@ class TableSortKeySpec(StrictBaseModel):
     """One column in a table's ordered sort priority list.
 
     The first key is the primary sort; each later key breaks the ties of the keys
-    before it. ``direction`` defaults to ascending because a multi-key sort is
-    usually read as "priority one ascending, ties broken alphabetically".
+    before it. ``direction`` defaults to ascending. A dimension key may set
+    ``mode`` to override its master dimension's sort mode for this table.
     """
 
     column: str = Field(min_length=1)
     direction: SortDirection = "asc"
+    mode: DimensionSortMode | None = None
 
     @field_validator("column")
     @classmethod
@@ -1779,7 +1822,7 @@ _OBJECT_TYPE_FIELDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
         ),
         ("bullet",),
     ),
-    (("pie_as_donut", "pie_label_mode"), ("pie",)),
+    (("pie_as_donut", "pie_auto", "pie_label_mode"), ("pie",)),
     (("histogram_bins", "histogram_bar_color", "histogram_show_labels"), ("histogram",)),
     (("distribution_presentation",), ("distribution",)),
     (("boxplot",), ("boxplot",)),
@@ -1870,12 +1913,16 @@ _OBJECT_TYPE_FIELDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     ),
     (("markdown",), ("text",)),
     (("show_details",), (*TABLE_OBJECT_TYPES, "pivot")),
+    (("cell_type",), ("kpi",)),
     (
         ("dimension_auto_sort",),
         ("table", "straight_table", "pivot", "filter", "listbox"),
     ),
     (("pivot_sort_criterion",), ("pivot",)),
-    (("renderer_version",), ("filter", "container", "layout_container", "kpi")),
+    (
+        ("renderer_version",),
+        ("filter", "button", "kpi", "line", "bar", "pie"),
+    ),
     (("layout_behavior",), ("kpi",)),
     (("listbox_ids",), ("filter",)),
     (("layout_items",), ("layout_container",)),
@@ -2345,13 +2392,8 @@ _AXIS_AND_CHART_FIELD_GUARDS: tuple[tuple[str, Callable[[ObjectSpec], bool]], ..
         ),
     ),
     (
-        "Area stacking settings require line_style 'area'.",
-        lambda spec: (
-            spec.line_style != "area"
-            and any(
-                value is not None for value in (spec.line_stacked_area, spec.line_separate_stacking)
-            )
-        ),
+        "'line_stacked_area' requires line_style 'area'.",
+        lambda spec: spec.line_stacked_area is not None and spec.line_style != "area",
     ),
     (
         "'null_mode' is supported only on line and combo objects.",
@@ -2877,6 +2919,13 @@ class ObjectSpec(StrictBaseModel):
 
     type: ChartType
     id: str | None = Field(default=None, description=PINNED_ID_DOC)
+    cell_type: Literal["auto-chart"] | None = Field(
+        default=None,
+        description=(
+            "Preserve Qlik's stored auto-chart sheet-cell type for a KPI whose resolved "
+            "visualization is still 'kpi'."
+        ),
+    )
     show_details: bool | None = Field(
         default=None,
         strict=True,
@@ -2952,6 +3001,9 @@ class ObjectSpec(StrictBaseModel):
     color: ColorSpec | None = None
     pie_as_donut: bool | None = Field(
         default=None, strict=True, description="Pie-only setting; render a centre hole when true."
+    )
+    pie_auto: bool | None = Field(
+        default=None, strict=True, description="Pie-only setting; let Qlik choose label visibility."
     )
     pie_label_mode: Literal["none", "share", "value"] | None = None
     gauge_type: Literal["radial", "bar"] | None = None
@@ -3093,7 +3145,7 @@ class ObjectSpec(StrictBaseModel):
     sort_keys: list[TableSortKeySpec] | None = Field(
         default=None,
         min_length=1,
-        max_length=10,
+        max_length=100,
         description=(
             "Ordered table sort priority list; the first key is primary and each later key "
             "breaks ties. Mutually exclusive with 'sort_by' and 'sort_by_measure'."
@@ -3156,6 +3208,13 @@ class ObjectSpec(StrictBaseModel):
     @classmethod
     def validate_pinned_id(cls, value: str | None) -> str | None:
         return validate_pinned_id(value)
+
+    @field_validator("renderer_version")
+    @classmethod
+    def validate_renderer_version(cls, value: str | None) -> str | None:
+        if value is not None and value != value.strip():
+            raise ValidationError("Renderer versions must be trimmed.")
+        return value
 
     @field_validator(
         "title_expression",
@@ -3239,7 +3298,20 @@ class ObjectSpec(StrictBaseModel):
             )
 
     def _validate_listbox_options(self) -> None:
-        """Every listbox_options key must be one of this filter's own dimensions."""
+        """Validate per-dimension options for filters and standalone listboxes."""
+        if self.type == "listbox" and any(
+            options.field_labels is not None
+            or options.omit_field_labels is True
+            or options.label_expression is not None
+            or options.sort_criterion is not None
+            or options.show_details is not None
+            or options.show_details_expression is not None
+            for options in (self.listbox_options or {}).values()
+        ):
+            raise ValidationError(
+                "field_labels, omit_field_labels, label_expression, sort_criterion, "
+                "show_details and show_details_expression are supported only on filter children."
+            )
         for key in self.listbox_options or {}:
             if key not in self.resolved_dimensions():
                 raise ValidationError(
@@ -3361,7 +3433,7 @@ class ObjectSpec(StrictBaseModel):
         """Bar total and segment labels only render on labelled stacked bars."""
         if self.type != "bar":
             return
-        if self.bar_show_total_labels is None and self.bar_show_segment_labels is None:
+        if not self.bar_show_total_labels and not self.bar_show_segment_labels:
             return
         if self.grouping not in ("stacked", "percent"):
             raise ValidationError(
@@ -3859,6 +3931,8 @@ class ObjectSpec(StrictBaseModel):
                 raise ValidationError(
                     f"Sort key '{key.column}' must reference a dimension or measure on the table."
                 )
+            if key.mode is not None and key.column not in dims:
+                raise ValidationError("A table sort mode can be set only on a dimension.")
             if columns.count(key.column) != 1:
                 raise ValidationError(
                     f"Sort key '{key.column}' must resolve to exactly one table column."
@@ -4002,6 +4076,10 @@ class ObjectSpec(StrictBaseModel):
         if self.sort_by is not None:
             return [(self.sort_by, self.sort_direction)]
         return []
+
+    def resolved_sort_modes(self) -> dict[str, DimensionSortMode]:
+        """Return explicit per-dimension modes for table sort keys."""
+        return {key.column: key.mode for key in self.sort_keys or [] if key.mode is not None}
 
 
 _TYPE_FIELD_ALLOWLIST_GUARDS: tuple[tuple[str, Callable[[ObjectSpec], bool]], ...] = tuple(
@@ -4477,6 +4555,12 @@ class FrontendSpec(StrictBaseModel):
                 raise DanglingReferenceError(
                     f"Object '{obj_key}' on sheet '{sheet_key}' references undefined dimension '{d_ref}'. "
                     f"Available dimensions: {sorted(self.dimensions.keys())}"
+                )
+        for d_ref, options in (obj.listbox_options or {}).items():
+            labels = options.field_labels
+            if labels and len(labels) != len(self.dimensions[d_ref].q_field_defs):
+                raise ValidationError(
+                    f"Listbox field_labels for dimension '{d_ref}' must match its field count."
                 )
 
         if obj.type == "histogram" and self.dimensions[obj.resolved_dimensions()[0]].field is None:

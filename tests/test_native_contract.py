@@ -21,6 +21,30 @@ def test_native_contract_pilot_compiles(capsys):
         "kpi",
         "sn-table",
     ]
+    kpi, table = (child["properties"] for child in sheet["children"])
+    measure = kpi["qHyperCubeDef"]["qMeasures"][0]
+    table_measure = table["qHyperCubeDef"]["qMeasures"][0]
+    dimension = table["qHyperCubeDef"]["qDimensions"][0]
+    for member in (measure, dimension):
+        assert member["qAttributeDimensions"] == []
+        assert member["qAttributeExpressions"] == []
+        assert member["qCalcCond"] == {}
+        assert member["qCalcCondition"] == {"qCond": {}, "qMsg": {}}
+    assert measure["qTrendLines"] == []
+    assert measure["qMiniChartDef"]["qMaxNumberPoints"] == -1
+    assert measure["qMiniChartDef"]["qOtherTotalSpec"]["qOtherMode"] == "OTHER_OFF"
+    assert "qNullSuppression" not in measure["qMiniChartDef"]
+    assert "qSuppressOther" not in measure["qMiniChartDef"]["qOtherTotalSpec"]
+    assert table_measure["qMiniChartDef"]["qNullSuppression"] is True
+    assert table_measure["qMiniChartDef"]["qOtherTotalSpec"]["qSuppressOther"] is True
+    assert table_measure["qMiniChartDef"]["qSortBy"] == {"qExpression": {}}
+    measure_definition = measure["qDef"]
+    assert measure_definition["qAccumulate"] == 0
+    assert measure_definition["qActiveExpression"] == 0
+    assert measure_definition["qExpressions"] == []
+    assert measure_definition["qTags"] == []
+    assert measure_definition["measureAxis"] == {"min": 0, "max": 100}
+    assert measure_definition["conditionalColoring"]["useConditionalColoring"] is False
 
 
 def _corrupt(monkeypatch, renderer, path, value):

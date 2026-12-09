@@ -2,8 +2,11 @@
 
 import pytest
 
-from qlix.dsl.compiler import compile_spec, reference_mirrors
+from qlix.dsl.compiler import _blank_reference_mirrors, compile_spec, reference_mirrors
 from qlix.dsl.planner import (
+    PlanningError,
+    _target_index,
+    matches_declared_preserving_atomic_lists,
     ownership_baseline,
     plan_frontend,
     preserve_unmanaged_cells,
@@ -111,6 +114,22 @@ def test_pinned_ids_compile_for_sheets_objects_and_cells():
     assert sheet["properties"]["cells"][0]["name"] == TABLE_ID
 
 
+def test_auto_chart_cell_type_is_kpi_only():
+    with pytest.raises(ValidationError, match="cell_type.*supported only on kpi"):
+        parse_spec(
+            _spec(
+                objects={
+                    "note": {
+                        "type": "text",
+                        "markdown": "note",
+                        "cell_type": "auto-chart",
+                        "position": [6, 0, 6, 4],
+                    }
+                }
+            )
+        )
+
+
 def test_unpinned_objects_keep_derived_ids_next_to_pinned_ones():
     spec = _with_pinned_sheet(
         _spec(objects={"k": {"type": "kpi", "measure": "total", "position": [6, 0, 6, 4]}})
@@ -137,7 +156,19 @@ def test_malformed_pinned_ids_are_refused():
 
 
 def test_referenced_masters_are_never_emitted():
-    compiled = compile_spec(parse_spec(_with_pinned_sheet(_spec())))
+    spec = _with_pinned_sheet(
+        _spec(
+            table={
+                "listbox_options": {
+                    "region": {
+                        "field_labels": ["Child label"],
+                        "label_expression": "=$(vRegionLabel)",
+                    }
+                }
+            }
+        )
+    )
+    compiled = compile_spec(parse_spec(spec))
     assert compiled["masterDimensions"] == []
     assert compiled["masterMeasures"] == []
     filter_object = compiled["sheets"][0]["children"][0]
@@ -146,6 +177,71 @@ def test_referenced_masters_are_never_emitted():
     assert listbox["qInfo"]["qType"] == "listbox"
     assert listbox["qListObjectDef"]["qLibraryId"] == DIM_ID
     assert listbox["qListObjectDef"]["qDef"]["qFieldDefs"] == []
+    assert listbox["qListObjectDef"]["qDef"]["qFieldLabels"] == ["Child label"]
+    assert listbox["qListObjectDef"]["qDef"]["qLabelExpression"] == "=$(vRegionLabel)"
+
+
+def test_empty_filter_child_field_labels_are_a_valid_explicit_override():
+    spec = _with_pinned_sheet(_spec(table={"listbox_options": {"region": {"field_labels": []}}}))
+    child = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["children"][0]
+    assert child["properties"]["qListObjectDef"]["qDef"]["qFieldLabels"] == []
+
+
+def test_nested_filter_children_keep_overrides_but_standalone_listboxes_do_not():
+    filter_child = {
+        "id": "filter-child",
+        "properties": {
+            "qInfo": {"qId": "filter-child", "qType": "listbox"},
+            "qListObjectDef": {
+                "qLibraryId": DIM_ID,
+                "qDef": {
+                    "qFieldDefs": [],
+                    "qFieldLabels": ["Child label"],
+                    "qLabelExpression": "=$(vChildLabel)",
+                },
+            },
+        },
+    }
+    filter_pane = {
+        "properties": {"qInfo": {"qId": "filter", "qType": "filterpane"}},
+        "children": [filter_child],
+    }
+    container = {
+        "properties": {"qInfo": {"qId": "tabs", "qType": "container"}},
+        "children": [filter_pane],
+    }
+    standalone = {
+        "qInfo": {"qId": "standalone", "qType": "listbox"},
+        "qListObjectDef": {
+            "qLibraryId": DIM_ID,
+            "qDef": {
+                "qFieldDefs": ["Region"],
+                "qFieldLabels": ["Master label"],
+                "qLabelExpression": "=$(vMasterLabel)",
+            },
+        },
+    }
+    _blank_reference_mirrors(
+        [{"children": [container, {"properties": standalone}]}], {DIM_ID}, set()
+    )
+
+    child_qdef = filter_child["properties"]["qListObjectDef"]["qDef"]
+    assert child_qdef["qFieldLabels"] == ["Child label"]
+    assert child_qdef["qLabelExpression"] == "=$(vChildLabel)"
+    standalone_qdef = standalone["qListObjectDef"]["qDef"]
+    assert standalone_qdef["qFieldDefs"] == []
+    assert standalone_qdef["qFieldLabels"] == []
+    assert "qLabelExpression" not in standalone_qdef
+
+
+def test_library_filter_child_without_options_does_not_inherit_master_labels():
+    for options in (None, {"region": {"title": "Region title"}}):
+        table = {} if options is None else {"listbox_options": options}
+        compiled = compile_spec(parse_spec(_with_pinned_sheet(_spec(table=table))))
+        child = compiled["sheets"][0]["children"][0]["children"][0]["properties"]
+        qdef = child["qListObjectDef"]["qDef"]
+        assert qdef["qFieldLabels"] == []
+        assert "qLabelExpression" not in qdef
 
 
 def test_referenced_measure_carries_no_inline_expression():
@@ -161,6 +257,9 @@ def test_referenced_measure_carries_no_inline_expression():
     measure = kpi["properties"]["qHyperCubeDef"]["qMeasures"][0]
     assert measure["qLibraryId"] == MEAS_ID
     assert "qDef" not in measure["qDef"]
+    assert "qLabel" not in measure["qDef"]
+    assert "qLabelExpression" not in measure["qDef"]
+    assert "qNumFormat" not in measure["qDef"]
 
 
 def test_mirrors_describe_what_the_spec_claims():
@@ -172,6 +271,46 @@ def test_mirrors_describe_what_the_spec_claims():
 def test_matching_mirror_reports_no_conflict():
     spec = parse_spec(_with_pinned_sheet(_spec()))
     assert reference_conflicts(spec, _live_library()) == []
+
+
+def test_adoption_baseline_rejects_undeclared_array_member_properties():
+    spec = parse_spec(_with_pinned_sheet(_spec(table={"type": "table"})))
+    observed = {
+        object_id: entity["properties"]
+        for object_id, entity in _target_index(compile_spec(spec)).items()
+    }
+    observed[TABLE_ID]["qHyperCubeDef"]["qDimensions"][0]["unownedFlag"] = True
+    with pytest.raises(PlanningError, match="Observed properties do not match"):
+        ownership_baseline(spec, LIVE_APP, observed, strict_arrays=True)
+
+
+def test_referenced_measure_mirror_preserves_verbatim_format_and_label_expression():
+    raw_format = {"qType": "U", "qUseThou": 0, "qnDec": 10}
+    source = _spec()
+    source["measures"]["total"]["number_format"] = raw_format
+    source["measures"]["total"]["label_expression"] = "=$(vTotalLabel)"
+    spec = parse_spec(_with_pinned_sheet(source))
+    library = _live_library()
+    live_measure = library["masters"][MEAS_ID]["properties"]["qMeasure"]
+    live_measure["qNumFormat"] = raw_format
+    live_measure["qLabelExpression"] = "=$(vTotalLabel)"
+
+    mirror = reference_mirrors(spec)["measure"][MEAS_ID]["qMeasure"]
+    assert mirror["qNumFormat"] == raw_format
+    assert mirror["qLabelExpression"] == "=$(vTotalLabel)"
+    assert reference_conflicts(spec, library) == []
+    object_source = _spec(
+        objects={"total_kpi": {"type": "kpi", "measure": "total", "position": [6, 0, 6, 4]}}
+    )
+    object_source["measures"]["total"]["number_format"] = raw_format
+    spec_with_object = parse_spec(_with_pinned_sheet(object_source))
+    kpi_properties = next(
+        item["properties"]
+        for item in compile_spec(spec_with_object)["sheets"][0]["children"]
+        if item["properties"]["qInfo"]["qType"] == "kpi"
+    )
+    object_measure = kpi_properties["qHyperCubeDef"]["qMeasures"][0]["qDef"]
+    assert object_measure["qNumFormat"] == raw_format
 
 
 def test_drifted_mirror_is_a_conflict():
@@ -778,9 +917,146 @@ def test_show_details_and_auto_sort_are_emitted_only_when_declared():
     }
     plain, tuned = children.values()
     assert plain["showDetails"] is True
+    assert "showDetailsExpression" not in plain
     assert plain["qHyperCubeDef"]["qDimensions"][0]["qDef"]["autoSort"] is True
     assert tuned["showDetails"] is False
     assert tuned["qHyperCubeDef"]["qDimensions"][0]["qDef"]["autoSort"] is False
+
+
+@pytest.mark.parametrize("object_type", ["container", "layout_container"])
+def test_renderer_version_is_rejected_when_container_compiler_does_not_use_it(object_type):
+    object_spec = {"type": object_type, "dimensions": [], "renderer_version": "1.2.3"}
+    if object_type == "container":
+        object_spec["tabs"] = [{"object": "note", "label": "Note"}]
+    else:
+        object_spec["layout_items"] = [
+            {"object": "note", "label": "Note", "bounds": [0, 0, 100, 100]}
+        ]
+    with pytest.raises(ValidationError, match="supported only"):
+        parse_spec(
+            _spec(
+                table=object_spec,
+                objects={"note": {"type": "text", "markdown": "Note", "position": [6, 0, 6, 4]}},
+            )
+        )
+
+
+def test_line_separate_stacking_is_independent_of_area_mode():
+    spec = _spec(
+        table={
+            "type": "line",
+            "dimensions": ["region"],
+            "measure": "total",
+            "line_separate_stacking": True,
+        }
+    )
+    child = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"]
+    assert child["separateStacking"] is True
+
+    with pytest.raises(ValidationError, match="requires line_style 'area'"):
+        parse_spec(
+            _spec(
+                table={
+                    "type": "line",
+                    "dimensions": ["region"],
+                    "measure": "total",
+                    "line_stacked_area": True,
+                }
+            )
+        )
+
+
+def test_pie_auto_mode_is_emitted_and_restricted_to_pies():
+    spec = _spec(
+        table={
+            "type": "pie",
+            "dimensions": ["region"],
+            "measure": "total",
+            "pie_auto": True,
+        }
+    )
+    child = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"]
+    assert child["dataPoint"]["auto"] is True
+
+    with pytest.raises(ValidationError, match="supported only on pie"):
+        parse_spec(
+            _spec(
+                table={
+                    "type": "line",
+                    "dimensions": ["region"],
+                    "measure": "total",
+                    "pie_auto": True,
+                }
+            )
+        )
+
+
+@pytest.mark.parametrize("object_type", ["line", "pie"])
+def test_renderer_version_is_allowed_for_axis_compilers(object_type):
+    object_spec = {
+        "type": object_type,
+        "dimensions": ["region"],
+        "measure": "total",
+        "renderer_version": "1.39.8",
+    }
+    explicit = compile_spec(parse_spec(_spec(table=object_spec)))["sheets"][0]["children"][0][
+        "properties"
+    ]
+    assert explicit["version"] == "1.39.8"
+    object_spec.pop("renderer_version")
+    implicit = compile_spec(parse_spec(_spec(table=object_spec)))["sheets"][0]["children"][0][
+        "properties"
+    ]
+    assert "version" not in implicit
+
+
+def test_scaffold_matching_requires_exact_properties_inside_atomic_lists():
+    expected = {"safe_dictionary": {"owned": 1}, "qDimensions": [{"qDef": {"field": "Date"}}]}
+    actual = {
+        "safe_dictionary": {"owned": 1, "engine_default": True},
+        "qDimensions": [{"qDef": {"field": "Date", "customLabel": "Date year"}}],
+    }
+    assert matches_declared_preserving_atomic_lists(expected, actual) is False
+    assert (
+        matches_declared_preserving_atomic_lists({"safe_dictionary": {"owned": 1}}, actual) is True
+    )
+
+
+@pytest.mark.parametrize("object_type", ["filter", "bar"])
+def test_renderer_version_requires_trimmed_values_for_all_types(object_type):
+    object_spec = {"type": object_type, "renderer_version": " 0.19.2 "}
+    if object_type == "bar":
+        object_spec.update(dimensions=["region"], measure="total")
+    spec = _spec(table=object_spec)
+    with pytest.raises(ValidationError, match="Renderer versions must be trimmed"):
+        parse_spec(spec)
+
+
+def test_table_sort_keys_support_wide_live_tables():
+    dimensions = {f"d{index}": {"field": f"F{index}", "label": f"D{index}"} for index in range(21)}
+    sort_keys = [{"column": f"d{index}", "direction": "asc"} for index in range(1, 21)]
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": dimensions,
+        "measures": {},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "wide": {
+                        "type": "table",
+                        "dimensions": list(dimensions),
+                        "sort_keys": sort_keys,
+                        "position": [0, 0, 24, 12],
+                    }
+                },
+            }
+        },
+    }
+    table = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"]
+    assert table["qHyperCubeDef"]["qInterColumnSortOrder"] == [*range(1, 21), 0]
 
 
 def test_descending_default_sort_keeps_the_text_tiebreaker():
@@ -809,6 +1085,167 @@ def test_descending_default_sort_keeps_the_text_tiebreaker():
     ]["qDimensions"][0]["qDef"]["qSortCriterias"][0]
     assert criterion["qSortByNumeric"] == -1
     assert criterion["qSortByAscii"] == -1
+
+
+def test_table_level_descending_sort_adds_the_default_text_tiebreaker():
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": {"d": {"field": "F", "label": "D"}},
+        "measures": {"m": {"expression": "Sum(X)", "label": "M", "format": "integer"}},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "t": {
+                        "type": "table",
+                        "dimension": "d",
+                        "measure": "m",
+                        "sort_keys": [{"column": "d", "direction": "desc"}],
+                        "position": [0, 0, 24, 12],
+                    }
+                },
+            }
+        },
+    }
+    criterion = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"][
+        "qHyperCubeDef"
+    ]["qDimensions"][0]["qDef"]["qSortCriterias"][0]
+    assert criterion["qSortByNumeric"] == -1
+    assert criterion["qSortByAscii"] == -1
+
+
+def test_table_sort_key_replaces_descending_dimension_default_for_all_criteria():
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": {
+            "d": {"field": "F", "label": "D", "sort": "expression", "sort_direction": "desc"}
+        },
+        "measures": {"m": {"expression": "Sum(X)", "label": "M", "format": "integer"}},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "t": {
+                        "type": "table",
+                        "dimension": "d",
+                        "measure": "m",
+                        "sort_keys": [{"column": "d", "direction": "asc"}],
+                        "position": [0, 0, 24, 12],
+                    }
+                },
+            }
+        },
+    }
+    criterion = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"][
+        "qHyperCubeDef"
+    ]["qDimensions"][0]["qDef"]["qSortCriterias"][0]
+    assert criterion["qSortByNumeric"] == 1
+    assert criterion["qSortByAscii"] == 1
+
+
+@pytest.mark.parametrize("direction, expected", [("asc", 1), ("desc", -1)])
+def test_table_level_sort_overrides_load_order_direction(direction, expected):
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": {"d": {"field": "F", "label": "D", "sort": "load_order"}},
+        "measures": {"m": {"expression": "Sum(X)", "label": "M", "format": "integer"}},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "t": {
+                        "type": "table",
+                        "dimension": "d",
+                        "measure": "m",
+                        "sort_keys": [{"column": "d", "direction": direction}],
+                        "position": [0, 0, 24, 12],
+                    }
+                },
+            }
+        },
+    }
+    criterion = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"][
+        "qHyperCubeDef"
+    ]["qDimensions"][0]["qDef"]["qSortCriterias"][0]
+    assert criterion["qSortByLoadOrder"] == expected
+
+
+@pytest.mark.parametrize("mode", ["expression", "numeric", "ascii", "frequency", "load_order"])
+@pytest.mark.parametrize("direction, expected", [("asc", 1), ("desc", -1)])
+def test_table_sort_key_can_override_dimension_sort_mode(mode, direction, expected):
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": {"d": {"field": "F", "label": "D", "sort": "expression"}},
+        "measures": {},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "t": {
+                        "type": "table",
+                        "dimension": "d",
+                        "sort_keys": [{"column": "d", "direction": direction, "mode": mode}],
+                        "position": [0, 0, 24, 12],
+                    }
+                },
+            }
+        },
+    }
+    criterion = compile_spec(parse_spec(spec))["sheets"][0]["children"][0]["properties"][
+        "qHyperCubeDef"
+    ]["qDimensions"][0]["qDef"]["qSortCriterias"][0]
+    if mode == "load_order":
+        expected_criterion = {"qSortByLoadOrder": expected, "qExpression": {}}
+    elif mode == "expression":
+        expected_criterion = {
+            "qSortByNumeric": expected,
+            "qSortByLoadOrder": 1,
+            "qExpression": {},
+        }
+        if direction == "desc":
+            expected_criterion["qSortByAscii"] = -1
+    else:
+        key = {
+            "numeric": "qSortByNumeric",
+            "ascii": "qSortByAscii",
+            "frequency": "qSortByFrequency",
+        }[mode]
+        expected_criterion = {key: expected, "qSortByLoadOrder": 1, "qExpression": {}}
+    assert criterion == expected_criterion
+
+
+def test_table_sort_mode_is_rejected_for_measure_columns():
+    spec = {
+        "version": 1,
+        "app": APP,
+        "dimensions": {"d": {"field": "F", "label": "D"}},
+        "measures": {"m": {"expression": "Sum(X)", "label": "M", "format": "integer"}},
+        "sheets": {
+            "main": {
+                "title": "Main",
+                "grid": [24, 12],
+                "objects": {
+                    "t": {
+                        "type": "table",
+                        "dimension": "d",
+                        "measure": "m",
+                        "sort_keys": [{"column": "m", "mode": "load_order"}],
+                        "position": [0, 0, 24, 12],
+                    }
+                },
+            }
+        },
+    }
+    with pytest.raises(ValidationError, match="only on a dimension"):
+        parse_spec(spec)
 
 
 def test_filter_pane_matches_a_qlik_built_object():
@@ -956,7 +1393,10 @@ def test_pivot_sort_criterion_modes_match_qlik_shapes():
     cube = compile_spec(
         parse_spec(
             _budget_pivot_spec(
-                {"budget_num": {"mode": "load_order"}, "year": {"mode": "auto", "direction": "asc"}}
+                {
+                    "budget_num": {"mode": "load_order", "direction": "asc"},
+                    "year": {"mode": "auto", "direction": "asc"},
+                }
             )
         )
     )["sheets"][0]["children"][0]["properties"]["qHyperCubeDef"]
@@ -967,6 +1407,18 @@ def test_pivot_sort_criterion_modes_match_qlik_shapes():
     # expresses on its own.
     assert cube["qDimensions"][1]["qDef"]["qSortCriterias"] == [
         {"qExpression": {}, "qSortByNumeric": 1, "qSortByAscii": 1, "qSortByLoadOrder": 1}
+    ]
+
+
+@pytest.mark.parametrize("direction, expected", [("asc", 1), ("desc", -1)])
+def test_pivot_load_order_criterion_preserves_direction(direction, expected):
+    cube = compile_spec(
+        parse_spec(
+            _budget_pivot_spec({"budget_num": {"mode": "load_order", "direction": direction}})
+        )
+    )["sheets"][0]["children"][0]["properties"]["qHyperCubeDef"]
+    assert cube["qDimensions"][0]["qDef"]["qSortCriterias"] == [
+        {"qExpression": {}, "qSortByLoadOrder": expected}
     ]
 
 

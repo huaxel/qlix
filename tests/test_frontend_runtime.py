@@ -11,7 +11,13 @@ import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
 
-from qlix.dsl.planner import _same_property_value, ownership_baseline, plan_frontend
+from qlix.dsl.planner import (
+    _list_member_identity,
+    _merge_target,
+    _same_property_value,
+    ownership_baseline,
+    plan_frontend,
+)
 from qlix.dsl.runtime import (
     ApplyError,
     PreflightError,
@@ -588,6 +594,167 @@ def test_observed_baseline_cannot_widen_dictionary_ownership(inputs):
         saved_inputs(doc, inputs[0], baseline)
 
 
+def test_array_merge_preserves_defaults_only_for_stable_member_order():
+    previous = [
+        {"qLibraryId": "dimension-a", "qDef": {"qFieldDefs": ["A"]}},
+        {"qLibraryId": "dimension-b", "qDef": {"qFieldDefs": ["B"]}},
+    ]
+    current = copy.deepcopy(previous)
+    for item in current:
+        item["engineDefault"] = {"auto": True}
+    desired = copy.deepcopy(previous)
+    desired[0]["show"] = False
+
+    merged, conflicts = _merge_target(desired, current, previous)
+    assert conflicts == []
+    assert merged[0]["engineDefault"] == {"auto": True}
+    assert merged[0]["show"] is False
+
+    conflicting_current = copy.deepcopy(current)
+    conflicting_current[0]["show"] = True
+    conflicting_desired = copy.deepcopy(desired)
+    conflicting_desired[0]["show"] = False
+    _, conflicts = _merge_target(
+        conflicting_desired,
+        conflicting_current,
+        previous,
+        previous_observed=conflicting_current,
+    )
+    assert conflicts and conflicts[0]["path"].endswith("/show")
+
+    previously_owned = copy.deepcopy(previous)
+    previously_owned[0]["show"] = True
+    current_with_owned = copy.deepcopy(previously_owned)
+    current_with_owned[0]["engineDefault"] = {"auto": True}
+    reduced = copy.deepcopy(previous)
+    merged, conflicts = _merge_target(
+        reduced,
+        current_with_owned,
+        previously_owned,
+        previous_observed=current_with_owned,
+    )
+    assert conflicts == []
+    assert "show" not in merged[0]
+    assert merged[0]["engineDefault"] == {"auto": True}
+
+    drifted_current = copy.deepcopy(current_with_owned)
+    drifted_current[0]["show"] = False
+    merged, conflicts = _merge_target(
+        reduced,
+        drifted_current,
+        previously_owned,
+        previous_observed=current_with_owned,
+    )
+    assert conflicts and conflicts[0]["path"].endswith("/show")
+    assert merged[0]["show"] is False
+
+    reordered, conflicts = _merge_target(list(reversed(desired)), current, previous)
+    assert conflicts == []
+    assert [item["qLibraryId"] for item in reordered] == ["dimension-b", "dimension-a"]
+    assert all("engineDefault" not in item for item in reordered)
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        {"qLibraryId": "dimension-a"},
+        {"qInfo": {"qId": "child-a"}},
+        {"actionType": "setVariable", "variable": "vYear"},
+        {"qDef": {"qFieldDefs": ["Year"]}},
+        {"qDef": {"qDef": "Sum(Amount)"}},
+    ],
+)
+def test_array_merge_recognizes_supported_member_identities(member):
+    assert _list_member_identity(member) is not None
+    previous = [copy.deepcopy(member)]
+    current = [copy.deepcopy(member) | {"engineDefault": {"auto": True}}]
+    desired = [copy.deepcopy(member) | {"reviewed": True}]
+
+    merged, conflicts = _merge_target(desired, current, previous, previous_observed=current)
+    assert conflicts == []
+    assert merged[0]["engineDefault"] == {"auto": True}
+    assert merged[0]["reviewed"] is True
+
+
+def test_array_merge_falls_back_for_duplicate_or_missing_member_identities():
+    cases = [
+        [{"unknown": "a"}],
+        [{"qLibraryId": "same"}, {"qLibraryId": "same"}],
+    ]
+    for previous in cases:
+        current = [copy.deepcopy(item) | {"engineDefault": True} for item in previous]
+        merged, conflicts = _merge_target(
+            copy.deepcopy(previous), current, previous, previous_observed=current
+        )
+        assert conflicts == []
+        assert merged == previous
+        assert all("engineDefault" not in item for item in merged)
+
+
+def test_first_claim_of_conflicting_array_member_value_is_a_plan_conflict():
+    spec = parse_spec(
+        {
+            "version": 1,
+            "app": "sample",
+            "dimensions": {"region": {"field": "Region", "label": "Region", "inline": True}},
+            "measures": {
+                "sales": {
+                    "expression": "Sum(Sales)",
+                    "label": "Sales",
+                    "format": "integer",
+                    "inline": True,
+                }
+            },
+            "sheets": {
+                "main": {
+                    "title": "Main",
+                    "grid": [24, 12],
+                    "objects": {
+                        "sales_table": {
+                            "type": "table",
+                            "dimension": "region",
+                            "measure": "sales",
+                            "position": [0, 0, 24, 12],
+                        }
+                    },
+                }
+            },
+        }
+    )
+    doc = FakeDocument()
+    doc.model_fields = ["Region", "Sales"]
+    snapshot = {
+        "appId": APP,
+        "sheets": [],
+        "libraryObjects": [],
+        "modelFields": list(doc.model_fields),
+    }
+    library = {"appId": APP, "masterLibraryComplete": True, "masters": {}}
+    initial = (
+        spec,
+        snapshot,
+        library,
+        plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library),
+    )
+    baseline = run_apply(doc, initial)["baseline"]
+    object_id = "sample__sheet__main__obj__sales_table"
+    measure = doc.props[object_id]["qHyperCubeDef"]["qMeasures"][0]
+    measure["qDef"]["qBrutalSum"] = False
+    baseline["observedProperties"][object_id]["qHyperCubeDef"]["qMeasures"][0]["qDef"][
+        "qBrutalSum"
+    ] = False
+
+    edited = spec.model_dump(mode="json")
+    edited["sheets"]["main"]["objects"]["sales_table"]["columns"] = {
+        "sales": {"total": "sum_of_rows"}
+    }
+    next_spec = parse_spec(edited)
+    plan = saved_inputs(doc, next_spec, baseline)[3]
+    object_row = next(row for row in plan["entities"] if row["id"] == object_id)
+    assert object_row["action"] == "conflict"
+    assert any(item["path"].endswith("/qBrutalSum") for item in object_row["collisions"])
+
+
 def test_additive_normalization_is_not_permission_to_change_declared_values(inputs):
     doc = FakeDocument()
     baseline = run_apply(doc, inputs)["baseline"]
@@ -914,6 +1081,10 @@ def test_checked_in_dashboard_pilot_round_trips_and_protects_unmanaged_sheet():
     update = plan_from_current(next_spec, baseline)
     assert update[3]["summary"] == {"create": 0, "update": 1, "noop": 2, "conflict": 0}
     baseline = run_apply(doc, update, baseline=baseline)["baseline"]
+    measure_entry = doc.props["bi_as_code_pilot__sheet__pilot__obj__total"]["qHyperCubeDef"][
+        "qMeasures"
+    ][0]
+    assert measure_entry["engineDefault"] == {"auto": True}
 
     replay = plan_from_current(next_spec, baseline)
     assert replay[3]["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}

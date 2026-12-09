@@ -1,15 +1,17 @@
 # Reconciling the two frontend scaffolds
 
-Two branches solve adjacent problems and must not both be merged as they stand.
-This note records what each does, the three places they contradict, and an
-integration order. Nothing here changes either branch.
+This note records a historical read-only comparison between the original
+`app scaffold` implementation and this branch's adoption work. This branch now
+ships `app scaffold-sheet --declare`; the current command split and evidence are
+summarized below. The comparison is not authorization to merge or publish either
+branch.
 
 ## The two designs
 
 | | `review/040-onboarding-followup` | this branch (`feat/dsl-listbox-object`) |
 | --- | --- | --- |
 | Feature | `app scaffold` / `app audit`: export → starter DSL YAML, offline | DSL primitives for adopting an app qlix did not create |
-| Starting point | a saved `qlix app export` JSON | a live app through a policy-bound read |
+| Starting point | a saved `qlix app export` JSON | a saved export JSON |
 | ID strategy | logical key → derived deterministic ID; `--existing-app` keeps qlix IDs but **requires** the `{app}__{kind}__` namespace | `id:` pins the live sheet/object ID verbatim |
 | Existing master items | either a `qLibraryId` reference or a **new** DSL master synthesized from an inline definition | `library_id` references an existing item and never writes it; `inline: true` keeps a non-library definition inside the object |
 | Unsupported objects | `TODO` comment in the YAML plus an `unsupported` entry in the JSON report | `unmanaged:` declaration: preserved, never described, never written |
@@ -38,47 +40,44 @@ integration order. Nothing here changes either branch.
    before the sheet matches at all — which is exactly what the scaffold could
    emit, since it already walks the export.
 
-## Status update
+## Current status
 
-This branch now ships a deliberately minimal counterpart: `qlix app scaffold-sheet`
-(offline) scaffolds one or all live sheets from an export artifact, pinning each
-sheet ID and declaring every cell `unmanaged`. On Koios HR V1 it scaffolded 42
-sheets / 605 top-level cells, and the app adopted read-only with 42/42 sheets
-matching and a no-op plan. It does not convert charts, so it is not a replacement
-for `app scaffold`: it makes an app adoptable sheet by sheet, while `app scaffold`
-still owns object-level conversion and its report.
+`qlix app scaffold-sheet` supports both preservation-only output and conservative
+object declaration from a saved export. `--declare` converts a supported object
+only when its compiled properties match the export; array members must match
+exactly, so no live-only member keys are claimed. Unsupported or mismatching
+objects remain declared `unmanaged`. It pins live sheet/object IDs, references
+existing masters without owning them, and checks nested filter children before
+retaining a filter pane. This is intentionally a verified subset, not a general
+chart converter or opaque JSON copier.
 
-## Integration order
+At apply time, the planner can preserve Engine-added keys in arrays only when
+current, baseline, and desired arrays have the same ordered, unique member
+identities; structural changes and unidentified arrays remain atomic.
 
-Steps 1, 2 and 4 are done: the primitives and `app scaffold-sheet` landed first,
-then `app scaffold` (unchanged, new-app mode plus `--existing-app`) and
-`app audit`. Step 3 is now implemented as `app scaffold --adopt`, sharing the verified
-object converter with `scaffold-sheet --declare`.
+In a previous read-only run on the Koios HR V1 capture, the result was 201 declared objects / 610
+frontend entities across 42 sheets, including 409 nested filter-child listboxes
+and 44 native action buttons with supported `setVariable` actions. Read-only
+`app adopt` reports 652/652 entities matching (42 sheets plus the 610 frontend
+entities); `app plan --baseline` is `no_changes_observed`. The remaining 404
+top-level cells stay unmanaged.
+No live write or write rehearsal has been performed. See
+`docs/adoption-decisions.md` for current coverage categories and parity constraints.
 
+`qlix app scaffold` supports new-app authoring and an explicit `--adopt` mode
+that shares the verified object converter with `scaffold-sheet --declare`. `qlix inventory` reports masters and
+variables for human inspection; it does not generate sheet YAML, so it does not
+replace `scaffold-sheet`.
 
-The primitives must land first; the scaffold can then grow an adoption mode
-rather than being rewritten.
+## Integration status
 
-1. **Land this branch's primitives** (pinned `id:`, `library_id` with mirror,
-   `inline: true`, `unmanaged:`, measure-less tables, `cId` policy). Each is
-   independently tested; none changes `app scaffold` today.
-2. **Keep `app scaffold` as-is for new apps.** Its logical-key mode and
-   `--existing-app` mode remain correct for apps qlix created; nothing in the
-   reconciliation removes them.
-3. **Add an adoption mode** — suggestion: `--adopt`, mutually exclusive with
-   `--existing-app` — that, from the same export artifact:
-   - pins each sheet and object `id:` from the export;
-   - emits `library_id` plus the declared mirror for every `qLibraryId`
-     reference, instead of a synthesized master;
-   - emits `inline: true` for members with no library ID;
-   - emits `unmanaged:` entries for every object it cannot express, so the sheet
-     is adoptable from the first run;
-   - reports `references` and `unmanaged` counts alongside `unsupported`.
-4. **Then fold `app audit` in unchanged.** It is read-only and orthogonal.
+`scaffold-sheet` can select an individual sheet. `app scaffold --adopt` proposes
+an app-wide managed subset with explicit unmanaged declarations. `app audit`
+remains read-only and separate from both scaffold commands.
 
-## What stays true either way
+## What stays true
 
-Neither scaffold is a backup, neither is lossless, and a scaffolded spec is a
-reviewed proposal: `app adopt` still compares it against the live app and refuses
-until every declared ID matches. As of this note, one live sheet and one live
-pivot have been adopted read-only that way; 41 sheets remain unchecked.
+Neither scaffold is a backup, neither is lossless, and generated YAML remains a
+reviewed proposal: `app adopt` compares it against the live app before recording a
+baseline. The 652/652 result proves only read-only comparison and planning; it
+does not establish that applying the spec safely writes to a real Engine.
