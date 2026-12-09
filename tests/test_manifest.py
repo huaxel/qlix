@@ -88,7 +88,7 @@ def test_yml_suffix_is_accepted(project):
         ("version = 1\n\n[targets.smoke]\n", "requires a non-empty string for connection"),
         (
             "version = 1\n\n[targets.smoke]\nconnection='work'\n",
-            "requires a non-empty string for script",
+            "script requires a non-empty path string",
         ),
         (BASE_TARGET + "extra = true\n", "unsupported keys"),
         (

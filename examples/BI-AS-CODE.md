@@ -13,10 +13,23 @@ Track **both** the data model and the frontend. Neither the live app nor a raw i
 From the repository root with `qlix` installed:
 
 ```sh
-qlix dsl compile examples/bi-as-code.yaml --check
+qlix dsl compile examples/bi-as-code.yaml --summary
 ```
 
-This checks the sheet spec, not QVS syntax or a data reload. Against a fake Engine, `python -m pytest -q tests/test_frontend_runtime.py -k checked_in_dashboard` tests the same sheet spec with a synthetic field inventory. It creates the managed sheet, changes its title, verifies a no-op on replay, and detects a manual title edit. It does not execute QVS or render a KPI.
+Expect one sheet (`pilot`), one master measure, and one KPI (`total`). The
+`expected: 3` text comes from the KPI title; the compiler does not calculate
+it, check QVS syntax, or reload data.
+
+From the same directory, run the fake-Engine test with the checkout's locked dependencies:
+
+```sh
+uv run --locked --extra browser --extra direct pytest -q \
+  tests/test_frontend_runtime.py -k checked_in_dashboard
+```
+
+Expect one passing test. With a synthetic field inventory, it creates the
+managed sheet, changes its title, verifies a no-op on replay, and detects a
+manual title edit. It does not execute QVS or render a KPI.
 
 ## Demo: adopt one sheet, preserve its neighbor
 

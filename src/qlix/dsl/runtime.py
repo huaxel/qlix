@@ -10,6 +10,7 @@ import copy
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Protocol
 
+from ..engine.session_objects import LayoutHandle, read_session_layout
 from .compiler import compile_spec
 from .planner import (
     PlanningError,
@@ -23,6 +24,7 @@ from .planner import (
     ownership_baseline,
     plan_frontend,
     preserve_unmanaged_cells,
+    reference_conflicts,
     unmanaged_sheet_ids,
 )
 from .spec import FrontendSpec, parse_spec
@@ -145,10 +147,6 @@ class Handle(Protocol):
     ) -> str: ...
 
 
-class FieldListHandle(Protocol):
-    async def get_layout(self) -> dict[str, Any]: ...
-
-
 class EngineDocument(Protocol):
     app_id: str
 
@@ -157,7 +155,7 @@ class EngineDocument(Protocol):
     async def get_object(self, object_id: str) -> Handle: ...
     async def get_measure(self, measure_id: str) -> Handle: ...
     async def get_dimension(self, dimension_id: str) -> Handle: ...
-    async def create_session_object(self, properties: Mapping[str, Any]) -> FieldListHandle: ...
+    async def create_session_object(self, properties: Mapping[str, Any]) -> LayoutHandle: ...
     async def destroy_session_object(self, handle: Any) -> None: ...
     async def create_object(self, properties: Mapping[str, Any]) -> Handle: ...
     async def create_library_dimension(self, properties: Mapping[str, Any]) -> str: ...
@@ -335,10 +333,7 @@ async def _read_model_fields(doc: EngineDocument) -> list[str]:
             },
         }
     )
-    try:
-        field_layout = await field_list.get_layout()
-    finally:
-        await doc.destroy_session_object(field_list)
+    field_layout = await read_session_layout(field_list, doc.destroy_session_object)
     field_items = (field_layout.get("qFieldList") or {}).get("qItems")
     if not isinstance(field_items, list):
         raise ApplyError("Incomplete model field inventory.")
@@ -389,6 +384,18 @@ async def capture_live(
     }
     canonical_json(state)
     return state
+
+
+def _library_view(state: dict[str, Any], app_id: str) -> dict[str, Any]:
+    """The complete library already enumerated by capture_live, without another RPC."""
+    return {
+        "appId": app_id,
+        "masterLibraryComplete": True,
+        "masters": {
+            key: {"type": props["qInfo"]["qType"], "properties": props}
+            for key, props in sorted(state["masters"].items())
+        },
+    }
 
 
 def inspection_documents(
@@ -497,9 +504,9 @@ def inspection_documents(
         if hidden:
             sheet["children"] = hidden
         sheets.append(sheet)
+    library = copy.deepcopy(_library_view(state, app_id))
     library_objects = [
-        {"id": key, "type": props["qInfo"]["qType"], "properties": copy.deepcopy(props)}
-        for key, props in sorted(state["masters"].items())
+        {"id": key, **copy.deepcopy(item)} for key, item in library["masters"].items()
     ]
     snapshot = {
         "appId": app_id,
@@ -521,14 +528,6 @@ def inspection_documents(
         orphans.append(item)
     if orphans:
         snapshot["objects"] = orphans
-    library = {
-        "appId": app_id,
-        "masterLibraryComplete": True,
-        "masters": {
-            item["id"]: {"type": item["type"], "properties": copy.deepcopy(item["properties"])}
-            for item in library_objects
-        },
-    }
     _snapshot_index(snapshot, library, app_id, ownership_conflicts)
     return snapshot, library
 
@@ -649,6 +648,7 @@ def _require_plan_applies(
 
 def _preflight(
     state: dict[str, Any],
+    spec: FrontendSpec,
     plan: dict[str, Any],
     snapshot: dict[str, Any],
     library: dict[str, Any] | None,
@@ -656,6 +656,9 @@ def _preflight(
     app_id: str,
 ) -> None:
     _require_reviewed_fields(state, snapshot)
+    # A missing offline library can defer a mirror check, never waive it for live apply.
+    if reference_conflicts(spec, _library_view(state, app_id)):
+        raise ApplyError("Referenced library definitions differ from the declared mirrors.")
     live = {**state["objects"], **state["masters"]}
     _require_live_matches_snapshot(state, live, snapshot, library, app_id)
     _require_sheet_inventory(state, snapshot)
@@ -681,6 +684,8 @@ def _check_transition(
     *,
     reviewed_before: dict[str, Any] | None,
 ) -> None:
+    if after["modelFields"] != before["modelFields"]:
+        raise ApplyError("Model field inventory changed during frontend mutation.")
     group = "masters" if kind in {"dimension", "measure"} else "objects"
     for category in ("objects", "masters"):
         expected_ids = set(before[category]) | ({key} if create and category == group else set())
@@ -955,7 +960,7 @@ async def apply_frontend(
             exc,
         ) from exc
     try:
-        _preflight(state, computed, snapshot, library_snapshot, baseline, app_id)
+        _preflight(state, spec, computed, snapshot, library_snapshot, baseline, app_id)
     except ApplyError as exc:
         raise PreflightError(
             "Live frontend does not match the reviewed plan or snapshot; inspect the app and review a new plan. "

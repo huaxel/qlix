@@ -4,13 +4,91 @@
 
 ## Current Atom state
 
-Atom `main` locks published qlix 0.5.0 and has retired the offline compiler, reader
-and schema wrappers (`compile_frontend.py`, `diff_frontend.py`,
-`inspect_frontend.py`, two schema exporters and `validate_frontend_fields.py`).
-Atom commit `e723a1d66` also retired the live `apply_frontend.py` wrapper and
-migrated the browser runbooks and tests. The three-target Qlikfile still runs
-through the offline manifest gate. The full pre-push gate passed; no production
-Qlik deployment was performed for this cutover.
+Atom retired its offline compiler, diff, inspection, and schema wrappers, and
+retired the live `apply_frontend.py` wrapper in `e723a1d66`. Its three-target
+Qlikfile still runs through the offline manifest gate.
+
+**Keep Atom pinned pending an upgrade rehearsal.** At Atom `9fccc4924`,
+`python/uv.lock` pins qlix 0.5.2. The same 460 offline planner, compiler,
+straight-table, and field tests passed on 0.5.2; 16 failed on an unmodified
+0.7.0 build and on the manifest-lint candidate. All 45 tracked frontend specs
+outside `qlik/specs/acceptance/` compiled on both versions, but 35 emitted
+different native JSON, including sort, format, and totals properties. Passing
+`app check` alone is not upgrade evidence. Review those differences against
+Qlik on a disposable app before changing the pin or accepting new expectations.
+
+Only two tracked specs use top-N with a remainder row. The existing bilingual
+label expression in `comoptaxem2-current-overview.yaml` emitted unchanged in
+the initial compiler comparison. In a
+scratch copy of `comoptaxem2-scenario.yaml`, adding `others_label: Autres`
+restored the old emitted label without changing the rank limit or column order.
+This was a compiler comparison; Atom was not modified.
+
+A live rehearsal with the patched qlix build confirmed that Qlik can omit the
+counted dimension's `qSuppressOther: false` on readback. The patch accepted the
+omission, verified the save after reopening, and a fresh plan found all six
+frontend entities unchanged. With four inline rows and a three-slot limit, both
+tables rendered the amounts 8, 5, and 3. The explicit labels rendered as
+`Grand total` (16) and `Remainder` (3); both labels were blank in the default
+table. The KPI rendered 16. The three-row fixture did not produce a remainder.
+This verifies the synthetic case, not Atom's other compiler differences.
+
+The bilingual sheet rehearsal stopped before saving: the Engine dropped
+`qOtherLabel.qExpr`, and qlix rejected the mismatch. On the same four synthetic
+rows, a temporary session object retained `qOtherLabel.qv` and evaluated the
+exact Atom expression to `Autres` with amount 3. A temporary Dutch control
+returned `Overige` with amount 3; without the leading `=`, Qlik displayed the
+formula text instead. The compiler now emits the measured `qv` form with a
+leading `=`. The temporary objects were removed.
+
+The patched wheel saved a clean disposable sheet using Atom's legacy `table`
+renderer. With four rows and the display limit reduced from four slots to
+three, a fresh plan found all six entities unchanged. The saved table's Engine
+rows were `2 / 8`, `3 / 5`, and `Autres / 3`. The browser at 1280 × 800 showed
+the same amounts but an empty label on the remainder row. The browser test
+stopped at the initial French assertion, before clicking either language
+button. A successful Engine readback is not proof of legacy table rendering.
+Qlik's table API documents a separate `qDef.othersLabel` client property.
+In transient copies of the saved object, adding that property as a string
+expression populated `qDimensionInfo.othersLabel` with `Autres`; the Dutch
+control populated it with `Overige`. The hypercube rows were unchanged in
+both cases. The compiler now supplies this property for dynamic labels on
+legacy `table` objects only. The updated wheel passed the local gate; its
+saved-sheet browser behavior has not been verified. Keep the Atom pin unchanged.
+
+Recompiling the same 45 specs from Atom `9fccc4924` against the newer rehearsal
+build (qlix `bf50aff` plus local fixes) found 38 differing specs, versus 35 with
+0.7.0. The comparison matched objects by ID: 84 lost an emitted table total
+label, but only 24 in nine specs had totals enabled in the baseline. In 17 specs,
+186 chart measure entries gained a `qNumFormat` and `isCustomFormatted: false`;
+this was a property addition, not a measured display change. Start with currency
+and timestamp rendering: PRI Management alone accounts for 94 of those entries.
+The format rehearsal added a separate sheet to the same disposable app. Qlik
+rendered `16 000,25 €` for both currency KPIs and `09/12/2026 16:00` for both
+timestamp KPIs, whether the measure was inline or referenced from the library.
+The save reopened successfully; a fresh plan found all 13 entities unchanged,
+with the same script hash and reload timestamp. This proves these two formats
+on the patched build, not parity with 0.5.2 across Atom's apps.
+
+The pivot sort-array difference is already backed by [one native pivot
+comparison](docs/adoption-decisions.md#measured-parity-one-live-pivot), not by an
+Atom-wide render comparison.
+
+The gated rehearsal wheel passed **439 of the same 460 Atom tests**. All 16
+0.7.0 failures remained, and five more failed: stacked-bar baseline creation,
+chart show-condition defaults, line-area error wording, bar validation order,
+and set-variable button defaults. These failures are not all render defects.
+The stacked-bar failure warranted a separate replay: with a baseline actually
+made by 0.5.2, the candidate planned a no-op for the unchanged spec. A title
+edit, however, also planned changes to the dimension and measure arrays that
+0.5.2 did not plan (both planned the legacy mode change). The planner exposed
+these changes in review; nothing was applied. For a routine edit, keep the
+pinned compiler and review that plan separately. In an offline simulation the
+0.5.2 title edit changed just the title, title visibility, and the known mode
+transition on the one chart. A refreshed 0.5.2 baseline then planned five
+no-ops on the newer wheel. That no-op verifies the refreshed baseline; it does
+not migrate ownership or prevent the next edit on the newer wheel from mixing
+in compiler changes. Compiler migration remains a separate decision.
 
 ## Cutover criteria
 

@@ -122,30 +122,58 @@ def numbers_equivalent(left: Any, right: Any) -> bool:
     return left == right
 
 
-def matches_declared(expected: Any, actual: Any) -> bool:
-    """Allow additive Engine dictionary defaults, never changed values/list membership.
-
-    Client-generated identity keys (``cId``) are ignored: qlix cannot reproduce the
-    value the Engine assigned, and the policy is that it is never owned.
-    """
+def _matches_declared(
+    expected: Any,
+    actual: Any,
+    *,
+    strict_arrays: bool,
+    in_list: bool = False,
+    property_name: str | None = None,
+) -> bool:
     if isinstance(expected, dict):
-        return isinstance(actual, dict) and all(
-            key in actual and matches_declared(value, actual[key])
-            for key, value in expected.items()
-            if key not in GENERATED_OBJECT_KEYS
+        if not isinstance(actual, dict):
+            return False
+        keys = expected.keys() - GENERATED_OBJECT_KEYS
+        # Qlik may omit the documented false default when returning a counted
+        # dimension limit. A missing value is not equivalent to true or null.
+        if (
+            property_name == "qOtherTotalSpec"
+            and expected.get("qOtherMode") == "OTHER_COUNTED"
+            and expected.get("qSuppressOther") is False
+            and "qSuppressOther" not in actual
+        ):
+            keys.remove("qSuppressOther")
+        if strict_arrays and in_list and keys != actual.keys() - GENERATED_OBJECT_KEYS:
+            return False
+        return all(
+            key in actual
+            and _matches_declared(
+                expected[key],
+                actual[key],
+                strict_arrays=strict_arrays,
+                in_list=in_list,
+                property_name=key,
+            )
+            for key in keys
         )
     if isinstance(expected, list):
         return (
             isinstance(actual, list)
             and len(expected) == len(actual)
             and all(
-                matches_declared(left, right) for left, right in zip(expected, actual, strict=True)
+                _matches_declared(left, right, strict_arrays=strict_arrays, in_list=True)
+                for left, right in zip(expected, actual, strict=True)
             )
         )
     if type(expected) in (int, float) and type(actual) in (int, float):
-        canonical_json(actual)  # no NaN/Infinity equivalence
+        canonical_json(actual)  # No NaN/Infinity equivalence.
         return numbers_equivalent(expected, actual)
     return canonical_json(expected) == canonical_json(actual)
+
+
+def matches_declared(expected: Any, actual: Any) -> bool:
+    """Allow additive Engine defaults without changing declared values or list membership."""
+    return _matches_declared(expected, actual, strict_arrays=False)
 
 
 def matches_declared_preserving_atomic_lists(expected: Any, actual: Any) -> bool:
@@ -156,42 +184,18 @@ def matches_declared_preserving_atomic_lists(expected: Any, actual: Any) -> bool
     be declared before adoption; this avoids accepting a partial claim whose later
     structural edit may require atomic replacement.
     """
-
-    def compare(left: Any, right: Any, *, in_list: bool = False) -> bool:
-        if isinstance(left, dict):
-            if not isinstance(right, dict):
-                return False
-            left_keys = set(left) - GENERATED_OBJECT_KEYS
-            right_keys = set(right) - GENERATED_OBJECT_KEYS
-            if in_list and left_keys != right_keys:
-                return False
-            return all(
-                key in right and compare(value, right[key], in_list=in_list)
-                for key, value in left.items()
-                if key not in GENERATED_OBJECT_KEYS
-            )
-        if isinstance(left, list):
-            return (
-                isinstance(right, list)
-                and len(left) == len(right)
-                and all(
-                    compare(item, other, in_list=True)
-                    for item, other in zip(left, right, strict=True)
-                )
-            )
-        if type(left) in (int, float) and type(right) in (int, float):
-            # Keep the observed payload within JSON's finite-number domain before
-            # applying the float round-trip tolerance.
-            canonical_json(right)
-            return numbers_equivalent(left, right)
-        return canonical_json(left) == canonical_json(right)
-
-    return compare(expected, actual)
+    return _matches_declared(expected, actual, strict_arrays=True)
 
 
 def _project_owned(declared: Any, observed: Any) -> Any:
     if isinstance(declared, dict):
-        return {key: _project_owned(value, observed[key]) for key, value in declared.items()}
+        # Called only after the observed values match; keep the bytes the Engine
+        # returned rather than inventing values for omitted defaults.
+        return {
+            key: _project_owned(value, observed[key])
+            for key, value in declared.items()
+            if key in observed
+        }
     return copy.deepcopy(observed)  # arrays are atomic, including normalized defaults
 
 

@@ -9,9 +9,10 @@ from uuid import UUID
 
 import pytest
 
+from qlix import broker
 from qlix.cli import main
-from qlix.engine.certificate import _engine_url, _user_header, certificate_session
-from qlix.engine.client import QlikEngineError
+from qlix.engine.certificate import _user_header, canonical_engine_endpoint, certificate_session
+from qlix.engine.client import QlikEngineError, QlikSessionLimitError
 from qlix.engine.inspection import list_fields
 
 APP = UUID("c39c0215-afe5-4a05-ac44-92f3880cfbe8")
@@ -30,7 +31,7 @@ APP = UUID("c39c0215-afe5-4a05-ac44-92f3880cfbe8")
 )
 def test_only_explicit_direct_tls_authorities(url):
     with pytest.raises(ValueError):
-        _engine_url(url, None)
+        canonical_engine_endpoint(url)
 
 
 @pytest.mark.parametrize("user", ["", "j\r\nX-Test: injected", "j; UserId=other"])
@@ -40,7 +41,8 @@ def test_reject_ambiguous_user_assertions(user):
 
 
 @pytest.fixture
-def tls_export(tmp_path):
+def tls_export(tmp_path, monkeypatch):
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
     pytest.importorskip("websockets.asyncio.server")
     openssl = shutil.which("openssl")
     if openssl is None:
@@ -213,6 +215,33 @@ async def test_cli_and_app_reads_over_mutual_tls(tls_export, capsys, monkeypatch
         ("OpenDoc", -1),
         ("GetTablesAndKeys", 7),
     ]
+
+
+@pytest.mark.parametrize("stage", ["open", "inventory"])
+async def test_direct_refusal_blocks_another_session_before_connect(tls_export, stage):
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+    opens = []
+
+    async def engine(ws):
+        opens.append(ws.request.path)
+        if stage == "inventory":
+            await ws.send(json.dumps({"method": "OnConnected"}))
+            assert json.loads(await ws.recv())["method"] == "OpenDoc"
+        await ws.close(code=1001)
+
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        endpoint = f"wss://localhost:{server.sockets[0].getsockname()[1]}"
+        options = {"user_directory": "corp", "user_id": "job", "app": APP}
+        with pytest.raises(QlikSessionLimitError):
+            async with certificate_session(endpoint + "/", directory, **options) as session:
+                await session.open_doc(str(APP))
+        with pytest.raises(ValueError, match="cooldown"):
+            async with certificate_session(endpoint, directory, **options):
+                pytest.fail("opened a refused endpoint")
+        with pytest.raises(ValueError, match="cooldown"):
+            broker.check_session_cooldown(endpoint)  # Also gates the next direct write lease.
+    assert opens == [f"/app/{APP}"]
 
 
 async def test_direct_transport_does_not_follow_redirect(tls_export):
@@ -410,7 +439,8 @@ async def test_direct_rpc_timeout_does_not_consume_the_next_reply(tls_export):
             assert await session.rpc(7, "Second", timeout_ms=1000) == {"method": "Second"}
 
 
-async def test_direct_reload_disconnect_is_uncertain_without_retry(tls_export):
+@pytest.mark.parametrize("code", [1000, 1001])
+async def test_direct_reload_disconnect_is_uncertain_without_retry(tls_export, code):
     from qlix.engine.reload import ReloadUncertainError, reload_open_document
 
     serve = pytest.importorskip("websockets.asyncio.server").serve
@@ -424,15 +454,21 @@ async def test_direct_reload_disconnect_is_uncertain_without_retry(tls_export):
         await ws.send(json.dumps({"id": configure["id"], "result": {}}))
         reload = json.loads(await ws.recv())
         methods.append(reload["method"])
-        await ws.close()
+        await ws.close(code=code)
 
     async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
-        port = server.sockets[0].getsockname()[1]
+        endpoint = f"wss://localhost:{server.sockets[0].getsockname()[1]}"
         async with certificate_session(
-            f"wss://localhost:{port}", directory, user_directory="corp", user_id="job"
+            endpoint, directory, user_directory="corp", user_id="job"
         ) as session:
             with pytest.raises(ReloadUncertainError, match="outcome is uncertain"):
                 await reload_open_document(session, 7, timeout_seconds=2)
+            # Even a handled/reclassified refusal must prevent an immediate new session.
+            if code == 1001:
+                with pytest.raises(ValueError, match="cooldown"):
+                    broker.check_session_cooldown(endpoint)
+            else:
+                broker.check_session_cooldown(endpoint)
     assert methods == ["ConfigureReload", "DoReloadEx"]
 
 
@@ -479,10 +515,142 @@ async def test_create_app_tls_uses_global_scope_only(tls_export):
     assert requests == [("/app/", -1, "CreateApp", ["Synthetic app"])]
 
 
+@pytest.mark.parametrize(
+    ("committed", "acknowledged", "change"),
+    [
+        pytest.param(False, False, None, id="not-saved-unknown"),
+        pytest.param(True, False, None, id="saved-unknown"),
+        pytest.param(True, True, None, id="saved-acknowledged"),
+        pytest.param(False, True, None, id="acknowledged-but-missing"),
+        pytest.param(True, True, "remove", id="empty-definition-removed"),
+        pytest.param(True, True, "edit", id="definition-edited"),
+        pytest.param(True, True, "script", id="replaced-by-script-variable"),
+    ],
+)
+async def test_variable_save_verdict_over_tls(
+    tls_export, monkeypatch, capsys, committed, acknowledged, change
+):
+    from hashlib import sha256
+
+    from qlix.engine.inspection import list_variables
+
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+    project = directory / "project"
+    project.mkdir()
+    manifest = project / "Qlikfile.toml"
+    manifest.write_text(
+        'version = 1\n[targets.probe]\nconnection = "test"\nscript = "load.qvs"\nsheets = "sheet.yaml"\n'
+        f'app = "{APP}"\n'
+    )
+    (project / "load.qvs").touch()
+    (project / "sheet.yaml").touch()
+    payload = project / "variables.json"
+    values = [{"name": "vProbe", "definition": "PRIVATE_ORIGINAL"}, {"name": "vUnit", "definition": ""}]
+    payload.write_text(json.dumps({"targetAppId": str(APP), "variables": values}))
+    policy = directory / "policy.toml"
+    monkeypatch.setenv("QLIX_POLICY_FILE", str(policy))
+    persisted = [{"qName": "vOther", "qDefinition": "PRIVATE_UNRELATED"}]
+    calls = []
+
+    async def engine(ws):
+        if len(calls) == 1 and change:
+            # Model an external writer after acknowledgment, before the next connection.
+            assert persisted[-1]["qName"] == "vUnit"
+            if change == "remove":
+                persisted.pop()
+            elif change == "edit":
+                persisted[-1]["qDefinition"] = "PRIVATE_EDIT"
+            else:
+                assert change == "script"
+                persisted[-1]["qIsScriptCreated"] = True
+        staged = [row.copy() for row in persisted]
+        methods = []
+        calls.append(methods)
+        await ws.send(json.dumps({"method": "OnConnected"}))
+        async for message in ws:
+            rpc = json.loads(message)
+            method = rpc["method"]
+            methods.append(method)
+            if method == "OpenDoc":
+                assert rpc["params"] == [str(APP)]
+                result = {"qReturn": {"qHandle": 7}}
+            elif method == "GetVariables":
+                result = {"qList": staged}
+            elif method == "GetVariableByName":
+                assert rpc["params"][0] not in {row["qName"] for row in staged}
+                result = {"qReturn": None}
+            elif method == "CreateVariableEx":
+                (props,) = rpc["params"]
+                staged.append({"qName": props["qName"], "qDefinition": props["qDefinition"]})
+                result = {"qReturn": {"qHandle": 8}}
+            else:
+                assert method == "DoSave" and rpc["handle"] == 7
+                if committed:
+                    persisted[:] = staged
+                result = {} if acknowledged else {"qSuccess": True, "detail": "PRIVATE_SAVE_REPLY"}
+            await ws.send(json.dumps({"jsonrpc": "2.0", "id": rpc["id"], "result": result}))
+
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        endpoint = f"wss://localhost:{server.sockets[0].getsockname()[1]}"
+        policy.write_text(
+            'version = 1\n[targets.probe]\nconnection = "test"\ntransport = "direct"\n'
+            f'engine_url = "{endpoint}"\ncert_dir = {json.dumps(str(directory))}\n'
+            f'user_directory = "TEST"\nuser_id = "job"\napps = ["{APP}"]\n'
+            'capabilities = ["variable_create"]\n'
+            f'variable_create_sha256 = "{sha256(payload.read_bytes()).hexdigest()}"\n'
+        )
+        policy.chmod(0o600)
+        code = await asyncio.to_thread(
+            main,
+            [
+                "app",
+                "create-variables",
+                str(manifest),
+                "--target",
+                "probe",
+                "--payload",
+                str(payload),
+            ],
+        )
+        output = capsys.readouterr()
+        async with certificate_session(
+            endpoint, directory, user_directory="TEST", user_id="job", app=APP
+        ) as reader:
+            observed = await list_variables(reader, await reader.open_doc(str(APP)))
+
+    expected = [{"name": "vOther", "definition": "PRIVATE_UNRELATED"}]
+    if committed:
+        expected.extend(row.copy() for row in values)
+        if change == "remove":
+            expected.pop()
+        elif change == "edit":
+            expected[-1]["definition"] = "PRIVATE_EDIT"
+        elif change == "script":
+            expected[-1]["scriptCreated"] = True
+    assert observed == expected  # Independent inspection, never part of the command verdict.
+    assert "PRIVATE_" not in output.out + output.err
+    if acknowledged and committed and change is None:
+        assert code == 0 and json.loads(output.out) == {"status": "created"}
+    else:
+        assert code == 1 and not output.out, (output.out, observed)
+        diagnostic = json.loads(output.err)["error"].lower()
+        assert "inspect" in diagnostic
+        assert ("save acknowledged" in diagnostic) is acknowledged
+
+    writer = [
+        "OpenDoc", "GetVariables", "GetVariableByName", "GetVariableByName",
+        "CreateVariableEx", "CreateVariableEx", "GetVariables", "DoSave",
+    ]
+    read = ["OpenDoc", "GetVariables"]
+    assert calls == ([writer, read, read] if acknowledged else [writer, read])
+
+
 async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tls(tls_export):
     import copy
     import os
     import sys
+    from hashlib import sha256
     from pathlib import Path
 
     serve = pytest.importorskip("websockets.asyncio.server").serve
@@ -505,23 +673,35 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
     (project / "load.qvs").write_text(script)
     (project / "sheet.yaml").write_bytes((fixtures / "bi-as-code.yaml").read_bytes())
     policy = directory / "policy.toml"
+    payload = project / "variables.json"
+    payload.write_text(
+        json.dumps({"targetAppId": app, "variables": [{"name": "vProbe", "definition": "1"}]})
+    )
+    payload_pin = sha256(payload.read_bytes()).hexdigest()
+    create_variables = ("create-variables", "--target", "bound", "--payload", str(payload))
     requests = []
+    connections = 0
     created = False
     persisted_script = ""
     persisted_reload = False
     reload_wait_displayed = asyncio.Event()
+    reload_in_engine, probe_done = asyncio.Event(), asyncio.Event()
     persisted_objects = {}
     persisted_parents = {}
+    persisted_variables = {"vQlxExportFixture": "314159"}
     stamp = "2026-01-02T03:04:05.000Z"
 
     async def engine(ws):
-        nonlocal created, persisted_script, persisted_reload, persisted_objects, persisted_parents
+        nonlocal connections, created, persisted_script, persisted_reload
+        nonlocal persisted_objects, persisted_parents
+        connections += 1
         opened = False
         pending_script = persisted_script
         pending_reload = persisted_reload
         listings = {}
         objects = copy.deepcopy(persisted_objects)
         parents = persisted_parents.copy()
+        variables = persisted_variables.copy()
         handles = {}
 
         def object_handle(key):
@@ -566,6 +746,7 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
                 assert opened and handle == 7
                 persisted_script, persisted_reload = pending_script, pending_reload
                 persisted_objects, persisted_parents = copy.deepcopy(objects), parents.copy()
+                persisted_variables.update(variables)
             elif method == "GetAppLayout":
                 # Mirrors live Qlik Sense: a never-reloaded app omits the data flags.
                 result = {
@@ -584,8 +765,11 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
                 assert handle == 7 and not pending_reload and persisted_script == script
                 claim = directory / "policy.toml.creation/blank.first-reload.json"
                 assert json.loads(claim.read_bytes())["status"] == "attempted"
-                # A line buffered until process exit cannot release this reply.
-                await asyncio.wait_for(reload_wait_displayed.wait(), timeout=10)
+                # Hold the reply while a competing CLI requests the same endpoint.
+                reload_in_engine.set()
+                await asyncio.wait_for(
+                    asyncio.gather(reload_wait_displayed.wait(), probe_done.wait()), timeout=10
+                )
                 pending_reload = True
                 result = {"qResult": {"qSuccess": True}}
             elif method == "GetProgress":
@@ -604,7 +788,16 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
                         "qShowSession": False,
                     }
                 ]
-                result = {"qList": [{"qName": "vQlxExportFixture", "qDefinition": "314159"}]}
+                result = {"qList": [{"qName": n, "qDefinition": d} for n, d in variables.items()]}
+            elif method == "GetVariableByName":
+                assert opened and handle == 7 and params == ["vProbe"]
+                result = {"qReturn": {"qHandle": 15} if params[0] in variables else None}
+            elif method == "CreateVariableEx":
+                assert opened and handle == 7 and "vProbe" not in variables
+                (props,) = params
+                assert (props["qName"], props["qDefinition"]) == ("vProbe", "1")
+                variables[props["qName"]] = props["qDefinition"]
+                result = {"qReturn": {"qHandle": 15}}
             elif method == "GetBookmarks":
                 assert opened and handle == 7
                 assert params == [{"qTypes": ["bookmark"], "qIncludePatches": False}]
@@ -776,7 +969,8 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
         with policy.open("a") as sink:
             sink.write(
                 "\n[targets.bound]\n" + settings + f'apps = ["{app}"]\n'
-                'capabilities = ["read", "script_save", "reload", "frontend_apply"]\n'
+                'capabilities = ["read", "script_save", "reload", "frontend_apply", "variable_create"]\n'
+                f'variable_create_sha256 = "{payload_pin}"\n'
             )
         before = await cli("plan", "--target", "bound", "--output", str(directory / "script.json"))
         assert before["phases"]["script"] == "changed"
@@ -791,7 +985,17 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
             str(directory / "reload.json"),
         )
         assert boot["phases"]["reload"] == "first_reload"
-        assert (await apply("reload", "reload.json", boot["planHash"]))["status"] == "verified"
+        reloading = asyncio.create_task(apply("reload", "reload.json", boot["planHash"]))
+        try:
+            await asyncio.wait_for(reload_in_engine.wait(), timeout=10)
+            before_probe = connections
+            refused = await cli(*create_variables, expected=1)
+            assert "busy" in refused["error"]
+            assert connections == before_probe  # No second TLS session, let alone a write.
+        finally:
+            probe_done.set()
+            reload_report = await reloading
+        assert reload_report["status"] == "verified"
         after = await cli("plan", "--target", "bound", "--output", str(directory / "frontend.json"))
         assert after["phases"]["frontend"] == "reviewable"
         assert (await apply("frontend", "frontend.json", after["planHash"]))["status"] == "verified"
@@ -805,6 +1009,7 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
             str(directory / "noop.json"),
         )
         assert replay["status"] == "no_changes_observed" and replay["phases"]["frontend"] == "noop"
+        assert await cli(*create_variables) == {"status": "created"}
         with policy.open("a") as sink:
             sink.write(
                 "\n[targets.inspect]\n" + settings + f'apps = ["{app}"]\ncapabilities = ["read"]\n'
@@ -840,7 +1045,10 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
         bundle = json.loads(exported.read_bytes())
         assert bundle["target"]["appId"] == app
         assert len(bundle["snapshot"]["sheets"]) == len(bundle["library"]["masters"]) == 1
-        assert bundle["variables"] == [{"name": "vQlxExportFixture", "definition": "314159"}]
+        assert bundle["variables"] == [
+            {"name": "vProbe", "definition": "1"},
+            {"name": "vQlxExportFixture", "definition": "314159"},
+        ]
         assert bundle["bookmarks"] == [{"id": "fixture", "title": "Synthetic bookmark"}]
         assert bundle["scope"]["publishedAndCommunityCoverage"] == "not_verified"
 
@@ -859,10 +1067,13 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
                 )
             )["error"]
         )
-    assert [item for item in requests if item[0] in {"CreateApp", "DoReloadEx", "DoSave"}] == [
+    mutations = {"CreateApp", "DoReloadEx", "DoSave", "CreateVariableEx"}
+    assert [item for item in requests if item[0] in mutations] == [
         ("CreateApp", -1),
         ("DoSave", 7),
         ("DoReloadEx", 7),
         ("DoSave", 7),
+        ("DoSave", 7),
+        ("CreateVariableEx", 7),
         ("DoSave", 7),
     ]

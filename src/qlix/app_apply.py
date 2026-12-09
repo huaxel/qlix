@@ -172,16 +172,24 @@ def run(args: argparse.Namespace) -> int:
             previous, phase, stamp, script_plan["status"], origin, first_reload=first_reload
         )
         phase_directory = directory / phase
-        phase_directory.mkdir(mode=0o700)
-        durable_json(phase_directory / "reviewed-app-plan.json", report)
         record = {**origin, "phase": phase, "status": "started", "planHash": args.confirm_plan}
-        durable_json(state_path, record, replace=previous is not None)
 
-        progress(f"Running approved {phase} phase; recovery journal started")
+        def start_phase() -> None:
+            # Both the run lock and endpoint lease are held. No Engine session is open yet.
+            phase_directory.mkdir(mode=0o700)
+            durable_json(phase_directory / "reviewed-app-plan.json", report)
+            durable_json(state_path, record, replace=previous is not None)
+            progress(f"Running approved {phase} phase; recovery journal started")
+
         if phase == "script":
             result = run_stoppable(
                 script_apply._apply_direct(
-                    script, script_plan, phase_directory, target, progress=progress
+                    script,
+                    script_plan,
+                    phase_directory,
+                    target,
+                    progress=progress,
+                    on_leased=start_phase,
                 )
             )
         elif phase == "reload":
@@ -195,12 +203,20 @@ def run(args: argparse.Namespace) -> int:
                     expected_before=stamp,
                     first_reload_claim=claim,
                     progress=progress,
+                    on_leased=start_phase,
                 )
             )
         else:
             assert isinstance(frontend, dict)
             result = run_stoppable(
-                app_frontend._apply(target, spec, frontend, phase_directory, progress=progress)
+                app_frontend._apply(
+                    target,
+                    spec,
+                    frontend,
+                    phase_directory,
+                    progress=progress,
+                    on_leased=start_phase,
+                )
             )
         if result.get("status") != "verified":
             raise RuntimeError("The phase did not report a verified result.")

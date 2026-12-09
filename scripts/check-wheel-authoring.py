@@ -86,16 +86,28 @@ def main(qlix: str) -> None:
         [entry["code"] for entry in wrong["findings"]] == ["redundant_type_interpretation"] * 2,
         "Installed lint did not catch both type errors",
     )
-    module.write_text(
-        "LOAD Num(Amount), Date(Day) FROM [$(vFixture)source.qvd] (qvd);\n", encoding="utf-8"
-    )
     Path("lint-evidence.toml").write_text(
         'version = 1\nreference = "qlix-functions.json"\n'
         '[targets.fixture.prefixes]\nvFixture = "lib://Fixtures/"\n'
         '[targets.fixture.qvds]\n"lib://Fixtures/source.qvd" = "schema.json"\n',
         encoding="utf-8",
     )
-    corrected = report(*args, "--lint-config", "lint-evidence.toml")
+    manifest = Path("Qlikfile.toml")
+    manifest.write_text(
+        'lint_evidence = "lint-evidence.toml"\n' + manifest.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    project_check = ("app", "check", "Qlikfile.toml")
+    configured_wrong = report(*project_check, expected=2)["scriptLint"]["fixture"]["includes"][0]
+    require(
+        [entry for entry in configured_wrong["findings"] if entry["severity"] == "error"]
+        == wrong["findings"],
+        "Manifest check did not report the same script lint errors",
+    )
+    module.write_text(
+        "LOAD Num(Amount), Date(Day) FROM [$(vFixture)source.qvd] (qvd);\n", encoding="utf-8"
+    )
+    corrected = report(*project_check)
     require(
         corrected["failed"] == [] and corrected["status"] == "not_verified",
         "Incorrect corrected check verdict",
@@ -117,7 +129,7 @@ def main(qlix: str) -> None:
     bad_sheet = good_sheet.replace('expression: "1"', 'expression: "1 +"', 1)
     require(bad_sheet != good_sheet, "The synthetic measure fixture changed")
     sheet.write_text(bad_sheet, encoding="utf-8")
-    bad_formula = report(*args, *options, expected=2)
+    bad_formula = report(*project_check, expected=2)
     require(
         any(
             failure["id"] == "targets.fixture.structure"

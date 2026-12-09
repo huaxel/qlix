@@ -13,6 +13,7 @@ from .engine.inspection import list_variables
 from .manifest import load_manifest
 from .policy import (
     VARIABLE_CREATE,
+    DirectWriteBusyError,
     ResolvedTarget,
     TargetRequest,
     open_direct_session,
@@ -99,17 +100,15 @@ async def run(manifest: Path, target_name: str, payload: Path) -> None:
 def run_command(manifest: Path, target_name: str, payload: Path) -> int:
     try:
         asyncio.run(run(manifest, target_name, payload))
+    except DirectWriteBusyError:
+        message = "Endpoint is busy; no variables were created."
     except Exception as exc:
         # Do not echo definitions, server responses, or credential paths.
-        print(
-            json.dumps(
-                {
-                    "error": f"Variable creation stopped ({type(exc).__name__}); "
-                    "inspect the target before retrying."
-                }
-            ),
-            file=sys.stderr,
+        message = (
+            f"Variable creation stopped ({type(exc).__name__}); inspect the target before retrying."
         )
-        return 1
-    print(json.dumps({"status": "created"}))
-    return 0
+    else:
+        print(json.dumps({"status": "created"}))
+        return 0
+    print(json.dumps({"error": message}), file=sys.stderr)
+    return 1

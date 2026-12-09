@@ -1,14 +1,16 @@
 # qlix
 
-A standalone CLI and Python library for the Qlik Sense Engine API (QIX), plus a declarative YAML DSL for frontend apps. It needs no Project Atom checkout, Dotfiles install, or organization-specific endpoint.
+Edit Qlik Sense load scripts and sheets in Git. Check what you can offline, review what will change, and apply only the approved plan. You can also use qlix to inspect apps without writing to them.
 
-- **Read** apps, sheets, fields, master items, variables, script hashes, and app structure snapshots.
-- **Compare and apply** load scripts and frontend specs against reviewed, hash-bound plans.
-- **Connect** through browser SSO behind a proxy, or headless with a client certificate.
+**Try the example from this checkout. No Qlik sign-in required.**
 
-Start with the [CLI quick reference](CLI.md) for command examples, JSON output, and exit codes. The [backlog](BACKLOG.md) tracks the Qlikfile and data-catalog work. This README describes the source checkout; check `qlix --version` when using an installed release.
+```sh
+uv run --locked qlix app check examples/Qlikfile.toml
+```
 
-For agent-assisted work, `qlix skill` prints the `SKILL.md` bundled with that installation. It runs offline and does not register anything in your agent harness.
+Expect three passed checks and three `not_verified`. The sheet YAML compiles, and qlix can read the script and report its inputs and outputs. No Qlik Engine checked script syntax, ran a reload, or rendered the sheet. See the [one-app pilot](examples/BI-AS-CODE.md) for those next steps.
+
+Already connected? The [CLI reference](CLI.md) shows how to find and inspect apps. For agents, `qlix skill` prints the guide for the installed version.
 
 ## Install
 
@@ -67,18 +69,23 @@ published release and do not consume whatever happens to be in `dist/`.
 
 ## Start a local project
 
-With a build that includes `qlix init` installed:
+`qlix init` requires qlix 0.8.0 or later. If `qlix --version` reports an
+older release, run these commands from the source checkout instead:
 
 ```sh
-qlix init sales-demo
-cd sales-demo
-qlix app check
+uv run --locked qlix init sales-demo
+uv run --locked qlix app check sales-demo/Qlikfile.toml
 ```
 
+With qlix 0.8.0 or later installed, run `qlix init sales-demo` and then
+`qlix app check sales-demo/Qlikfile.toml` from the same directory.
+
 This creates a `Qlikfile.toml`, a load script with inline sample data, and a
-sheet with one KPI. The check verifies the local files, not a live reload or
-render. No sign-in or policy is needed, and no Qlik app or Git repo is created.
-See [`qlix init` in the CLI reference](CLI.md#start-a-local-project).
+sheet with one KPI. Expect exit code `0` and **3 passed, 0 failed, 3 not
+verified** (`status: not_verified`). The local files passed their offline checks;
+no Engine syntax check, reload, or render ran. No sign-in or policy is needed,
+and no Qlik app or Git repo is created. See
+[`qlix init` in the CLI reference](CLI.md#start-a-local-project).
 
 ## Connect through the proxy with browser SSO
 
@@ -250,13 +257,38 @@ built-in `default`; `qlix setup --clear` removes a saved default.
 
 ### 0. Lint a script offline
 
+Start with a local script. No Qlik connection or function catalogue is required:
+
+```sh
+qlix script lint candidate.qvs
+```
+
+Without a function catalogue, lint skips catalogue-based function name and
+argument-count checks. It can still flag `Num#`, `Date#`, `Timestamp#`, or
+`Time#` applied to a field that readable QVD metadata already types as numeric
+or date. Use `--qvd-source 'lib://LIB/file.qvd=./file.qvd'` to bind a literal
+library source to a local QVD, or bind it to a `qlix qvd schema` snapshot.
+`status: ok` does not mean every source was verified: check `notes` for
+unverified QVD sources, or use `--require-qvd-evidence` to make missing
+evidence fail the check. Lint is static analysis, not an Engine syntax check
+or a reload.
+
+To add function name and argument-count checks, use an existing catalogue or
+capture one with a ready Qlik connection. Only the capture step needs Qlik:
+
 ```sh
 qlix ref sync --connection work -o qlix-functions.json   # once per Engine build
 qlix ref fn 'Num#'                                       # signature, offline
 qlix script lint candidate.qvs --ref qlix-functions.json
 ```
 
-`ref sync` records the Engine's own `EngineVersion` and `GetFunctions` answer and opens no app; the file is deterministic and safe to commit. `script lint` warns about a function the catalogue does not list (suggesting the nearest name), errors on an argument count outside the signature, and errors when `Num#`/`Date#`/`Timestamp#`/`Time#` is applied to a field that a readable QVD header already types as numeric or date. Field types come only from QVD headers it can read; Use `--qvd-source 'lib://LIB/file.qvd=./file.qvd'` to bind a literal library source to a local header; unbound library and dynamic sources remain unverified. This is text analysis, not a QVS parser, and it does not replace `script check` or a reload. `qlix mcp` exposes function lookup and offline lint, without the CLI's explicit QVD bindings, plus `script_check` and `qvd_schema`, to an MCP client over stdio; all four tools are read-only. `script_check` sends a script to an Engine only when the server was started with both `--connection NAME` and `--script-root DIR` and the file resolves inside that operator-selected root; read-only there means no save or reload, not that nothing is disclosed.
+`ref sync` records the Engine's `EngineVersion` and `GetFunctions` answer
+without opening an app. With the reference, lint warns about unrecognized
+function names and checks argument counts for unambiguous signatures. See the
+[CLI reference](CLI.md#check-a-load-script-against-the-installed-engine) for
+catalogue and QVD evidence options.
+
+`qlix mcp` exposes function lookup and offline lint, without the CLI's explicit QVD bindings, plus `script_check` and `qvd_schema`, to an MCP client over stdio; all four tools are read-only. `script_check` sends a script to an Engine only when the server was started with both `--connection NAME` and `--script-root DIR` and the file resolves inside that operator-selected root; read-only there means no save or reload, not that nothing is disclosed.
 
 ### 1. Report static dependencies offline
 
@@ -480,7 +512,7 @@ The JSON report separates three buckets. Read them instead of inferring from the
 - **failed** — a definite problem: tracked versus stored script drift, a missing bookmark, an expression syntax error or dangerous field reference, or an offline file/structure failure.
 - **not_verified** — coverage that cannot be established read-only. Missing fields, variables, and bad-field expression findings land here under any script digest, because a matching stored script does not prove the last reload used it, and a differing script means a reload is pending. Script syntax, reload, and rendering also stay here.
 
-Exit codes are locked for target-aware commands: `0` no definite failure or no-op, `2` check failure or drift, `1` runtime, policy, or usage error. `0` with `status: not_verified` means nothing failed but a reload or review is still required; a report is only `passed` when every bucket is empty. Out-of-scope access is therefore a `1`, never a `2`, and a usage error in `qlix app` exits `1` instead of argparse's default `2`. Legacy `script check`, `dsl validate-fields`, and `dsl validate-expressions` keep their current exit behaviour until they migrate to this contract.
+Exit codes are locked for target-aware commands: `0` no definite failure or no-op, `2` check failure or drift, `1` runtime, policy, or usage error. `0` with `status: not_verified` means nothing failed but some checks did not run or could not verify the result; `status: passed` requires both the `failed` and `not_verified` lists to be empty. Out-of-scope access is therefore a `1`, never a `2`, and a usage error in `qlix app` exits `1` instead of argparse's default `2`. Legacy `script check`, `dsl validate-fields`, and `dsl validate-expressions` keep their current exit behaviour until they migrate to this contract.
 
 ### Plan and save a load script over PEM
 

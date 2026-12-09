@@ -24,7 +24,7 @@ SUPPORTED_MANIFEST_VERSION = 1
 TARGET_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _CONNECTION_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 
-_MANIFEST_KEYS = frozenset({"version", "targets"})
+_MANIFEST_KEYS = frozenset({"version", "targets", "lint_evidence"})
 _TARGET_KEYS = frozenset({"connection", "script", "sheets", "app"})
 _SCRIPT_SUFFIXES = (".qvs",)
 _SHEET_SUFFIXES = (".yaml", ".yml")
@@ -52,6 +52,7 @@ class Manifest:
     path: Path
     version: int
     targets: dict[str, ManifestTarget]
+    lint_evidence: Path | None = None
 
 
 def canonical_uuid(value: object, label: str) -> str:
@@ -104,6 +105,11 @@ def load_manifest(path: Path) -> Manifest:
         raise ManifestError("Qlikfile requires a non-empty [targets] table.")
 
     base = manifest_path.resolve().parent
+    lint_evidence = (
+        _referenced_file(base, data["lint_evidence"], "lint_evidence", (".toml",))
+        if "lint_evidence" in data
+        else None
+    )
     targets: dict[str, ManifestTarget] = {}
     for name, raw in raw_targets.items():
         if not isinstance(name, str) or TARGET_NAME_RE.fullmatch(name) is None:
@@ -116,11 +122,11 @@ def load_manifest(path: Path) -> Manifest:
                 f"Target {name!r} has unsupported keys: " + ", ".join(sorted(unknown))
             )
         connection = _connection(raw.get("connection"), name)
-        script = _target_path(
-            base, raw.get("script"), key="script", suffixes=_SCRIPT_SUFFIXES, target=name
+        script = _referenced_file(
+            base, raw.get("script"), f"Target {name!r} script", _SCRIPT_SUFFIXES
         )
-        sheets = _target_path(
-            base, raw.get("sheets"), key="sheets", suffixes=_SHEET_SUFFIXES, target=name
+        sheets = _referenced_file(
+            base, raw.get("sheets"), f"Target {name!r} sheets", _SHEET_SUFFIXES
         )
         app = raw.get("app")
         if app is not None:
@@ -128,7 +134,9 @@ def load_manifest(path: Path) -> Manifest:
         targets[name] = ManifestTarget(
             name=name, connection=connection, script=script, sheets=sheets, app=app
         )
-    return Manifest(path=manifest_path, version=version, targets=targets)
+    return Manifest(
+        path=manifest_path, version=version, targets=targets, lint_evidence=lint_evidence
+    )
 
 
 def _connection(value: object, target: str) -> str:
@@ -139,27 +147,23 @@ def _connection(value: object, target: str) -> str:
     return value
 
 
-def _target_path(
-    base: Path,
-    value: object,
-    *,
-    key: str,
-    suffixes: tuple[str, ...],
-    target: str,
-) -> Path:
+def _referenced_file(base: Path, value: object, label: str, suffixes: tuple[str, ...]) -> Path:
     if not isinstance(value, str) or not value.strip():
-        raise ManifestError(f"Target {target!r} requires a non-empty string for {key}.")
-    if value != value.strip():
-        raise ManifestError(f"Target {target!r} {key} must not have surrounding whitespace.")
+        raise ManifestError(f"{label} requires a non-empty path string.")
+    if value != value.strip() or "\x00" in value:
+        raise ManifestError(f"{label} is not a valid path.")
     relative = Path(value)
     if relative.is_absolute():
-        raise ManifestError(f"Target {target!r} {key} must be relative to the Qlikfile.")
-    resolved = (base / relative).resolve()
+        raise ManifestError(f"{label} must be relative to the Qlikfile.")
+    try:
+        resolved = (base / relative).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ManifestError(f"{label} cannot be resolved.") from exc
     if not resolved.is_relative_to(base):
-        raise ManifestError(f"Target {target!r} {key} must stay inside the Qlikfile directory.")
+        raise ManifestError(f"{label} must stay inside the Qlikfile directory.")
     if resolved.suffix.lower() not in suffixes:
         expected = " or ".join(suffixes)
-        raise ManifestError(f"Target {target!r} {key} must be a {expected} file.")
+        raise ManifestError(f"{label} must be a {expected} file.")
     if not resolved.is_file():
-        raise ManifestError(f"Target {target!r} {key} is missing: {value}.")
+        raise ManifestError(f"{label} is missing: {value}.")
     return resolved

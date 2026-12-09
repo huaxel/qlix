@@ -221,6 +221,20 @@ text. During `app apply --phase frontend`, progress distinguishes planned entiti
 from individual writes that passed readback; a sheet can require more than one
 write. Reopen verification is reported separately. A finished reload poll is not proof of success: save and verification follow. A script deployment
 must keep the same run directory through save, reload, and frontend review.
+If the endpoint is busy, `app apply` leaves the previous phase intact; retry in
+the same run directory once the endpoint is free. If a phase has **started** but
+not verified, inspect its journal instead of replaying it. For a direct frontend
+apply, `reopen-unverified` in `journal.json` means same-session readback passed,
+not that the reopened app matched. Check `saved` to see whether a save was
+acknowledged. Legacy `dsl apply` verifies in the writing session only.
+
+For all four writers (script, reload, frontend, and variable creation), only
+`DoSave`'s empty result (`{}`) acknowledges a save. If the reply is lost or
+unrecognized, the app may already have been saved. Inspect it before retrying.
+
+A suspected session-limit refusal also starts a five-minute local cooldown for
+new PEM sessions to the same Engine endpoint, including reads.
+
 The explanation does not inspect that directory or approve a write; a clean
 plan does not prove which script produced the loaded model or that the browser
 rendered the result.
@@ -443,10 +457,12 @@ Qlikfile itself cannot grant permission. The payload must identify that same app
 
 Supply 1–64 unique names. Definitions are passed as text, not evaluated or
 printed by the CLI. This command never updates an existing variable or reloads
-the app. It checks all names before creation and saves only after verifying all
-requested definitions. If a call fails after creation starts, the operation is
-not a transaction: inspect the app before retrying and coordinate with other
-writers.
+the app. It takes the same local endpoint lease as direct script, reload, and
+frontend writes, before opening the app. A busy refusal creates nothing; retry
+once the other writer finishes. Once admitted, it checks all names before
+creation and saves only after verifying all requested definitions. A failure
+after creation starts is not a rollback: inspect the app before retrying.
+Writers on other hosts or outside qlix do not share the lease.
 
 ## Catch malformed sheet formulas before planning
 
@@ -643,7 +659,9 @@ sources are reported separately and do not fail it. A lint error blocks any
 requested `--target` live preflight before qlix resolves credentials. This
 option does not run Engine script syntax validation or prove a reload.
 
-For repeatable CI runs, put the inputs in a separate `lint-evidence.toml`:
+For repeatable CI runs, add `lint_evidence = "lint-evidence.toml"` at the
+top level of `Qlikfile.toml`, before its target tables. Put the inputs in that
+file:
 
 ```toml
 version = 1
@@ -657,10 +675,13 @@ vRoot = "lib://Finance Data/archive/"
 ```
 
 ```sh
-qlix app check Qlikfile.toml --lint-scripts --lint-config lint-evidence.toml --require-qvd-evidence
+qlix app check Qlikfile.toml
 ```
 
-This file accepts only catalogue and schema JSON paths relative to its own
+The manifest entry enables script lint and makes missing QVD evidence or
+unchecked includes fail the check. It cannot be overridden by CLI evidence
+flags. The evidence file must be inside the Qlikfile directory and accepts
+only catalogue and schema JSON paths relative to its own
 directory; absolute paths and symlinks that escape it are refused. It does not
 accept QVD data files, endpoints, credentials or grants. Target names must
 exist in the Qlikfile; a selected live target loads only its own QVD schemas.
@@ -672,8 +693,8 @@ and `qvdInputs` with a line, evidence kind and SHA-256 for each metadata input.
 For a schema snapshot, the digest covers the exact JSON bytes; for a local QVD,
 it covers just the XML prefix before the NUL terminator, never the records.
 
-To fail CI instead of merely noting missing header evidence, add
-`--require-qvd-evidence` alongside `--lint-scripts`. For standalone `script
+For an ad hoc check without a manifest entry, pass `--lint-scripts` and add
+`--require-qvd-evidence` to make missing evidence fail. For standalone `script
 lint`, the same option implies `--follow-includes` and is incompatible with
 `--warn-only`. Missing, unreadable or unresolved metadata for recognized
 `FROM ... (qvd)` clauses is reported as `qvd_evidence_missing` and exits **2**.

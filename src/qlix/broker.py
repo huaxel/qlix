@@ -682,6 +682,8 @@ async def serve(
     transient_reload_anchor: UUID | None = None,
     transient_reload_sha256: str | None = None,
 ) -> None:
+    from qlix.engine.client import QlikSessionLimitError
+
     _validate_transient_grant(transient_reload_anchor, transient_reload_sha256)
     backend, browser, target = _parse_backend(backend, browser, target)
     idle_timeout = _parse_idle_timeout(float(idle_timeout_text))
@@ -1047,7 +1049,7 @@ async def serve(
                     raise ValueError("operation cancelled during broker shutdown") from None
                 raise
             except Exception as exc:
-                if type(exc).__name__ == "QlikSessionLimitError" and not stop.is_set():
+                if isinstance(exc, QlikSessionLimitError) and not stop.is_set():
                     state["state"] = "session-limit"  # no automatic retry
                     note_session_limit(url)
                     if backend == "terminal-browser":

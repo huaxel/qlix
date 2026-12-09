@@ -1,14 +1,17 @@
 import asyncio
 import hashlib
 import json
+import os
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 
+from qlix import broker
 from qlix import variable_create as vc
 from qlix.cli import main
+from qlix.engine import certificate
 from qlix.policy import POLICY_FILE_ENV
 
 
@@ -58,7 +61,17 @@ def test_create_only_and_verified_before_save(case, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "case", ["approved", "changed", "read_only", "wrong_app", "multiple_apps", "invalid_digest"]
+    "case",
+    [
+        "approved",
+        "busy",
+        "save_lost",
+        "changed",
+        "read_only",
+        "wrong_app",
+        "multiple_apps",
+        "invalid_digest",
+    ],
 )
 def test_cli_requires_exact_payload_and_one_direct_app(case, tmp_path, monkeypatch, capsys):
     root = tmp_path / "checkout"
@@ -101,34 +114,76 @@ def test_cli_requires_exact_payload_and_one_direct_app(case, tmp_path, monkeypat
     )
     policy.chmod(0o600)
     monkeypatch.setenv(POLICY_FILE_ENV, str(policy))
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.chdir(root)
+    endpoint = "wss://engine.invalid:4747"
     session = AsyncMock()
-    create = AsyncMock()
+    doc = session.open_doc.return_value
+    doc.handle = 7
+    doc.variable_exists.return_value = False
+    rows = []
     opened = []
 
+    async def rpc(handle, method, params):
+        assert handle == doc.handle
+        if method == "GetVariables":
+            return {"qList": rows.copy()}
+        assert method == "CreateVariableEx"
+        (props,) = params
+        rows.append({"qName": props["qName"], "qDefinition": props["qDefinition"]})
+        return {"qReturn": {"qHandle": 8}}
+
+    session.rpc.side_effect = rpc
+    if case == "save_lost":
+        doc.do_save.side_effect = OSError("private diagnostic")
+
     @asynccontextmanager
-    async def direct(target, operation):
-        opened.append((str(target.app_id), operation, target.variable_create_sha256))
+    async def direct(base, directory, *, app, **kwargs):
+        assert (base, directory, str(app)) == (endpoint, certs, app_id)
+        opened.append(base)
         yield session
 
-    monkeypatch.setattr(vc, "open_direct_session", direct)
-    monkeypatch.setattr(vc, "create", create)
-    code = main(["app", "create-variables", "--target", "smoke", "--payload", str(payload)])
+    monkeypatch.setattr(certificate, "certificate_session", direct)
+    args = ["app", "create-variables", "--target", "smoke", "--payload", str(payload)]
+    if case == "busy":
+        lease = broker.lock_endpoint(endpoint)  # Simulate a deployment holding its writer lease.
+        try:
+            code = main(args)
+        finally:
+            os.close(lease)
+        captured = capsys.readouterr()
+        assert code == 1 and not captured.out
+        assert "busy" in json.loads(captured.err)["error"].lower()
+        assert "private" not in captured.err
+        assert not opened and not rows
+        session.open_doc.assert_not_awaited()
+        session.rpc.assert_not_awaited()
+        doc.do_save.assert_not_awaited()
+
+    code = main(args)  # A busy pre-admission refusal has consumed nothing.
     result = capsys.readouterr()
     assert "private" not in result.out + result.err
-    if case == "approved":
-        assert code == 0, result.err
-        assert json.loads(result.out) == {"status": "created"}
-        assert not result.err
-        assert opened == [(app_id, vc.VARIABLE_CREATE, digest)]
+    if case in {"approved", "busy", "save_lost"}:
+        assert opened == [endpoint]
         session.open_doc.assert_awaited_once_with(app_id)
-        create.assert_awaited_once_with(
-            session, session.open_doc.return_value, {"vLanguage": "private"}
-        )
+        assert [c.args[1] for c in session.rpc.await_args_list] == [
+            "GetVariables",
+            "CreateVariableEx",
+            "GetVariables",
+        ]
+        assert rows == [{"qName": "vLanguage", "qDefinition": "private"}]
+        doc.do_save.assert_awaited_once()
+        if case == "save_lost":
+            assert code == 1 and not result.out
+            assert "inspect" in json.loads(result.err)["error"]
+        else:
+            assert code == 0 and not result.err
+            assert json.loads(result.out) == {"status": "created"}
+        os.close(broker.lock_endpoint(endpoint))  # Released even on a lost save reply.
     else:
         assert code == 1
         assert "error" in json.loads(result.err)
         assert not result.out
-        assert not opened
+        assert not opened and not rows
         session.open_doc.assert_not_awaited()
-        create.assert_not_awaited()
+        doc.do_save.assert_not_awaited()

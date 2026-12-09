@@ -12,13 +12,12 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from . import broker
 from .artifacts import durable_json
 from .dsl.compiler import compile_spec_to_dict
 from .dsl.field_audit import collect_fields
 from .dsl.planner import load_plan_json
 from .dsl.spec import parse_spec
-from .engine.client import Document, EngineSession, QlikSessionLimitError
+from .engine.client import Document, EngineSession
 from .engine.load_script import get_script, save_script
 from .engine.reload import ReloadRejectedError, ReloadUncertainError, reload_open_document
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_ERROR, EXIT_OK
@@ -28,7 +27,7 @@ from .policy import (
     ResolvedTarget,
     TargetRequest,
     direct_endpoint,
-    open_direct_session,
+    direct_sessions,
     resolve_target,
 )
 from .progress import Progress
@@ -92,8 +91,8 @@ async def _execute(
     expected_before: str | None = None,
     first_reload_claim: Path | None = None,
     progress: Callable[[str], None] = lambda _: None,
+    on_leased: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    target.require_operation(RELOAD)
     endpoint = direct_endpoint(target)
     app = str(target.app_id)
     binding = {"endpoint": endpoint, "appId": app}
@@ -110,9 +109,8 @@ async def _execute(
         state = "finished; checking result" if finished else "running"
         progress(f"Engine reload: {state} (reported errors: {errors})")
 
-    lease = broker.lock_endpoint(endpoint)
-    try:
-        async with open_direct_session(target, RELOAD) as session:
+    with direct_sessions(target, RELOAD, on_acquired=on_leased) as connect:
+        async with connect() as session:
             document = await session.open_doc(app)
             if first_reload_claim is not None:
                 if expected_before is not None:
@@ -143,7 +141,7 @@ async def _execute(
             await save_script(session, document.handle)
             checkpoint("save_acknowledged")
         progress("Reopening the saved app for verification")
-        async with open_direct_session(target, RELOAD) as session:
+        async with connect() as session:
             document = await session.open_doc(app)
             await _check_script(session, document, expected)
             if await _reload_time(document) != after:
@@ -151,11 +149,6 @@ async def _execute(
             await _check_fields(document, fields)
         record["lastReloadTime"] = after
         checkpoint("verified")
-    except QlikSessionLimitError:
-        broker.note_session_limit(endpoint)
-        raise
-    finally:
-        os.close(lease)
     return {
         **record,
         "status": "verified",

@@ -6,6 +6,7 @@ from qlix.dsl.compiler import _blank_reference_mirrors, compile_spec, reference_
 from qlix.dsl.planner import (
     PlanningError,
     _target_index,
+    matches_declared,
     matches_declared_preserving_atomic_lists,
     ownership_baseline,
     plan_frontend,
@@ -1022,6 +1023,17 @@ def test_scaffold_matching_requires_exact_properties_inside_atomic_lists():
     )
 
 
+def test_counted_dimension_omission_is_not_a_general_dictionary_default():
+    wanted = {"qOtherMode": "OTHER_COUNTED", "qSuppressOther": False}
+    seen = {"qOtherMode": "OTHER_COUNTED"}
+    assert not matches_declared({"unrelated": wanted}, {"unrelated": seen})
+    expected = [{"qOtherTotalSpec": wanted}]
+    actual = [{"qOtherTotalSpec": seen}]
+    assert matches_declared_preserving_atomic_lists(expected, actual)
+    actual[0]["qOtherTotalSpec"]["undeclared"] = "keep out of ownership"
+    assert not matches_declared_preserving_atomic_lists(expected, actual)
+
+
 @pytest.mark.parametrize("object_type", ["filter", "bar"])
 def test_renderer_version_requires_trimmed_values_for_all_types(object_type):
     object_spec = {"type": object_type, "renderer_version": " 0.19.2 "}
@@ -1609,6 +1621,20 @@ def test_top_n_others_label_is_omitted_unless_declared():
     assert "qOtherLabel" not in dimension()
     source["sheets"]["main"]["objects"]["t"]["others_label"] = "Other"
     assert dimension()["qOtherLabel"] == {"qv": "Other"}
+
+    table = source["sheets"]["main"]["objects"]["t"]
+    del table["others_label"]
+    expression = "If('$(v.Lang)'='NL','Overige','Autres')"
+    for value in (expression, f"={expression}"):
+        table["others_label_expression"] = value
+        assert dimension()["qOtherLabel"] == {"qv": f"={expression}"}
+        assert dimension()["qDef"]["othersLabel"] == {
+            "qStringExpression": {"qExpr": f"={expression}"}
+        }
+
+    table["type"] = "straight_table"
+    assert dimension()["qOtherLabel"] == {"qv": f"={expression}"}
+    assert "othersLabel" not in dimension()["qDef"]
 
 
 def test_engine_bounds_are_not_copied_after_cell_moves():
