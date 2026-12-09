@@ -600,6 +600,20 @@ def _parser() -> argparse.ArgumentParser:
     app_adopt.add_argument("manifest", nargs="?", type=Path, default=Path("Qlikfile.toml"))
     app_adopt.add_argument("--target", required=True)
     app_adopt.add_argument("--output", type=Path, required=True, help="new ownership baseline file")
+    app_create_variables = app_ops.add_parser(
+        "create-variables",
+        help="create missing app variables from a policy-pinned JSON payload (direct PEM)",
+        description=(
+            "Create document variables only on one direct policy-bound app, from the exact "
+            "JSON bytes authorized by the policy. Refuses existing names and verifies "
+            "definitions before saving. Does not update variables or reload the app."
+        ),
+    )
+    app_create_variables.add_argument(
+        "manifest", nargs="?", type=Path, default=Path("Qlikfile.toml")
+    )
+    app_create_variables.add_argument("--target", required=True)
+    app_create_variables.add_argument("--payload", type=Path, required=True)
     app_plan = app_ops.add_parser(
         "plan", help="make a read-only PEM plan for QVS and sheets; --explain shows next steps"
     )
@@ -1424,6 +1438,10 @@ def main(argv: list[str] | None = None) -> int:
             report, code = run_app_adopt(args)
             print(json.dumps(report, indent=2))
             return code
+        if args.op == "app" and args.app_op == "create-variables":
+            from .variable_create import run_command
+
+            return run_command(args.manifest, args.target, args.payload)
         if args.op == "app" and args.app_op == "plan":
             from .app_plan import run as run_app_plan
 
