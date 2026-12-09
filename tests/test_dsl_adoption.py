@@ -1610,6 +1610,13 @@ def test_top_n_others_label_is_omitted_unless_declared():
     source["sheets"]["main"]["objects"]["t"]["others_label"] = "Other"
     assert dimension()["qOtherLabel"] == {"qv": "Other"}
 
+    table = source["sheets"]["main"]["objects"]["t"]
+    del table["others_label"]
+    expression = "If('$(v.Lang)'='NL','Overige','Autres')"
+    for value in (expression, f"={expression}"):
+        table["others_label_expression"] = value
+        assert dimension()["qOtherLabel"] == {"qv": f"={expression}"}
+
 
 def test_engine_bounds_are_not_copied_after_cell_moves():
     from qlix.dsl.planner import adopt_engine_bounds
