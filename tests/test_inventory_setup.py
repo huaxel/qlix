@@ -749,3 +749,47 @@ def test_setup_reports_an_invalid_cdp_override(config, monkeypatch, capsys):
     assert main(["setup", "https://example.invalid/azure/hub/"]) == 1
     assert "loopback" in json.loads(capsys.readouterr().err)["error"]
     assert not (config / "inventory.json").exists()
+
+
+def test_setup_reports_a_lone_failed_broker_instead_of_ambiguity(config, monkeypatch, capsys):
+    (config / "config.toml").unlink()
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [
+            {
+                "url": "https://example.invalid/azure",
+                "state": "sign-in-failed",
+                "name": "default",
+                "reason": "CdpUnavailableError: Install qlix[direct] (websockets).",
+            }
+        ],
+    )
+    monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("opened browser"))
+    assert main(["setup", "https://example.invalid/azure/hub/"]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "No ready qlix connection" in error
+    assert "https://example.invalid/azure" in error
+    assert "'default' is sign-in-failed" in error
+    assert "Install qlix[direct]" in error
+    assert "qlix disconnect default" in error
+    assert not (config / "inventory.json").exists()
+
+
+def test_setup_names_the_brokers_that_make_reuse_ambiguous(config, monkeypatch, capsys):
+    (config / "config.toml").unlink()
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [
+            {"url": "https://example.invalid/azure", "state": "ready", "name": "office"},
+            {"url": "https://example.invalid/azure", "state": "signing-in", "name": "home"},
+        ],
+    )
+    monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("opened browser"))
+    assert main(["setup", "https://example.invalid/azure/hub/"]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "Several qlix connections serve https://example.invalid/azure" in error
+    assert "'home'" in error and "'office'" in error
+    assert "qlix disconnect" not in error
+    assert not (config / "inventory.json").exists()

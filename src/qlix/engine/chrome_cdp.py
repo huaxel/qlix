@@ -32,6 +32,9 @@ class CdpUnavailableError(CdpPageError):
     """No local Chrome remote-debugging endpoint is reachable."""
 
 
+OPEN_TIMEOUT_SECONDS = 15
+
+
 class CdpPageUnavailableError(CdpPageError):
     """The attached Chrome connection is gone."""
 
@@ -241,15 +244,26 @@ class CdpPage:
         try:
             self._socket = await LocalConnect(
                 self.cdp_url,
-                open_timeout=15,
+                open_timeout=OPEN_TIMEOUT_SECONDS,
                 close_timeout=3,
                 max_size=32 * 1024 * 1024,
                 proxy=None,
             )
-        except (InvalidHandshake, OSError, TimeoutError) as exc:
+        except TimeoutError as exc:
+            # A listening port that never completes the handshake is a slow start or a
+            # pending in-browser approval, not a disabled toggle.
             raise CdpUnavailableError(
-                "Could not connect to Chrome remote debugging; allow the prompt in Chrome "
-                "or check chrome://inspect/#remote-debugging."
+                f"Chrome accepted the connection but did not finish the DevTools handshake "
+                f"within {OPEN_TIMEOUT_SECONDS} s. Chrome is often slow to allow the first "
+                "attach after it starts: retry, and keep remote debugging allowed at "
+                "chrome://inspect/#remote-debugging."
+            ) from exc
+        except (InvalidHandshake, OSError) as exc:
+            raise CdpUnavailableError(
+                "Chrome refused the DevTools handshake; its DevToolsActivePort file is "
+                "probably stale after a restart. Turn remote debugging off and on at "
+                "chrome://inspect/#remote-debugging in the browser you want, or set "
+                "QLIX_CHROME_CDP_URL to the ws:// endpoint that browser reports."
             ) from exc
 
         self._reader = asyncio.create_task(self._read_loop())
