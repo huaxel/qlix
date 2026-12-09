@@ -205,6 +205,12 @@ class EngineSession:
                     {'qDocId': 'a-id', 'qDocName': 'alpha'},
                 ]
             }
+        if m == 'EngineVersion' and h == -1:
+            assert not self.opened
+            return {'qVersion': {'qComponentVersion': '12.2.0'}}
+        if m == 'GetFunctions' and h == -1:
+            assert not self.opened
+            return {'qFunctions': [{'qName': 'fAbs', 'qGroup': 'NUM', 'qSignature': 'num fAbs (x)'}]}
         if m == 'CreateSessionApp' and h == -1:
             assert not self.opened
             return {'qReturn': {'qHandle': 7, 'qGenericId': 'SessionApp_fake'}}
@@ -220,7 +226,9 @@ class EngineSession:
             if self.script == 'anchored':
                 assert self.route == '00000000-0000-0000-0000-000000000002'
                 assert self.seeded == ['vParserDefault']
-            return {'qResult': {'qErrors': ['do not print this'] if self.script.startswith('bad') else []}}
+            position = {'qTabIx': 0, 'qLineInTab': 2, 'qColInLine': 4, 'qTextPos': 9,
+                        'qErrLen': 3, 'qErrorString': 'do not print this'}
+            return {'qResult': {'qErrors': [position] if self.script.startswith('bad') else []}}
         if self.opened and os.environ.get('FAKE_SCRIPT_SAVE'):
             assert h == self.handle
             path = Path(os.environ['HOME']) / 'saved-script'
@@ -515,7 +523,9 @@ class Lifecycle(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(failed.returncode, 1)
-                self.assertEqual(json.loads(failed.stdout)["errorCount"], 1)
+                rejected = json.loads(failed.stdout)
+                self.assertEqual(rejected["errorCount"], 1)
+                self.assertEqual(rejected["syntaxLocations"][0]["qLineInTab"], 2)
                 self.assertNotIn("do not print this", failed.stdout + failed.stderr)
                 self._call(
                     env,
@@ -1382,6 +1392,23 @@ class Lifecycle(unittest.TestCase):
                         (root / "release-rpc").touch()
                     self.assertEqual(len(read.result()), 2)
                 self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 1)
+            finally:
+                self._call(env, "disconnect", "work")
+
+    def test_ref_sync_uses_only_global_calls_in_a_transient_socket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = make_env(tmp)
+            output = Path(tmp) / "functions.json"
+            self._call(env, "connect", "work", "--url", "https://example.invalid/proxy", "--wait")
+            try:
+                synced = self._call(env, "ref", "sync", "--connection", "work", "-o", str(output))
+                self.assertEqual(synced["engineVersion"], "12.2.0")
+                self.assertEqual(synced["functionCount"], 1)
+                state = self._call(env, "connections")[0]
+                self.assertEqual(state["engine_socket_opens"], 1)
+                self.assertFalse(state["engine_session_cached"])
+                looked_up = self._call(env, "ref", "fn", "Abs", "--ref", str(output))
+                self.assertEqual(looked_up["suggestions"][0]["name"], "fAbs")
             finally:
                 self._call(env, "disconnect", "work")
 

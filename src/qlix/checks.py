@@ -20,6 +20,32 @@ def _unwrap(value: Any) -> Any:
     return value
 
 
+# Preserve QIX coordinates as reported; qLineInTab is not a file line number.
+_SCRIPT_POSITION_KEYS = ("qTabIx", "qLineInTab", "qColInLine", "qTextPos", "qErrLen")
+_SCRIPT_POSITION_LIMIT = 50
+
+
+def script_syntax_locations(errors: object) -> list[dict[str, int | bool]]:
+    """Project only documented coordinates, never raw diagnostics or script text."""
+    if not isinstance(errors, list):
+        return []
+    locations: list[dict[str, int | bool]] = []
+    for entry in errors[:_SCRIPT_POSITION_LIMIT]:
+        if not isinstance(entry, dict):
+            continue
+        position: dict[str, int | bool] = {}
+        for key in _SCRIPT_POSITION_KEYS:
+            value = entry.get(key)
+            if type(value) is int and 0 <= value <= 2**31 - 1:
+                position[key] = value
+        if not position.keys() & {"qLineInTab", "qTextPos"}:
+            continue
+        if type(entry.get("qSecondaryFailure")) is bool:
+            position["qSecondaryFailure"] = entry["qSecondaryFailure"]
+        locations.append(position)
+    return locations
+
+
 async def check_script(
     session: EngineSession, script: str, *, seed_zero: tuple[str, ...] = ()
 ) -> dict[str, Any]:
@@ -63,9 +89,11 @@ async def check_script(
     if not isinstance(errors, list):
         raise QlikEngineError("CheckScriptSyntax did not return an error list.")
     # Engine diagnostics can embed script text, paths, or credentials.
+    locations = script_syntax_locations(errors)
     return {
         "valid": not errors,
         "errorCount": len(errors),
+        **({"syntaxLocations": locations} if locations else {}),
         "scriptSha256": sha256(script.encode("utf-8")).hexdigest(),
         **({"seededVariableCount": len(seed_zero)} if seed_zero else {}),
     }

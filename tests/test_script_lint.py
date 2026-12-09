@@ -1,0 +1,366 @@
+import json
+
+import pytest
+
+from qlix.cli import main
+from qlix.reference import FunctionEntry, Reference
+from qlix.script_lint import bind_qvd_sources, lint_script
+
+
+def qvd(tmp_path, name="orders.qvd"):
+    fields = [
+        ("Amount", "INTEGER", ["$numeric", "$integer"]),
+        ("OrderDate", "DATE", ["$numeric", "$date"]),
+        ("EventTime", "TIMESTAMP", ["$numeric", "$timestamp"]),
+        ("Customer", "ASCII", ["$text", "$ascii"]),
+    ]
+    body = "".join(
+        "<QvdFieldHeader>"
+        f"<FieldName>{field}</FieldName>"
+        f"<NumberFormat><Type>{number_format}</Type></NumberFormat>"
+        f"<Tags>{''.join(f'<String>{tag}</String>' for tag in tags)}</Tags>"
+        "</QvdFieldHeader>"
+        for field, number_format, tags in fields
+    )
+    path = tmp_path / name
+    path.write_bytes(
+        (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            f"<QvdTableHeader><TableName>Orders</TableName><Fields>{body}</Fields></QvdTableHeader>"
+        ).encode()
+        + b"\r\n\x00"
+        + b"binary"
+    )
+    return path
+
+
+def reference():
+    return Reference(
+        engine_version="12.2.0",
+        synced_at="2026-12-09T00:00:00+00:00",
+        functions=(
+            FunctionEntry(
+                "Num#", "NUMI", "dual Num# (text[, format_code[, decimal_sep[, thousands_sep]]])"
+            ),
+            FunctionEntry("Date#", "NUMI", "dual Date# (text[, format_code])"),
+            FunctionEntry("Timestamp#", "NUMI", "dual Timestamp# (text[, format_code])"),
+            FunctionEntry("fAbs", "NUM", "num fAbs (x)"),
+        ),
+    )
+
+
+SCRIPT = """\
+Orders:
+LOAD
+  Num#(Amount) AS AmountNum,
+  Date#(OrderDate) AS DateText,
+  Num#(Customer) AS CustomerNum,
+  Timestamp#(EventTime) AS EventTs,
+  Num#(RawText) AS RawNum
+FROM [orders.qvd] (qvd);
+"""
+
+
+def codes(report):
+    return [finding["code"] for finding in report["findings"]]
+
+
+def test_flags_interpretation_of_typed_fields(tmp_path):
+    qvd(tmp_path)
+    report = lint_script(SCRIPT, base_dir=tmp_path, reference=reference())
+    assert report["status"] == "errors"
+    assert report["counts"] == {"errors": 3, "warnings": 0}
+    assert [finding["line"] for finding in report["findings"]] == [3, 4, 6]
+    assert codes(report) == ["redundant_type_interpretation"] * 3
+    messages = " ".join(finding["message"] for finding in report["findings"])
+    assert "Amount is already numeric" in messages
+    assert "OrderDate is already date" in messages
+    assert "EventTime is already timestamp" in messages
+
+
+def test_resident_load_inherits_types(tmp_path):
+    qvd(tmp_path)
+    script = """\
+Base:
+LOAD * FROM [orders.qvd] (qvd);
+
+Derived:
+LOAD Num#(Amount) AS A RESIDENT Base;
+"""
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    assert codes(report) == ["redundant_type_interpretation"]
+
+
+def test_unknown_function_is_a_warning_with_a_suggestion(tmp_path):
+    script = """\
+T:
+LOAD Abs(Amount) AS A, QvdCreateTime('orders.qvd') AS Created
+FROM [orders.qvd] (qvd);
+"""
+    qvd(tmp_path)
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    assert report["status"] == "warnings"
+    assert codes(report) == ["unknown_function"]
+    assert "fAbs" in report["findings"][0]["message"]
+
+
+def test_arity_mismatch_is_an_error(tmp_path):
+    script = "T:\nLOAD fAbs(1, 2) AS A FROM [orders.qvd] (qvd);\n"
+    qvd(tmp_path)
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    assert codes(report) == ["arity_mismatch"]
+    assert report["status"] == "errors"
+
+
+def test_sql_body_is_not_linted(tmp_path):
+    script = "T:\nSQL SELECT SUM(Amount) AS Total, COUNT(*) AS N FROM dbo.Orders;\n"
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    assert report["findings"] == []
+
+
+def test_comments_and_strings_are_ignored(tmp_path):
+    qvd(tmp_path)
+    script = """\
+// Num#(Amount) in a comment
+/* Num#(Amount) in a block comment */
+TRACE 'Num#(Amount) in a string';
+"""
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    assert report["findings"] == []
+
+
+def test_missing_reference_runs_type_checks_only(tmp_path):
+    qvd(tmp_path)
+    report = lint_script(SCRIPT, base_dir=tmp_path, reference=None)
+    assert codes(report) == ["redundant_type_interpretation"] * 3
+    assert "reference" not in report
+
+
+def test_unreadable_qvd_is_a_note_not_a_finding(tmp_path):
+    (tmp_path / "orders.qvd").write_bytes(b"not a qvd")
+    report = lint_script(
+        "T:\nLOAD Num#(Amount) AS A FROM [orders.qvd] (qvd);\n",
+        base_dir=tmp_path,
+        reference=reference(),
+    )
+    assert report["findings"] == []
+    assert report["notes"][0]["code"] == "qvd_unreadable"
+
+
+def test_warn_only_downgrades_every_finding(tmp_path):
+    qvd(tmp_path)
+    report = lint_script(SCRIPT, base_dir=tmp_path, reference=reference(), warn_only=True)
+    assert report["status"] == "warnings"
+    assert report["counts"] == {"errors": 0, "warnings": 3}
+
+
+def write_reference(tmp_path):
+    from qlix.reference import build_payload, write_reference
+
+    payload = build_payload(
+        [
+            {"name": "fAbs", "group": "NUM", "signature": "num fAbs (x)"},
+            {
+                "name": "Num#",
+                "group": "NUMI",
+                "signature": "dual Num# (text[, format_code[, decimal_sep[, thousands_sep]]])",
+            },
+        ],
+        engine_version="12.2.0",
+        synced_at="2026-12-09T00:00:00+00:00",
+    )
+    write_reference(tmp_path / "qlix-functions.json", payload)
+
+
+def test_cli_exit_codes_and_default_reference(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    qvd(tmp_path)
+    write_reference(tmp_path)
+    script = tmp_path / "load.qvs"
+    script.write_text(SCRIPT, encoding="utf-8")
+    assert main(["script", "lint", str(script)]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["reference"]["functionCount"] == 2
+    assert main(["script", "lint", str(script), "--warn-only"]) == 0
+    capsys.readouterr()
+
+    warning_only = tmp_path / "warn.qvs"
+    warning_only.write_text(
+        "T:\nLOAD Abs(Amount) AS A FROM [orders.qvd] (qvd);\n", encoding="utf-8"
+    )
+    assert main(["script", "lint", str(warning_only)]) == 0
+    capsys.readouterr()
+    assert main(["script", "lint", str(warning_only), "--strict"]) == 2
+    capsys.readouterr()
+
+
+def test_ref_fn_cli(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_reference(tmp_path)
+    assert main(["ref", "fn", "abs"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["found"] is False
+    assert report["suggestions"][0]["name"] == "fAbs"
+    assert main(["ref", "fn", "Num#"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["found"] is True
+    assert report["signature"].startswith("dual Num#")
+
+
+def test_cli_rejects_missing_reference(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "load.qvs").write_text("T:\nLOAD 1 AS A;\n", encoding="utf-8")
+    assert main(["script", "lint", "load.qvs", "--ref", "missing.json"]) == 1
+    assert "Cannot read function reference" in json.loads(capsys.readouterr().err)["error"]
+
+
+def test_type_does_not_leak_into_unresolved_source(tmp_path):
+    qvd(tmp_path)
+    script = """Base:
+LOAD * FROM [orders.qvd] (qvd);
+Other:
+LOAD Num#(Amount) AS A FROM [lib://Raw/other.qvd] (qvd);
+"""
+    report = lint_script(script, base_dir=tmp_path)
+    assert report["findings"] == []
+
+
+def test_cli_lints_amounts_and_dates_using_an_explicit_library_binding(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("QLIX_FUNCTIONS", raising=False)
+    local = qvd(tmp_path, "local copy.qvd")
+    uri = "lib://Finance Data/archive/orders.qvd"
+    path = tmp_path / "load.qvs"
+    path.write_text(SCRIPT.replace("[orders.qvd]", f"[{uri}]"), encoding="utf-8")
+    args = ["script", "lint", str(path)]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["findings"] == []
+    assert report["notes"] == [{"code": "qvd_source_unverified", "line": 8}]
+
+    assert main([*args, "--qvd-source", f"{uri}={local}"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert codes(report) == ["redundant_type_interpretation"] * 3
+    assert [finding["line"] for finding in report["findings"]] == [3, 4, 6]
+    assert report["notes"] == []
+
+
+def test_binding_is_exact_and_only_used_for_qvd_loads(tmp_path):
+    local = qvd(tmp_path)
+    bound = bind_qvd_sources([f"lib://Finance/orders.qvd={local}"])
+    for from_clause in (
+        "[lib://Other/orders.qvd] (qvd)",
+        "[lib://Finance/$(vFile).qvd] (qvd)",
+        "[lib://Finance/orders.qvd] (txt)",
+    ):
+        report = lint_script(
+            f"LOAD Num#(Amount) FROM {from_clause};",
+            base_dir=tmp_path,
+            qvd_sources=bound,
+        )
+        assert report["findings"] == []
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "orders.qvd",
+        "lib://orders.qvd",
+        "lib://X/../orders.qvd",
+        "lib://X/*.qvd",
+        "lib://X/$(vFile).qvd",
+    ],
+)
+def test_bind_qvd_sources_refuses_nonliteral_uri(uri, tmp_path):
+    local = qvd(tmp_path)
+    with pytest.raises(ValueError, match="requires a literal"):
+        bind_qvd_sources([f"{uri}={local}"])
+
+
+def test_explicit_bindings_reject_duplicates_and_unavailable_headers(tmp_path):
+    uri = "lib://Finance/orders.qvd"
+    local = qvd(tmp_path)
+    binding = f"{uri}={local}"
+    with pytest.raises(ValueError, match="repeats"):
+        bind_qvd_sources([binding, binding])
+    with pytest.raises(ValueError, match="regular file"):
+        bind_qvd_sources([f"{uri}={tmp_path / 'missing.qvd'}"])
+    local.write_bytes(b"not a QVD")
+    with pytest.raises(ValueError, match="terminator"):
+        bind_qvd_sources([binding])
+
+
+def test_type_lint_uses_exact_qlik_field_names(tmp_path):
+    qvd(tmp_path)
+    script = "LOAD Num#(amount), Num#([ Amount ]), Num#(Amount) FROM [orders.qvd] (qvd);"
+    report = lint_script(script, base_dir=tmp_path)
+    assert codes(report) == ["redundant_type_interpretation"]
+    assert report["findings"][0]["column"] == script.index("Num#(Amount)") + 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Base: LOAD Text(Amount) AS Amount FROM [orders.qvd] (qvd);",
+        "Base: LOAD Num(Amount) & ' EUR' AS Amount FROM [orders.qvd] (qvd);",
+        "Base: LOAD * FROM [orders.qvd] (qvd);\nRENAME FIELD Amount TO NewAmount;",
+        "Other: LOAD * FROM [orders.qvd] (qvd);\nBase: LOAD * FROM [orders.qvd] (qvd);",
+        "Base: LOAD * FROM [orders.qvd] (qvd);\nBase: LOAD '12' AS Amount AUTOGENERATE 1;",
+        "QUALIFY *;\nBase: LOAD * FROM [orders.qvd] (qvd);",
+    ],
+)
+def test_resident_does_not_inherit_ambiguous_types(tmp_path, body):
+    qvd(tmp_path)
+    report = lint_script(f"{body}\nLOAD Num#(Amount) RESIDENT Base;", base_dir=tmp_path)
+    assert not report["findings"]
+
+
+def test_preceding_load_does_not_use_bare_qvd_field_types(tmp_path):
+    qvd(tmp_path)
+    report = lint_script(
+        "LOAD Num#(Amount)\nLOAD Text(Amount) AS Amount FROM [orders.qvd] (qvd);",
+        base_dir=tmp_path,
+    )
+    assert not report["findings"]
+
+
+def test_resident_uses_qvd_passthrough_alias_from_noconcatenate(tmp_path):
+    qvd(tmp_path)
+    report = lint_script(
+        "Other: LOAD * FROM [orders.qvd] (qvd);\n"
+        "Base: NoConcatenate LOAD Amount AS [Net Amount] FROM [orders.qvd] (qvd);\n"
+        "LOAD Num#([Net Amount]) RESIDENT Base;",
+        base_dir=tmp_path,
+    )
+    assert codes(report) == ["redundant_type_interpretation"]
+
+
+def test_arity_and_type_are_not_inferred_through_macro_arguments(tmp_path):
+    qvd(tmp_path)
+    catalogue = Reference(
+        engine_version="fixture",
+        synced_at="now",
+        functions=(*reference().functions, FunctionEntry("If", "CND", "dual If (cond, yes, no)")),
+    )
+    script = """SET vArguments = 1, 2, 3;
+SET vOptions = '0.00';
+LOAD If($(vArguments)) AS Choice,
+     Num#(Amount, $(vOptions)) AS AmountNum,
+     Num#(Amount) AS Wrong
+FROM [orders.qvd] (qvd);
+"""
+    report = lint_script(script, base_dir=tmp_path, reference=catalogue)
+    assert codes(report) == ["redundant_type_interpretation"]
+    assert report["findings"][0]["line"] == 5
+
+
+def test_subroutines_are_not_checked_against_builtin_arity(tmp_path):
+    report = lint_script(
+        "SUB fAbs(a, b)\nEND SUB;\nCALL fAbs(1, 2);\nLOAD fAbs(1, 2);",
+        base_dir=tmp_path,
+        reference=reference(),
+    )
+    assert codes(report) == ["arity_mismatch"]
+    assert report["findings"][0]["line"] == 4
