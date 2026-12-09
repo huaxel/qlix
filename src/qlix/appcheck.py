@@ -1,6 +1,6 @@
 """Offline manifest checks and a read-only live preflight for one Qlik target.
 
-``qlix app check`` never writes, reloads, or saves. Offline checks need no
+``qlix app check`` never modifies, reloads, or saves a persistent app. Offline checks need no
 credentials and deliberately do not claim Qlik script syntax, reload, or render
 acceptance. A live preflight resolves through :mod:`qlix.policy`, opens the
 policy's app UUID, compares the tracked QVS digest with the live script, and
@@ -20,6 +20,8 @@ import argparse
 import asyncio
 import json
 import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -27,15 +29,29 @@ from typing import Any
 from .dsl.bookmark_audit import collect_bookmarks
 from .dsl.compiler import compile_spec_to_dict
 from .dsl.expression_audit import collect_expressions, collect_variables
+from .dsl.expression_structure import ExpressionStructureError
 from .dsl.field_audit import collect_fields
 from .dsl.spec import FrontendSpec, QlikSpecError, parse_spec
 from .engine.client import Document, EngineSession, QlikEngineError
 from .engine.load_script import get_script
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_OK
+from .lint_config import LintConfig, load_lint_config
 from .manifest import ManifestError, ManifestTarget, load_manifest
-from .policy import ResolvedTarget, TargetRequest, open_read_only, resolve_target
+from .policy import (
+    READ,
+    SCRIPT_SYNTAX,
+    ResolvedTarget,
+    TargetRequest,
+    broker_script_syntax,
+    open_read_only,
+    resolve_target,
+)
+from .qvd_header import QvdHeader
 from .qvd_lineage import parse_prefixes, summarize_qvds
+from .reference import Reference, load_reference
 from .script_lineage import LineageError, analyze_path
+from .script_lint import attach_lint_scope, bind_qvd_sources, lint_script
+from .script_plan import ScriptSyntaxRejected, check_direct_script_syntax, require_syntax_acceptance
 
 SCHEMA_VERSION = 1
 KIND = "qlix/app-check"
@@ -293,7 +309,12 @@ async def broker_preflight(
 
 
 def _lineage_checks(
-    target: ManifestTarget, buckets: Buckets, prefix: str, root: Path
+    target: ManifestTarget,
+    buckets: Buckets,
+    prefix: str,
+    root: Path,
+    on_include: Callable[[Path, str], None] | None,
+    script_text: str,
 ) -> dict[str, Any] | None:
     """Report the script's literal tables, sources and outputs, offline.
 
@@ -303,7 +324,7 @@ def _lineage_checks(
     routinely supply them from an app-level prefix or a deployment override.
     """
     try:
-        lineage = analyze_path(target.script, root=root)
+        lineage = analyze_path(target.script, root=root, on_include=on_include, source=script_text)
     except LineageError as exc:
         buckets.failed.append(_check(f"{prefix}.script.lineage", _first_line(exc)))
         return None
@@ -334,7 +355,7 @@ def _lineage_checks(
 
 
 def _offline_checks(
-    target: ManifestTarget, root: Path
+    target: ManifestTarget, root: Path, *, on_include: Callable[[Path, str], None] | None = None
 ) -> tuple[Buckets, str | None, str | None, dict[str, Any] | None]:
     """Check tracked files offline; return decoded sources when they are usable."""
     buckets = Buckets()
@@ -363,7 +384,7 @@ def _offline_checks(
                 )
 
     if script_text is not None:
-        lineage = _lineage_checks(target, buckets, prefix, root)
+        lineage = _lineage_checks(target, buckets, prefix, root, on_include, script_text)
 
     sheet_text: str | None = None
     try:
@@ -375,7 +396,10 @@ def _offline_checks(
             spec = parse_spec(sheet_text)
             compile_spec_to_dict(spec)
         except QlikSpecError as exc:
-            buckets.failed.append(_check(f"{prefix}.structure", _first_line(exc)))
+            locations = list(exc.locations) if isinstance(exc, ExpressionStructureError) else None
+            buckets.failed.append(
+                _check(f"{prefix}.structure", _first_line(exc), locations=locations)
+            )
         else:
             buckets.passed.append(
                 _check(
@@ -432,7 +456,139 @@ def _validated_live(
     return summary, buckets["passed"], buckets["failed"], buckets["not_verified"]
 
 
+@dataclass(frozen=True)
+class _ScriptLint:
+    reference: Reference | None
+    sources: dict[str, dict[str, QvdHeader]]
+    prefixes: dict[str, dict[str, str]]
+    require_qvd_evidence: bool
+
+    @classmethod
+    def from_args(
+        cls,
+        args: argparse.Namespace,
+        targets: Mapping[str, ManifestTarget],
+        prefixes: Mapping[tuple[str, str], str],
+        config: LintConfig | None,
+    ) -> _ScriptLint | None:
+        if not args.lint_scripts:
+            if args.lint_ref is not None or args.qvd_source or args.require_qvd_evidence:
+                raise ValueError(
+                    "--lint-ref, --qvd-source and --require-qvd-evidence require --lint-scripts."
+                )
+            return None
+        grouped: dict[str, list[str]] = {}
+        for binding in args.qvd_source:
+            target, separator, source = binding.partition("=")
+            if not separator or target not in targets or (args.target and target != args.target):
+                raise ValueError("--qvd-source requires a selected TARGET=LIB_URI=QVD_OR_SCHEMA.")
+            grouped.setdefault(target, []).append(source)
+        ref_path = args.lint_ref if config is None else config.reference
+        if ref_path is not None and not ref_path.is_file():
+            raise ValueError(f"Lint function reference is not a regular file: {ref_path}")
+        reference = load_reference(ref_path) if ref_path is not None else None
+        if config is not None:
+            grouped = {
+                name: values
+                for name, values in config.sources.items()
+                if not args.target or args.target == name
+            }
+        by_target: dict[str, dict[str, str]] = {}
+        for (target, variable), prefix in prefixes.items():
+            by_target.setdefault(target, {})[variable] = prefix
+        return cls(
+            reference,
+            {target: bind_qvd_sources(values) for target, values in grouped.items()},
+            by_target,
+            args.require_qvd_evidence,
+        )
+
+    def _lint(self, target: ManifestTarget, path: Path, text: str, root: Path) -> dict[str, object]:
+        return lint_script(
+            text,
+            base_dir=path.parent,
+            reference=self.reference,
+            qvd_sources=self.sources.get(target.name),
+            qvd_prefixes=self.prefixes.get(target.name),
+            qvd_root=root,
+            require_qvd_evidence=self.require_qvd_evidence,
+        )
+
+    def check(
+        self,
+        target: ManifestTarget,
+        root: Path,
+        reports: dict[str, Any],
+    ) -> tuple[Buckets, str | None, str | None, dict[str, Any] | None]:
+        includes: list[dict[str, object]] = []
+
+        def visit_include(path: Path, text: str) -> None:
+            includes.append({"file": str(path), **self._lint(target, path, text, root)})
+
+        offline = _offline_checks(target, root, on_include=visit_include)
+        buckets, script_text, _, lineage = offline
+        if script_text is None:
+            return offline  # The associated read failure is already reported.
+        result = {
+            "file": str(target.script),
+            **self._lint(target, target.script, script_text, root),
+        }
+        # Lineage has its own check bucket; count only lint findings here.
+        scope = attach_lint_scope(
+            result,
+            includes,
+            {"includes": (lineage or {}).get("includes", [])},
+            require_qvd_evidence=self.require_qvd_evidence,
+        )
+        reports[target.name] = result
+        check_id = f"targets.{target.name}.script.lint"
+        if scope == "errors":
+            buckets.failed.append(
+                _check(check_id, "offline script lint rejected the candidate; see scriptLint")
+            )
+        elif scope in {"not_verified", "warnings"}:
+            buckets.not_verified.append(
+                _check(
+                    check_id,
+                    "warnings, unverified sources/includes, or no function reference; see scriptLint",
+                )
+            )
+        else:
+            buckets.passed.append(_check(check_id, "no findings in the offline lint checks"))
+        return offline
+
+
+async def _check_candidate_syntax(
+    resolved: ResolvedTarget,
+    script_text: str,
+    buckets: Buckets,
+) -> dict[str, Any]:
+    candidate = script_text.encode("utf-8")
+    check_id = f"targets.{resolved.name}.script.syntax"
+    report: dict[str, Any] = {"scriptSha256": sha256(candidate).hexdigest()}
+    try:
+        if resolved.transport == "sso":
+            verdict = await broker_script_syntax(resolved, script_text)
+            require_syntax_acceptance(candidate, verdict)
+        else:
+            await check_direct_script_syntax(resolved, candidate)
+    except ScriptSyntaxRejected as exc:
+        report.update(status="rejected", errorCount=exc.count)
+        if exc.locations:
+            report["syntaxLocations"] = exc.locations
+        buckets.failed.append(
+            _check(check_id, f"Engine reported {exc.count} script syntax error(s)")
+        )
+    else:
+        report.update(status="accepted", errorCount=0)
+        buckets.passed.append(_check(check_id, "exact script accepted in a temporary Engine app"))
+    buckets.not_verified = [entry for entry in buckets.not_verified if entry["id"] != check_id]
+    return report
+
+
 async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
+    if args.check_script_syntax and args.target is None:
+        raise ValueError("--check-script-syntax requires a policy-bound --target.")
     manifest_path: Path = args.manifest
     report: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
@@ -449,14 +605,33 @@ async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         report.update(buckets.render())
         return report, EXIT_CHECK_FAILED
     report["manifest"]["version"] = manifest.version
+    config = None
+    if args.lint_config is not None:
+        if not args.lint_scripts:
+            raise ValueError("--lint-config requires --lint-scripts.")
+        if args.lint_ref is not None or args.qvd_source or args.qvd_prefix:
+            raise ValueError(
+                "Do not combine --lint-config with --lint-ref, --qvd-source or --qvd-prefix."
+            )
+        config = load_lint_config(args.lint_config, manifest.targets)
+        report["lintConfig"] = {"file": str(config.path), "sha256": config.sha256}
+    prefixes = (
+        config.prefixes if config is not None else parse_prefixes(args.qvd_prefix, manifest.targets)
+    )
+    script_lint = _ScriptLint.from_args(args, manifest.targets, prefixes, config)
+    lint_reports: dict[str, Any] = {}
+    if script_lint is not None:
+        report["scriptLint"] = lint_reports
 
     if args.target is None:
-        prefixes = parse_prefixes(args.qvd_prefix, manifest.targets)
         buckets = Buckets()
         lineages: dict[str, Any] = {}
         for target in manifest.targets.values():
-            target_buckets, _script, _sheets, lineage = _offline_checks(
-                target, manifest_path.parent
+            root = manifest_path.parent
+            target_buckets, _script, _sheets, lineage = (
+                script_lint.check(target, root, lint_reports)
+                if script_lint is not None
+                else _offline_checks(target, root)
             )
             if lineage is not None:
                 lineages[target.name] = lineage
@@ -477,7 +652,12 @@ async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     live_target = manifest.targets.get(args.target)
     if live_target is None:
         raise ValueError(f"Qlikfile {manifest_path} has no target {args.target!r}.")
-    buckets, script_text, sheet_text, lineage = _offline_checks(live_target, manifest_path.parent)
+    root = manifest_path.parent
+    buckets, script_text, sheet_text, lineage = (
+        script_lint.check(live_target, root, lint_reports)
+        if script_lint is not None
+        else _offline_checks(live_target, root)
+    )
     if lineage is not None:
         report["lineage"][live_target.name] = lineage
     if buckets.failed:
@@ -491,6 +671,7 @@ async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             name=live_target.name, connection=live_target.connection, app=live_target.app
         ),
         manifest_path=manifest_path,
+        operation=SCRIPT_SYNTAX if args.check_script_syntax else READ,
     )
     report["policy"] = {"path": str(resolved.policy_path)}
     report["target"] = {
@@ -501,6 +682,17 @@ async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         "capabilities": sorted(resolved.capabilities),
     }
     try:
+        if args.check_script_syntax:
+            report["scriptSyntax"] = await _check_candidate_syntax(resolved, script_text, buckets)
+            if buckets.failed:
+                buckets.not_verified.append(
+                    _check(
+                        f"targets.{resolved.name}.live",
+                        "persistent app preflight skipped after syntax rejection",
+                    )
+                )
+                report.update(buckets.render())
+                return report, EXIT_CHECK_FAILED
         async with open_read_only(resolved) as app:
             result = await app.preflight(sheet_text, tracked_sha256)
     except QlikEngineError as exc:

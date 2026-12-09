@@ -14,6 +14,9 @@ from typing import Any
 
 from . import broker
 from .artifacts import durable_json
+from .checks import check_frontend_spec
+from .dsl.compiler import compile_spec
+from .dsl.expression_structure import ExpressionStructureError
 from .dsl.planner import canonical_json, load_plan_json, plan_frontend
 from .dsl.runtime import (
     PreflightError,
@@ -42,6 +45,12 @@ from .stoppable import run_stoppable
 
 class ReviewError(ValueError):
     """The review or the observed app does not match the requested change."""
+
+
+class _ExpressionsRejected(ReviewError):
+    def __init__(self, report: dict[str, Any]) -> None:
+        super().__init__("Engine rejected frontend expressions or dependencies. No review written.")
+        self.report = report
 
 
 def _binding(target: ResolvedTarget) -> dict[str, str]:
@@ -85,12 +94,25 @@ def build_frontend_review(
 
 
 async def _plan(
-    target: ResolvedTarget, spec: FrontendSpec, digest: str, baseline: dict[str, Any] | None
+    target: ResolvedTarget,
+    spec: FrontendSpec,
+    digest: str,
+    baseline: dict[str, Any] | None,
+    *,
+    check_expressions: bool = False,
 ) -> dict[str, Any]:
+    if check_expressions:
+        compile_spec(spec)  # Reject definite local errors before connecting.
     binding = _binding(target)
     async with open_direct_session(target, READ) as session:
         doc = await session.open_doc(binding["appId"])
         timestamp = await _model_state(session, doc, digest)
+        if check_expressions:
+            report = await check_frontend_spec(doc, spec)
+            if await _model_state(session, doc, digest) != timestamp:
+                raise ReviewError("App reloaded while checking frontend expressions.")
+            if not report["valid"]:
+                raise _ExpressionsRejected(report)
         snapshot, library = inspection_documents(await capture_live(doc), binding["appId"])
         if await _model_state(session, doc, digest) != timestamp:
             raise ReviewError("App reloaded while the frontend snapshot was captured.")
@@ -232,7 +254,9 @@ def run(args: argparse.Namespace) -> int:
             if args.output.exists() or args.output.is_symlink():
                 raise FileExistsError(f"Artifact already exists: {args.output}")
             baseline = load_plan_json(args.baseline) if args.baseline else None
-            review = run_stoppable(_plan(target, spec, digest, baseline))
+            review = run_stoppable(
+                _plan(target, spec, digest, baseline, check_expressions=args.check_expressions)
+            )
             durable_json(args.output, review)
             plan = review["plan"]
             print(
@@ -262,7 +286,10 @@ def run(args: argparse.Namespace) -> int:
         result = run_stoppable(_apply(target, spec, review, directory))
         print(json.dumps({**result, "artifacts": str(directory)}, indent=2))
         return EXIT_OK
-    except (ReviewError, PreflightError) as exc:
+    except _ExpressionsRejected as exc:
+        print(json.dumps({"status": "expressions_rejected", "checks": exc.report}, indent=2))
+        return EXIT_CHECK_FAILED
+    except (ReviewError, PreflightError, ExpressionStructureError) as exc:
         code = EXIT_CHECK_FAILED
         error = exc.public_reason if isinstance(exc, PreflightError) else str(exc)
     except (Exception, KeyboardInterrupt) as exc:

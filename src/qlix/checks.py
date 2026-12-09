@@ -9,8 +9,9 @@ from typing import Any
 from .dsl.bookmark_audit import collect_bookmarks
 from .dsl.expression_audit import collect_expressions, collect_variables
 from .dsl.field_audit import collect_fields
-from .dsl.spec import parse_spec
+from .dsl.spec import FrontendSpec, parse_spec
 from .engine.client import Document, EngineSession, QlikEngineError
+from .engine.load_script import set_script
 
 
 def _unwrap(value: Any) -> Any:
@@ -83,7 +84,7 @@ async def check_script(
         created_handle = variable.get("qHandle") if isinstance(variable, dict) else None
         if type(created_handle) is not int or created_handle <= 0:
             raise QlikEngineError("Could not seed a syntax-only variable.")
-    await session.rpc(handle, "SetScript", [script])
+    await set_script(session, handle, script)
     result = _unwrap(await session.rpc(handle, "CheckScriptSyntax"))
     errors = result.get("qErrors") if isinstance(result, dict) else None
     if not isinstance(errors, list):
@@ -100,8 +101,12 @@ async def check_script(
 
 
 async def check_frontend(doc: Document, spec_text: str) -> dict[str, Any]:
+    """Check a YAML document without returning raw Engine diagnostics."""
+    return await check_frontend_spec(doc, parse_spec(spec_text))
+
+
+async def check_frontend_spec(doc: Document, spec: FrontendSpec) -> dict[str, Any]:
     """Return locations and counts, never expressions, field values, or raw diagnostics."""
-    spec = parse_spec(spec_text)
     issues: list[dict[str, Any]] = []
     for use in collect_expressions(spec):
         result = await doc.check_expression(use.expression)
@@ -143,3 +148,40 @@ async def check_frontend(doc: Document, spec_text: str) -> dict[str, Any]:
             use.location for use in bookmarks if use.bookmark_id in missing_bookmarks
         ],
     }
+
+
+def validate_frontend_check_report(report: object, app_id: str) -> dict[str, Any]:
+    """Require a verdict for the expected app and expose only known findings."""
+    location_keys = (
+        "missingVariableLocations",
+        "missingFieldLocations",
+        "missingBookmarkLocations",
+    )
+    if not isinstance(report, dict) or report.get("appId") != app_id:
+        raise ValueError("Broker returned no expression check for the selected app.")
+    cleaned: dict[str, Any] = {"appId": app_id}
+    for key in location_keys:
+        values = report.get(key)
+        if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
+            raise ValueError("Broker returned an invalid frontend dependency report.")
+        cleaned[key] = values
+    issues = report.get("expressionIssues")
+    if not isinstance(issues, list):
+        raise ValueError("Broker returned an invalid expression report.")
+    expression_issues = []
+    for issue in issues:
+        count_keys = ("badFieldCount", "dangerousFieldCount")
+        if (
+            not isinstance(issue, dict)
+            or not isinstance(issue.get("location"), str)
+            or type(issue.get("syntaxError")) is not bool
+            or any(type(issue.get(key)) is not int or issue[key] < 0 for key in count_keys)
+        ):
+            raise ValueError("Broker returned an invalid expression finding.")
+        expression_issues.append(
+            {key: issue[key] for key in ("location", "syntaxError", *count_keys)}
+        )
+    valid = not (issues or any(cleaned[key] for key in location_keys))
+    if report.get("valid") is not valid:
+        raise ValueError("Broker returned an inconsistent expression verdict.")
+    return {**cleaned, "valid": valid, "expressionIssues": expression_issues}

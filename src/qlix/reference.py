@@ -26,7 +26,7 @@ from .artifacts import durable_bytes
 SCHEMA_VERSION = 1
 KIND = "qlix/function-reference"
 DEFAULT_REFERENCE = "qlix-functions.json"
-_MAX_CAPTURE_BYTES = 8 * 1024 * 1024
+_MAX_CATALOGUE_BYTES = 8 * 1024 * 1024
 
 _NAME = re.compile(r"^[^\s,()]{1,128}$")
 _GROUP = re.compile(r"^[A-Za-z0-9_]{1,64}$")
@@ -64,6 +64,7 @@ class Reference:
     synced_at: str
     functions: tuple[FunctionEntry, ...]
     capture_sha256: str | None = None
+    file_sha256: str | None = None
 
     def find(self, name: str) -> FunctionEntry | None:
         wanted = name.strip().lower()
@@ -133,8 +134,8 @@ def import_engine_capture(path: Path, *, engine_version: str) -> dict[str, Any]:
     if not path.is_file():
         raise ReferenceError("GetFunctions capture must be a local regular file.")
     with path.open("rb") as source:
-        data = source.read(_MAX_CAPTURE_BYTES + 1)
-    if len(data) > _MAX_CAPTURE_BYTES:
+        data = source.read(_MAX_CATALOGUE_BYTES + 1)
+    if len(data) > _MAX_CATALOGUE_BYTES:
         raise ReferenceError("GetFunctions capture exceeds the metadata size limit.")
     try:
         value = decode_plan_json(data.decode("utf-8"), label="GetFunctions capture")
@@ -159,24 +160,35 @@ def dump_payload(payload: Mapping[str, Any]) -> str:
     return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
 
 
-def load_payload(path: Path) -> dict[str, Any]:
+def _load_reference_payload(path: Path) -> tuple[dict[str, Any], str]:
+    from .dsl.planner import PlanningError, decode_plan_json
+
+    if not path.is_file():
+        raise ReferenceError(f"Cannot read function reference {path}: expected a regular file.")
     try:
-        text = path.read_text(encoding="utf-8")
+        with path.open("rb") as source:
+            data = source.read(_MAX_CATALOGUE_BYTES + 1)
     except OSError as exc:
         raise ReferenceError(f"Cannot read function reference {path}: {exc}") from exc
+    if len(data) > _MAX_CATALOGUE_BYTES:
+        raise ReferenceError(f"Function reference {path} exceeds the catalogue size limit.")
     try:
-        value = json.loads(text)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ReferenceError(f"Function reference {path} is not valid JSON.") from exc
+        value = decode_plan_json(data.decode("utf-8"), label="function reference")
+    except (UnicodeDecodeError, PlanningError) as exc:
+        raise ReferenceError(f"Function reference {path} is not strict UTF-8 JSON.") from exc
     if not isinstance(value, dict):
         raise ReferenceError(f"Function reference {path} must be a JSON object.")
-    return value
+    return value, sha256(data).hexdigest()
 
 
 def load_reference(path: Path) -> Reference:
     """Load and validate a reference file without trusting its contents."""
-    value = load_payload(path)
-    if value.get("schemaVersion") != SCHEMA_VERSION or value.get("kind") != KIND:
+    value, digest = _load_reference_payload(path)
+    if (
+        type(value.get("schemaVersion")) is not int
+        or value["schemaVersion"] != SCHEMA_VERSION
+        or value.get("kind") != KIND
+    ):
         raise ReferenceError(f"{path} is not a qlix function reference.")
     raw = value.get("functions")
     if not isinstance(raw, list) or not raw:
@@ -203,7 +215,7 @@ def load_reference(path: Path) -> Reference:
     if not isinstance(synced_at, str) or not synced_at.strip():
         raise ReferenceError(f"Function reference {path} has no sync date.")
     count = value.get("functionCount")
-    if count is not None and count != len(entries):
+    if count is not None and (type(count) is not int or count != len(entries)):
         raise ReferenceError(f"Function reference {path} has an inconsistent function count.")
     capture_sha256 = value.get("captureSha256")
     if capture_sha256 is not None and (
@@ -215,6 +227,7 @@ def load_reference(path: Path) -> Reference:
         synced_at=synced_at,
         functions=tuple(entries),
         capture_sha256=capture_sha256,
+        file_sha256=digest,
     )
 
 

@@ -34,6 +34,9 @@ def verify_review(candidate: bytes, reviewed: dict[str, Any]) -> dict[str, Any]:
     target = reviewed.get("target")
     if not isinstance(target, dict) or not isinstance(target.get("appId"), str):
         raise ValueError("Reviewed script plan has no target app UUID.")
+    syntax_checked = reviewed.get("syntaxChecked")
+    if type(syntax_checked) is not bool:
+        raise ValueError("Reviewed script plan has an invalid syntax marker.")
     computed = plan_script(
         candidate,
         uuid.UUID(target["appId"]),
@@ -42,6 +45,7 @@ def verify_review(candidate: bytes, reviewed: dict[str, Any]) -> dict[str, Any]:
             "endpoint": target.get("endpoint"),
             "sha256": reviewed.get("observedScriptSha256"),
         },
+        syntax_checked=syntax_checked,
     )
     if canonical_json(computed) != canonical_json(reviewed):
         raise ValueError("Reviewed script plan does not match the candidate or its plan hash.")

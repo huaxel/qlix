@@ -1,10 +1,11 @@
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from qlix import script_apply
+from qlix import app_apply, script_apply
 from qlix.cli import main
 from qlix.engine import certificate
 from qlix.engine.client import QlikEngineError
@@ -45,12 +46,25 @@ capabilities = ["read", "script_save"]
     policy.write_text(policy_text)
     monkeypatch.setenv("QLIX_POLICY_FILE", str(policy))
     monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
-    state = SimpleNamespace(script=BEFORE, calls=[], opens=[], lose_save=False)
+    state = SimpleNamespace(
+        script=BEFORE,
+        calls=[],
+        opens=[],
+        lose_save=False,
+        syntax_errors=[],
+        documents=[],
+        staged=None,
+        reject_stage=False,
+    )
 
     class Session:
         async def open_doc(self, app_id):
             assert app_id == APP
-            return SimpleNamespace(handle=7)
+            state.documents.append(app_id)
+            return SimpleNamespace(handle=7, get_app_layout=self.get_app_layout)
+
+        async def get_app_layout(self):
+            return {"qLastReloadTime": "2026-12-09T12:00:00Z"}
 
         async def rpc(self, handle, method, params=None):
             state.calls.append((handle, method))
@@ -59,7 +73,7 @@ capabilities = ["read", "script_save"]
                 return {"qHandle": 9, "qGenericId": "SessionApp_syntax"}
             if method == "CheckScriptSyntax":
                 assert handle == 9
-                return {"qErrors": []}
+                return {"qErrors": state.syntax_errors}
             if method == "GetScript":
                 assert handle == 7
                 return {"qScript": state.script}
@@ -68,6 +82,9 @@ capabilities = ["read", "script_save"]
                     state.script = params[0]
                 else:
                     assert handle == 9
+                    state.staged = params[0]
+                    if state.reject_stage:
+                        return {"unexpected": True}
                 return {}
             assert method == "DoSave" and handle == 7
             if state.lose_save:
@@ -137,8 +154,6 @@ def test_direct_script_policy_and_review_rechecked_before_apply(direct, capsys, 
 
 
 def test_direct_script_lost_save_reply_leaves_journal_without_retry(direct, capsys):
-    from pathlib import Path
-
     state, args, _, _ = direct
     state.lose_save = True
     capsys.readouterr()
@@ -161,3 +176,108 @@ def test_direct_script_refuses_checkout_controlled_tls_roots(direct, capsys):
     assert main(args) == 1
     assert "outside the tracked target directory" in json.loads(capsys.readouterr().err)["error"]
     assert len(state.opens) == 1
+
+
+def _checked_plan_args(apply_args, output):
+    return ["script", "plan", *apply_args[2:7], "--check-syntax", "--output", str(output)]
+
+
+def test_pem_checked_plan_uses_only_transient_syntax_then_reads_target(direct, tmp_path, capsys):
+    state, apply_args, policy, text = direct
+    policy.write_text(text.replace('"script_save"', '"script_syntax"'))
+    state.calls.clear()
+    state.documents.clear()
+    capsys.readouterr()
+    output = tmp_path / "checked.json"
+    args = _checked_plan_args(apply_args, output)
+    state.syntax_errors = [{"qLineInTab": 0, "qColInLine": 2, "privateMessage": "not output"}]
+    assert main(args) == 2
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["syntaxLocations"] == [{"qLineInTab": 0, "qColInLine": 2}]
+    assert "not output" not in captured.out + captured.err
+    assert not output.exists() and state.documents == []
+    assert state.staged == AFTER
+    assert state.calls == [(-1, "CreateSessionApp"), (9, "SetScript"), (9, "CheckScriptSyntax")]
+    assert len(state.opens) == 2
+
+    state.syntax_errors = []
+    assert main(args) == 0
+    assert json.loads(output.read_text())["syntaxChecked"] is True
+    assert len(state.opens) == 4
+    assert state.calls[-1] == (7, "GetScript") and state.documents == [APP]
+    assert main(apply_args) == 1
+    assert "script_save" in json.loads(capsys.readouterr().err)["error"]
+    assert state.script == BEFORE
+    assert len(state.opens) == 4
+
+
+@pytest.mark.parametrize("capabilities", ['"read"', '"script_syntax"', '"read", "script_save"'])
+def test_pem_checked_plan_requires_both_explicit_grants(direct, tmp_path, capsys, capabilities):
+    state, apply_args, policy, text = direct
+    policy.write_text(text.replace('"read", "script_save"', capabilities))
+    output = tmp_path / "checked.json"
+    capsys.readouterr()
+    assert main(_checked_plan_args(apply_args, output)) == 1
+    assert "does not grant" in json.loads(capsys.readouterr().err)["error"]
+    assert len(state.opens) == 1 and not output.exists()
+
+
+def test_pem_checked_plan_does_not_check_a_script_after_failed_staging(direct, tmp_path, capsys):
+    state, apply_args, policy, text = direct
+    policy.write_text(text.replace('"script_save"', '"script_syntax"'))
+    state.reject_stage = True
+    state.calls.clear()
+    capsys.readouterr()
+    output = tmp_path / "checked.json"
+    assert main(_checked_plan_args(apply_args, output)) == 1
+    assert "SetScript" in json.loads(capsys.readouterr().err)["error"]
+    assert state.calls == [(-1, "CreateSessionApp"), (9, "SetScript")]
+    assert not output.exists()
+
+
+def test_combined_pem_plan_requires_syntax_before_reviewing_changed_script(
+    direct, tmp_path, capsys
+):
+    state, apply_args, policy, text = direct
+    policy.write_text(text.replace('"script_save"', '"script_syntax"'))
+    manifest = Path(apply_args[6])
+    sheets = manifest.parent / "sheet.yaml"
+    fixture = Path(__file__).resolve().parents[1] / "examples/synthetic-smoke.yaml"
+    sheets.write_bytes(fixture.read_bytes())
+    output = tmp_path / "combined.json"
+    cli = [
+        "app",
+        "plan",
+        str(manifest),
+        "--target",
+        "smoke",
+        "--output",
+        str(output),
+        "--check-script-syntax",
+        "--check-expressions",
+    ]
+    state.calls.clear()
+    state.documents.clear()
+    capsys.readouterr()
+    state.syntax_errors = [{"qLineInTab": 0, "qColInLine": 1}]
+    assert main(cli) == 2
+    messages = json.loads(capsys.readouterr().out)
+    assert messages["status"] == "syntax_rejected" and messages["errorCount"] == 1
+    assert not output.exists() and state.documents == []
+    assert state.calls == [(-1, "CreateSessionApp"), (9, "SetScript"), (9, "CheckScriptSyntax")]
+
+    state.syntax_errors = []
+    assert main(cli) == 0
+    report = json.loads(output.read_text())
+    assert report["scriptPlan"]["syntaxChecked"] is True
+    assert report["frontendChecks"] == {"status": "deferred"}
+    assert state.documents == [APP]
+    # Existing apply verifier must still accept the exact artifact and nested script hash.
+    checked, stamp = app_apply._review(
+        report,
+        report["planHash"],
+        {"appId": APP, "endpoint": ENDPOINT},
+        Path(apply_args[2]).read_bytes(),
+        sheets.read_bytes(),
+    )
+    assert checked == report["scriptPlan"] and stamp is not None

@@ -238,7 +238,18 @@ def test_cli_lints_amounts_and_dates_using_an_explicit_library_binding(
     assert main(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["findings"] == []
-    assert report["notes"] == [{"code": "qvd_source_unverified", "line": 8}]
+    (note,) = report["notes"]
+    assert note["code"] == "qvd_source_unverified" and note["line"] == 8
+    assert note["requiredBinding"] == uri
+    assert [item["function"] for item in note["interpretationCalls"]] == [
+        "Num#",
+        "Date#",
+        "Num#",
+        "Timestamp#",
+        "Num#",
+    ]
+    assert report["qvdEvidence"]["missingBindings"][0]["interpretationCalls"] == 5
+    assert report["qvdEvidence"]["missingBindings"][0]["uri"] == uri
 
     assert main([*args, "--qvd-source", f"{uri}={local}"]) == 2
     report = json.loads(capsys.readouterr().out)
@@ -364,3 +375,235 @@ def test_subroutines_are_not_checked_against_builtin_arity(tmp_path):
     )
     assert codes(report) == ["arity_mismatch"]
     assert report["findings"][0]["line"] == 4
+
+
+def test_cli_optional_include_scope_blocks_nested_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("QLIX_FUNCTIONS", raising=False)
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    entrypoint = tmp_path / "load.qvs"
+    entrypoint.write_text("INCLUDE [modules/one.qvs];\n", encoding="utf-8")
+    (modules / "one.qvs").write_text("INCLUDE [two.qvs];\n", encoding="utf-8")
+    (modules / "two.qvs").write_text(
+        "// fixture\nLOAD Num#(Amount) AS A FROM [orders.qvd] (qvd);\n", encoding="utf-8"
+    )
+    qvd(modules)
+    args = ["script", "lint", str(entrypoint)]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert "scope" not in report
+    assert main([*args, "--follow-includes"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "ok"
+    assert report["scope"] == {"status": "errors", "filesChecked": 3}
+    child = report["includes"][1]
+    assert child["file"].endswith("/modules/two.qvs")
+    assert child["findings"][0]["line"] == 2
+
+
+def test_cli_include_coverage_reports_unresolved_and_failed_includes(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("QLIX_FUNCTIONS", raising=False)
+    entrypoint = tmp_path / "load.qvs"
+    args = ["script", "lint", str(entrypoint), "--follow-includes"]
+    entrypoint.write_text("$(Must_Include=$(vPath));\n", encoding="utf-8")
+    assert main([*args, "--strict"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["scope"] == {"status": "not_verified", "filesChecked": 1}
+    assert report["includesNotVerified"] is True
+    entrypoint.write_text("INCLUDE [missing.qvs];\n", encoding="utf-8")
+    assert main(args) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["scope"]["status"] == "errors"
+    assert report["lineageIssues"][0]["code"] == "missing_include"
+    assert main([*args, "--warn-only"]) == 0
+    assert json.loads(capsys.readouterr().out)["scope"]["status"] == "warnings"
+
+
+def test_cli_lints_qvd_prefix_only_with_explicit_header_binding(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("QLIX_FUNCTIONS", raising=False)
+    local = qvd(tmp_path)
+    script = tmp_path / "load.qvs"
+    script.write_text("LOAD Num#(Amount) FROM [$(vRoot)orders.qvd] (qvd);\n", encoding="utf-8")
+    args = ["script", "lint", str(script), "--qvd-prefix", "vRoot=lib://Finance/archive/"]
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["notes"] == [
+        {
+            "code": "qvd_source_unverified",
+            "line": 1,
+            "requiredBinding": "lib://Finance/archive/orders.qvd",
+            "interpretationCalls": [{"function": "Num#", "line": 1, "column": 6}],
+        }
+    ]
+    assert not report["findings"]
+    assert main([*args, "--qvd-source", f"lib://Finance/archive/orders.qvd={local}"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert codes(report) == ["redundant_type_interpretation"]
+    assert report["qvdPrefixAssumptions"] == {"vRoot": "lib://Finance/archive/"}
+    assert report["notes"] == [{"code": "qvd_prefix_assumed", "line": 1}]
+
+
+@pytest.mark.parametrize(
+    "value", ["$(VROOT)orders.qvd", "$(vRoot)../orders.qvd", "$(vRoot)$(vFile).qvd"]
+)
+def test_qvd_prefix_does_not_expand_other_or_complex_variables(tmp_path, value):
+    header = bind_qvd_sources([f"lib://Finance/orders.qvd={qvd(tmp_path)}"])
+    report = lint_script(
+        f"LOAD Num#(Amount) FROM [{value}] (qvd);",
+        base_dir=tmp_path,
+        qvd_sources=header,
+        qvd_prefixes={"vRoot": "lib://Finance/"},
+    )
+    assert report["findings"] == []
+    note = {
+        "code": "qvd_source_unverified",
+        "line": 1,
+        "interpretationCalls": [{"function": "Num#", "line": 1, "column": 6}],
+    }
+    if value.startswith("$(VROOT)"):
+        note["requiredPrefix"] = "VROOT"
+    assert report["notes"] == [note]
+
+
+def test_required_qvd_evidence_fails_missing_and_unreadable_inputs(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("QLIX_FUNCTIONS", raising=False)
+    path = tmp_path / "load.qvs"
+    path.write_text("LOAD Num(Amount) FROM orders.qvd (qvd);\n", encoding="utf-8")
+    args = ["script", "lint", str(path)]
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)["notes"][0]["code"] == "qvd_source_unverified"
+    strict = [*args, "--require-qvd-evidence"]
+    for present in (False, True):
+        if present:
+            (tmp_path / "orders.qvd").write_bytes(b"not a QVD")
+        assert main(strict) == 2
+        report = json.loads(capsys.readouterr().out)
+        assert report["scope"]["status"] == "errors"
+        assert codes(report) == ["qvd_evidence_missing"]
+        assert report["findings"][0]["line"] == 1
+    qvd(tmp_path)
+    assert main(strict) == 0
+    assert not json.loads(capsys.readouterr().out)["findings"]
+
+
+def test_required_qvd_evidence_does_not_skip_unchecked_includes(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("QLIX_FUNCTIONS", raising=False)
+    script = tmp_path / "load.qvs"
+    script.write_text("$(Must_Include=$(vPath));\n", encoding="utf-8")
+    assert main(["script", "lint", str(script), "--require-qvd-evidence"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["scope"]["reason"] == "unchecked_includes"
+    assert report["includesNotVerified"] is True
+
+
+def test_preceding_load_requires_evidence_without_assigning_inner_types_to_outer_fields(tmp_path):
+    text = "LOAD Num#(Amount)\nLOAD Text(Amount) AS Amount FROM [orders.qvd] (qvd);"
+    report = lint_script(text, base_dir=tmp_path, require_qvd_evidence=True)
+    assert codes(report) == ["qvd_evidence_missing"]
+    qvd(tmp_path)
+    report = lint_script(text, base_dir=tmp_path, require_qvd_evidence=True)
+    assert not report["findings"]
+
+
+def test_qvd_evidence_summary_deduplicates_bindings_and_groups_prefixes(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.delenv("QLIX_FUNCTIONS", raising=False)
+    script = tmp_path / "root.qvs"
+    script.write_text(
+        "LOAD Amount FROM [lib://Fixture/orders.qvd] (qvd);\nINCLUDE [child.qvs];\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "child.qvs").write_text(
+        "LOAD Amount FROM [lib://Fixture/orders.qvd] (qvd);\n"
+        "LOAD Amount FROM [$(vRoot)totals.qvd] (qvd);\n"
+        "LOAD Amount FROM [$(vRoot)history.qvd] (qvd);\n"
+        "LOAD Amount FROM [$(vRoot)$(vFile).qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    assert main(["script", "lint", str(script), "--require-qvd-evidence"]) == 2
+    evidence = json.loads(capsys.readouterr().out)["qvdEvidence"]
+    assert evidence == {
+        "missingBindings": [
+            {
+                "uri": "lib://Fixture/orders.qvd",
+                "occurrences": 2,
+                "firstLocation": {"file": str(script.resolve()), "line": 1},
+            }
+        ],
+        "missingPrefixes": [
+            {
+                "variable": "vRoot",
+                "occurrences": 2,
+                "firstLocation": {"file": str((tmp_path / "child.qvs").resolve()), "line": 2},
+            }
+        ],
+        "otherMissingOccurrences": 1,
+    }
+
+
+def test_qvd_evidence_identifies_direct_date_checks_on_complex_missing_sources(tmp_path, capsys):
+    source = tmp_path / "load.qvs"
+    source.write_text(
+        "LOAD Date#([PrivateDate]), Num#(Round(PrivateAmount)), Num#($(vArgument)) \n"
+        "FROM [$(vRoot)$(vFile).qvd] (qvd);\n",
+        encoding="utf-8",
+    )
+    assert main(["script", "lint", str(source)]) == 0
+    stdout = capsys.readouterr().out
+    assert "Private" not in stdout
+    report = json.loads(stdout)
+    assert not report["findings"]
+    assert report["notes"][0]["interpretationCalls"] == [
+        {"function": "Date#", "line": 1, "column": 6}
+    ]
+    assert report["qvdEvidence"]["otherInterpretationCalls"] == 1
+
+
+def test_preceding_load_keeps_exact_types_across_passthrough_aliases(tmp_path):
+    qvd(tmp_path)
+    report = lint_script(
+        "LOAD Num#([Total]), Date#(Day)\n"
+        "LOAD DISTINCT [Net Amount] AS [Total], Day\n"
+        "LOAD Amount AS [Net Amount], OrderDate AS Day FROM [orders.qvd] (qvd);",
+        base_dir=tmp_path,
+    )
+    assert codes(report) == ["redundant_type_interpretation"] * 2
+    messages = [row["message"] for row in report["findings"]]
+    assert "Total is already numeric" in messages[0]
+    assert "Day is already date" in messages[1]
+
+
+@pytest.mark.parametrize(
+    "projection",
+    [
+        "Text(Amount) AS Amount",
+        "*, Text(Amount) AS Amount",
+        "Amount, $(vFields)",
+        "Amount, Customer AS Amount",
+    ],
+)
+def test_preceding_load_discards_ambiguous_types(projection, tmp_path):
+    qvd(tmp_path)
+    report = lint_script(
+        f"LOAD Num#(Amount)\nLOAD {projection} FROM [orders.qvd] (qvd);",
+        base_dir=tmp_path,
+    )
+    assert not report["findings"]
+
+
+def test_preceding_load_prioritizes_direct_date_checks_in_the_inner_load(tmp_path):
+    qvd(tmp_path)
+    script = "LOAD Date#(Day)\nLOAD Date#(OrderDate) AS Day FROM [lib://Fixture/orders.qvd] (qvd);"
+    missing = lint_script(script, base_dir=tmp_path)
+    assert missing["notes"][0]["interpretationCalls"] == [
+        {"function": "Date#", "line": 2, "column": 6}
+    ]
+    bindings = bind_qvd_sources([f"lib://Fixture/orders.qvd={tmp_path / 'orders.qvd'}"])
+    report = lint_script(script, base_dir=tmp_path, qvd_sources=bindings)
+    assert codes(report) == ["redundant_type_interpretation"]
+    assert report["findings"][0]["line"] == 2

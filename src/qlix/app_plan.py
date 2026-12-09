@@ -15,7 +15,9 @@ from .app_create import creation_evidence
 from .app_frontend import ReviewError, build_frontend_review
 from .app_reload import require_blank_model
 from .artifacts import durable_json
+from .checks import check_frontend_spec
 from .dsl.compiler import compile_spec_to_dict
+from .dsl.expression_structure import ExpressionStructureError
 from .dsl.field_audit import collect_fields
 from .dsl.planner import canonical_json, explain_update_causes, load_plan_json
 from .dsl.runtime import capture_live, inspection_documents, require_live_supported
@@ -29,6 +31,7 @@ from .policy import (
     READ,
     RELOAD,
     SCRIPT_SAVE,
+    SCRIPT_SYNTAX,
     ResolvedTarget,
     TargetRequest,
     direct_endpoint,
@@ -36,7 +39,7 @@ from .policy import (
     resolve_target,
 )
 from .progress import Progress
-from .script_plan import plan_script
+from .script_plan import ScriptSyntaxRejected, check_direct_script_syntax, plan_script
 from .stoppable import StopRequested, run_stoppable
 
 
@@ -53,6 +56,8 @@ async def plan_app(
     baseline: dict[str, Any] | None,
     *,
     first_reload_from: str | None = None,
+    check_expressions: bool = False,
+    check_script_syntax: bool = False,
     progress: Callable[[str], None] = lambda _: None,
 ) -> dict[str, Any]:
     spec = parse_spec(sheet_source.decode("utf-8"))
@@ -67,13 +72,22 @@ async def plan_app(
     if first_reload is not None and baseline is not None:
         raise ReviewError("First reload does not accept a frontend ownership baseline.")
     frontend = None
+    frontend_checks: dict[str, Any] | None = {"status": "deferred"} if check_expressions else None
     missing: list[str] = []
+    if check_script_syntax:
+        progress("Checking candidate script syntax in a temporary session app")
+        await check_direct_script_syntax(target, script)
     progress("Connecting to Qlik for read-only planning")
     async with open_direct_session(target, READ) as session:
         doc = await session.open_doc(app)
         progress("Checking script and reload state")
         observed, timestamp = await _observe(session, doc)
-        script_plan = plan_script(script, target.app_id, {**binding, "sha256": observed})
+        script_plan = plan_script(
+            script,
+            target.app_id,
+            {**binding, "sha256": observed},
+            syntax_checked=check_script_syntax,
+        )
         if first_reload is not None:
             if script_plan["status"] != "noop" or timestamp is not None:
                 raise ReviewError(
@@ -100,8 +114,19 @@ async def plan_app(
             missing = sorted(
                 {use.location for use in collect_fields(spec) if use.name not in names}
             )
+            if check_expressions and not missing:
+                progress("Checking Qlik formulas and dependencies against the loaded model")
+                values = await check_frontend_spec(doc, spec)
+                if await _observe(session, doc) != (observed, timestamp):
+                    raise ReviewError("Script or reload time changed during expression validation.")
+                frontend_checks = {
+                    "status": "accepted" if values["valid"] else "rejected",
+                    **values,
+                }
             if missing:
                 status, reload_step, frontend_step = "blocked", "unverified", "missing_fields"
+            elif frontend_checks is not None and frontend_checks["status"] == "rejected":
+                status, reload_step, frontend_step = "blocked", "unverified", "expressions_rejected"
             else:
                 progress("Comparing frontend with the desired YAML")
                 frontend = build_frontend_review(
@@ -134,6 +159,7 @@ async def plan_app(
         "scriptPlan": script_plan,
         "frontendReview": frontend,
         "missingFieldLocations": missing,
+        **({"frontendChecks": frontend_checks} if frontend_checks is not None else {}),
     }
     return {**report, "planHash": sha256(canonical_json(report).encode("utf-8")).hexdigest()}
 
@@ -150,6 +176,8 @@ def explain_plan(
         f"Confirm with the combined plan hash: {report['planHash']}",
         f"Script: {phases['script']}; reload: {phases['reload']}; frontend: {phases['frontend']}",
     ]
+    if report.get("scriptPlan", {}).get("syntaxChecked") is True:
+        lines.append("Script syntax: accepted in a temporary Engine app.")
     if report["frontendReview"] is not None:
         counts = report["frontendReview"]["plan"]["summary"]
         lines.append(
@@ -168,6 +196,7 @@ def explain_plan(
             "no_reload_marker": "No reload marker; a blank app needs an acknowledged first-reload review.",
             "missing_fields": f"{len(report['missingFieldLocations'])} field reference location(s) are missing; inspect the review and the loaded model.",
             "conflicts": "Inspect adoption or ownership drift in the frontend review.",
+            "expressions_rejected": "The loaded model rejected frontend formulas or dependencies; see frontendChecks.",
         }.get(phases["frontend"], "Inspect the private review.")
         lines.append(f"Blocked: {reason} No frontend apply suggested.")
     elif phases["script"] == "changed":
@@ -230,6 +259,7 @@ def run(args: argparse.Namespace) -> int:
     target = resolve_target(
         TargetRequest(requested.name, requested.connection, requested.app),
         manifest_path=args.manifest,
+        operation=SCRIPT_SYNTAX if args.check_script_syntax else READ,
     )
     try:
         report = run_stoppable(
@@ -239,10 +269,15 @@ def run(args: argparse.Namespace) -> int:
                 requested.sheets.read_bytes(),
                 baseline,
                 first_reload_from=args.first_reload_from,
+                check_expressions=args.check_expressions,
+                check_script_syntax=args.check_script_syntax,
                 progress=progress,
             )
         )
-    except (QlikEngineError, ReviewError, StopRequested) as exc:
+    except ScriptSyntaxRejected as exc:
+        print(json.dumps(exc.as_report(), indent=2))
+        return EXIT_CHECK_FAILED
+    except (ExpressionStructureError, QlikEngineError, ReviewError, StopRequested) as exc:
         raise ValueError(str(exc)) from exc
     durable_json(args.output, report)
     progress(f"Review written: {report['status']}")

@@ -30,6 +30,76 @@ class Impact(TypedDict):
     candidates: list[str]
 
 
+def _validate_library_prefix(prefix: str) -> None:
+    if (
+        not prefix.endswith("/")
+        or _excluded_reason(prefix + "file.qvd", "$(" in prefix)
+        or not _clean_segments(prefix[6:-1])
+    ):
+        raise ValueError("--qvd-prefix requires a literal lib:// directory ending in '/'.")
+
+
+def parse_script_prefixes(values: list[str]) -> dict[str, str]:
+    """Validate operator-supplied directory assumptions for one script."""
+    prefixes: dict[str, str] = {}
+    for value in values:
+        variable, separator, prefix = value.partition("=")
+        if not separator or re.fullmatch(_VARIABLE, variable) is None:
+            raise ValueError("--qvd-prefix requires VARIABLE=lib://.../.")
+        _validate_library_prefix(prefix)
+        if variable in prefixes:
+            raise ValueError("--qvd-prefix repeats a variable.")
+        prefixes[variable] = prefix
+    return prefixes
+
+
+def _symbolic_qvd(path: str) -> tuple[str, str] | None:
+    expansion = _LEADING_EXPANSION.match(path)
+    if expansion is None:
+        return None
+    suffix = path[expansion.end() :]
+    if not _clean_segments(suffix) or any(part in suffix for part in ("$(", "*", "?")):
+        return None
+    return expansion[1], suffix
+
+
+def required_qvd_prefix(path: str) -> str | None:
+    """Return a variable name only for a path with one substitutable prefix."""
+    symbolic = _symbolic_qvd(path)
+    if symbolic is None or not symbolic[1].lower().endswith(".qvd") or "=" in symbolic[1]:
+        return None
+    return symbolic[0]
+
+
+def is_literal_library_qvd(path: str) -> bool:
+    """Can this exact path be named in a local lint binding?"""
+    return (
+        path.lower().endswith(".qvd")
+        and "=" not in path
+        and _excluded_reason(path, "$(" in path) is None
+        and _clean_segments(path[6:])
+    )
+
+
+def resolve_assumed_qvd(path: str, prefixes: Mapping[str, str]) -> str | None:
+    """Substitute only one leading variable and a safe, literal path suffix."""
+    symbolic = _symbolic_qvd(path)
+    if symbolic is None:
+        return None
+    variable, suffix = symbolic
+    prefix = prefixes.get(variable)
+    if prefix is None:
+        return None
+    candidate = prefix + suffix
+    if (
+        not prefix.endswith("/")
+        or _excluded_reason(candidate, "$(" in candidate) is not None
+        or not _clean_segments(candidate[6:])
+    ):
+        return None
+    return candidate
+
+
 def parse_prefixes(
     values: list[str], targets: Mapping[str, ManifestTarget]
 ) -> dict[tuple[str, str], str]:
@@ -40,12 +110,7 @@ def parse_prefixes(
         target, dot, variable = qualified.partition(".")
         if not (eq and dot and target in targets and re.fullmatch(_VARIABLE, variable)):
             raise ValueError("--qvd-prefix requires a known TARGET.VARIABLE=lib://.../.")
-        if (
-            not prefix.endswith("/")
-            or _excluded_reason(prefix + "file.qvd", "$(" in prefix)
-            or not _clean_segments(prefix[6:-1])
-        ):
-            raise ValueError("--qvd-prefix requires a literal lib:// directory ending in '/'.")
+        _validate_library_prefix(prefix)
         key = (target, variable)
         if key in prefixes:
             raise ValueError("--qvd-prefix repeats a target variable.")
@@ -61,6 +126,9 @@ def summarize_qvds(
     assets: dict[tuple[str, str], Asset] = defaultdict(lambda: {"producers": [], "consumers": []})
     excluded: list[dict[str, Any]] = []
     incomplete: list[str] = []
+    by_target: dict[str, dict[str, str]] = defaultdict(dict)
+    for (name, variable), prefix in prefixes.items():
+        by_target[name][variable] = prefix
     for name in sorted(targets):
         lineage = lineages.get(name)
         if lineage is None or lineage["issues"]:
@@ -74,16 +142,11 @@ def summarize_qvds(
                 path = item["target"]
                 site = Site(target=name, file=item["file"], line=item["line"])
                 reason = _excluded_reason(path, item["dynamic"])
-                expansion = _LEADING_EXPANSION.match(path) if reason == "dynamic" else None
-                if expansion and (prefix := prefixes.get((name, expansion[1]))) is not None:
-                    suffix = path[expansion.end() :]
-                    candidate = prefix + suffix
-                    if (
-                        _clean_segments(suffix)
-                        and _excluded_reason(candidate, "$(" in suffix) is None
-                    ):
+                if reason == "dynamic":
+                    assumed = resolve_assumed_qvd(path, by_target.get(name, {}))
+                    if assumed is not None:
                         site["originalPath"] = path
-                        path, reason = candidate, None
+                        path, reason = assumed, None
                 if reason is None:
                     asset = assets[connection, path]
                     (asset["producers"] if role == "producers" else asset["consumers"]).append(site)

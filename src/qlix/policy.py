@@ -38,16 +38,17 @@ SUPPORTED_POLICY_VERSION = 1
 CREATE = "create"
 READ = "read"
 SCRIPT_SAVE = "script_save"
+SCRIPT_SYNTAX = "script_syntax"
 RELOAD = "reload"
 FRONTEND_APPLY = "frontend_apply"
-KNOWN_CAPABILITIES = frozenset({"read", "script_save", "reload", "frontend_apply", "create"})
+KNOWN_CAPABILITIES = frozenset({READ, SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY, CREATE})
 PREFLIGHT_OPERATIONS = frozenset({READ})
 TRANSPORTS = ("sso", "direct")
 
 # Operations implemented by the target-aware adapters, not permission grants.
 ADAPTER_OPERATIONS: dict[str, frozenset[str]] = {
-    "sso": PREFLIGHT_OPERATIONS,
-    "direct": PREFLIGHT_OPERATIONS | {SCRIPT_SAVE, RELOAD, FRONTEND_APPLY},
+    "sso": PREFLIGHT_OPERATIONS | {SCRIPT_SYNTAX},
+    "direct": PREFLIGHT_OPERATIONS | {SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY},
 }
 
 _CONNECTION_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
@@ -527,7 +528,10 @@ def resolve_target(
         direct=target.direct,
     )
     resolved.require_operation(operation)
-    if operation in {SCRIPT_SAVE, RELOAD, FRONTEND_APPLY} and resolved.direct is not None:
+    if (
+        operation in {SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY}
+        and resolved.direct is not None
+    ):
         for name in ("root.pem", "client.pem", "client_key.pem"):
             assert_trusted_policy_location(
                 resolved.direct.cert_dir / name, manifest_path, label="PEM credential"
@@ -627,6 +631,43 @@ async def open_broker_read_only(target: ResolvedTarget) -> _BrokerApp:
     if state != "ready":
         raise ValueError(f"Connection {target.connection!r} is {state!r}; connect it first.")
     return _BrokerApp(target.connection, str(target.app_id), target.endpoint)
+
+
+async def _broker_script_evidence(
+    target: ResolvedTarget,
+    operation: Literal["check_script_for_target", "script_plan_for_target"],
+    text: str | None,
+) -> dict[str, Any]:
+    if text is not None:
+        target.require_operation(SCRIPT_SYNTAX)
+    selected = await open_broker_read_only(target)
+    result = await asyncio.to_thread(
+        broker.ask,
+        selected.connection,
+        op=operation,
+        app=selected.app_id,
+        endpoint=selected.endpoint,
+        timeout=120,
+        **({"text": text} if text is not None else {}),
+    )
+    if (
+        not isinstance(result, dict)
+        or result.get("appId") != selected.app_id
+        or result.get("endpoint") != selected.endpoint
+    ):
+        raise ValueError("Broker script reply does not match the policy endpoint and app route.")
+    return result
+
+
+async def broker_script_syntax(target: ResolvedTarget, text: str) -> object:
+    """Check syntax on a policy-bound browser route, without a persistent app handle."""
+    result = await _broker_script_evidence(target, "check_script_for_target", text)
+    return result.get("syntax")
+
+
+async def broker_script_plan_basis(target: ResolvedTarget, text: str | None) -> dict[str, Any]:
+    """Read the script hash only, or require syntax before reading it."""
+    return await _broker_script_evidence(target, "script_plan_for_target", text)
 
 
 @asynccontextmanager

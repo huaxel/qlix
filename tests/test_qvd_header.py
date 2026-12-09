@@ -1,5 +1,6 @@
 import io
 import json
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -262,3 +263,11 @@ def test_qvd_schema_rejects_duplicate_json_keys(tmp_path):
     )
     with pytest.raises(QvdHeaderError, match="strict UTF-8 JSON"):
         read_qvd_schema(file)
+
+
+def test_qvd_header_fingerprint_excludes_binary_sections():
+    xml = header([("Amount", "INTEGER", [])]) + b"\r\n"
+    first = parse_qvd_header(xml + b"\x00first payload")
+    second = parse_qvd_header(xml + b"\x00different payload")
+    assert first.evidence_kind == "qvd-xml-header"
+    assert first.evidence_sha256 == second.evidence_sha256 == sha256(xml).hexdigest()

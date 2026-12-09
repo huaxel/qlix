@@ -225,6 +225,7 @@ def test_ref_import_replays_qix_capture_without_a_broker(tmp_path, monkeypatch, 
     assert main(["script", "lint", str(script), "--ref", str(out)]) == 2
     lint = json.loads(capsys.readouterr().out)
     assert lint["reference"]["captureSha256"] == report["captureSha256"]
+    assert lint["reference"]["sha256"] == sha256(out.read_bytes()).hexdigest()
     assert lint["findings"][0]["code"] == "arity_mismatch"
 
 
@@ -244,3 +245,12 @@ def test_ref_import_refuses_invalid_or_unrelated_engine_replies(tmp_path, data):
     with pytest.raises(ReferenceError) as err:
         import_engine_capture(capture, engine_version="fixture")
     assert "private diagnostic" not in str(err.value)
+
+
+def test_catalogue_rejects_duplicate_json_keys_in_reference(tmp_path):
+    path = tmp_path / "functions.json"
+    path.write_text(
+        '{"schemaVersion":2,"schemaVersion":1,"kind":"qlix/function-reference"}', encoding="utf-8"
+    )
+    with pytest.raises(ReferenceError, match="strict UTF-8 JSON"):
+        load_reference(path)

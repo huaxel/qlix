@@ -114,7 +114,8 @@ class EngineSession:
         self.app_id = self.handle = app
         return self
     async def check_expression(self, expression):
-        return {'qErrorMsg': '', 'qBadFieldNames': [], 'qDangerousFieldNames': []}
+        error = 'private Engine diagnostic for 42' if os.environ.get('FAKE_REJECT_EXPRESSION') and expression == '42' else ''
+        return {'qErrorMsg': error, 'qBadFieldNames': [], 'qDangerousFieldNames': []}
     async def variable_exists(self, name):
         return False
     async def field_exists(self, name):
@@ -1395,6 +1396,113 @@ class Lifecycle(unittest.TestCase):
             finally:
                 self._call(env, "disconnect", "work")
 
+    def test_policy_bound_syntax_checks_endpoint_before_opening_any_engine_session(self):
+        app = "00000000-0000-0000-0000-000000000001"
+        url = "https://example.invalid/proxy"
+        with tempfile.TemporaryDirectory() as tmp:
+            env = make_env(tmp)
+            address = Path(tmp) / "runtime/work.sock"
+            self._call(env, "connect", "work", "--url", url, "--wait")
+
+            def send(endpoint, target=app):
+                request = {
+                    "op": "check_script_for_target",
+                    "endpoint": endpoint,
+                    "app": target,
+                    "text": "LOAD 1;",
+                }
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(10)
+                    client.connect(str(address))
+                    client.sendall(json.dumps(request).encode() + b"\n")
+                    with client.makefile("rb") as reply:
+                        return json.loads(reply.readline())
+
+            try:
+                self.assertIn("endpoint mismatch", send("https://other.invalid")["error"])
+                self.assertIn("explicit app UUID", send(url, None)["error"])
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 0)
+                result = send(url)["result"]
+                self.assertEqual(result["appId"], app)
+                self.assertEqual(result["endpoint"], url)
+                self.assertTrue(result["syntax"]["valid"])
+                state = self._call(env, "connections")[0]
+                self.assertEqual(state["engine_socket_opens"], 1)
+                self.assertFalse(state["engine_session_cached"])
+            finally:
+                self._call(env, "disconnect", "work")
+
+    def test_script_plan_respects_trusted_sso_target_and_syntax_grant(self):
+        app = "00000000-0000-0000-0000-000000000001"
+        url = "https://example.invalid/proxy"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            policy = root / "policy.toml"
+            body = (
+                'version = 1\n[targets.smoke]\ntransport = "sso"\nconnection = "work"\n'
+                f'endpoint = "{url}"\napps = ["{app}"]\ncapabilities = ["read"]\n'
+            )
+            policy.write_text(body)
+            env = make_env(tmp, QLIX_POLICY_FILE=str(policy))
+            manifest = repo / "Qlikfile.toml"
+            manifest.write_text(
+                'version = 1\n[targets.smoke]\nconnection = "work"\n'
+                'script = "load.qvs"\nsheets = "sheet.yaml"\n'
+            )
+            (repo / "sheet.yaml").touch()
+            script = repo / "load.qvs"
+            script.write_bytes(b"bad candidate\r\n")
+            args = ["script", "plan", str(script), "--target", "smoke", "--qlikfile", str(manifest)]
+            self._call(env, "connect", "work", "--url", url, "--wait")
+            try:
+                observed = root / "unchecked.json"
+                self._call(env, *args, "--output", str(observed))
+                unchecked = json.loads(observed.read_text())
+                self.assertEqual(unchecked["target"], {"appId": app, "endpoint": url})
+                self.assertFalse(unchecked["syntaxChecked"])
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 1)
+
+                output = root / "checked.json"
+                checked = [*args, "--check-syntax", "--output", str(output)]
+                error = self._call(env, *checked, ok=False)
+                self.assertIn("does not grant 'script_syntax'", error["error"])
+                self.assertFalse(output.exists())
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 1)
+
+                policy.write_text(body.replace('["read"]', '["read", "script_syntax"]'))
+                process = subprocess.run(
+                    [*CLI, *checked], env=env, text=True, capture_output=True, timeout=30
+                )
+                self.assertEqual(process.returncode, 2, process.stderr)
+                self.assertEqual(json.loads(process.stdout)["status"], "syntax_rejected")
+                self.assertFalse(output.exists())
+                state = self._call(env, "connections")[0]
+                self.assertEqual(state["engine_socket_opens"], 2)
+                self.assertFalse(state["engine_session_cached"])
+
+                policy.write_text(
+                    body.replace(url, "https://different.invalid/proxy").replace(
+                        '["read"]', '["read", "script_syntax"]'
+                    )
+                )
+                error = self._call(env, *checked, ok=False)
+                self.assertIn("another endpoint", error["error"])
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 2)
+
+                policy.write_text(body.replace('["read"]', '["read", "script_syntax"]'))
+                script.write_bytes(b"LOAD 1;\r\n")
+                self._call(env, *checked)
+                result = json.loads(output.read_text())
+                self.assertTrue(result["syntaxChecked"])
+                self.assertEqual(
+                    result["candidateScriptSha256"], hashlib.sha256(script.read_bytes()).hexdigest()
+                )
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 4)
+            finally:
+                self._call(env, "disconnect", "work")
+
     def test_ref_sync_uses_only_global_calls_in_a_transient_socket(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = make_env(tmp)
@@ -1448,6 +1556,106 @@ class Lifecycle(unittest.TestCase):
                         error = json.loads(reply.readline())
                 self.assertIn("pinned", error["error"])
                 self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 0)
+            finally:
+                self._call(env, "disconnect", "work")
+
+    def test_checked_frontend_plan_requires_engine_acceptance_without_changing_plan_hash(self):
+        app = "00000000-0000-0000-0000-000000000001"
+        url = "https://example.invalid/proxy"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = make_env(tmp, FAKE_REJECT_EXPRESSION="1")
+            spec = root / "sheet.yaml"
+            source = (PACKAGE.parents[1] / "examples/synthetic-smoke.yaml").read_text()
+            snapshot = root / "snapshot.json"
+            snapshot.write_text(json.dumps({"appId": app, "sheets": [], "libraryObjects": []}))
+            library = root / "library.json"
+            library.write_text(
+                json.dumps({"appId": app, "masterLibraryComplete": True, "masters": {}})
+            )
+            offline = [
+                "dsl",
+                "plan",
+                str(spec),
+                "--app",
+                app,
+                "--snapshot",
+                str(snapshot),
+                "--library",
+                str(library),
+            ]
+            live = [*offline, "--connection", "work", "--check-expressions"]
+            self._call(env, "connect", "work", "--url", url, "--wait")
+            try:
+                spec.write_text(source)
+                mismatch = self._call(env, *live, "https://wrong.invalid", ok=False)
+                self.assertIn("endpoint mismatch", mismatch["error"])
+                self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 0)
+                expected = self._call(env, *offline)
+                self.assertEqual(expected["status"], "reviewable")
+                self.assertEqual(self._call(env, *live, url), expected)
+                spec.write_text(source.replace('expression: "1"', 'expression: "42"'))
+                completed = subprocess.run(
+                    [*CLI, *live, url], env=env, text=True, capture_output=True, timeout=30
+                )
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                report = json.loads(completed.stdout)
+                self.assertEqual(report["status"], "expressions_rejected")
+                self.assertNotIn("planHash", report)
+                self.assertNotIn("private Engine diagnostic", completed.stdout + completed.stderr)
+                self.assertEqual(
+                    report["checks"]["expressionIssues"][0]["location"],
+                    "measures.constant.expression",
+                )
+            finally:
+                self._call(env, "disconnect", "work")
+
+    def test_checked_script_plan_stops_before_persistent_app_on_syntax_failure(self):
+        app = "00000000-0000-0000-0000-000000000001"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = make_env(tmp)
+            script, plan = root / "candidate.qvs", root / "plan.json"
+            self._call(env, "connect", "work", "--url", "https://example.invalid/proxy", "--wait")
+            args = [
+                "script",
+                "plan",
+                str(script),
+                "--app",
+                app,
+                "--check-syntax",
+                "--connection",
+                "work",
+                "--output",
+                str(plan),
+            ]
+            try:
+                script.write_bytes(b"bad candidate")
+                result = subprocess.run(
+                    [*CLI, *args], env=env, capture_output=True, text=True, timeout=30
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                rejected = json.loads(result.stdout)
+                self.assertEqual(rejected["status"], "syntax_rejected")
+                self.assertEqual(rejected["errorCount"], 1)
+                self.assertEqual(
+                    rejected["syntaxLocations"],
+                    [{"qTabIx": 0, "qLineInTab": 2, "qColInLine": 4, "qTextPos": 9, "qErrLen": 3}],
+                )
+                self.assertNotIn("do not print this", result.stdout + result.stderr)
+                self.assertFalse(plan.exists())
+                state = self._call(env, "connections")[0]
+                self.assertEqual(state["engine_socket_opens"], 1)
+                self.assertFalse(state["engine_session_cached"])
+
+                script.write_bytes(b"LET v = 2;\r\n")
+                self._call(env, *args)
+                reviewed = json.loads(plan.read_text())
+                self.assertIs(reviewed["syntaxChecked"], True)
+                self.assertEqual(reviewed["status"], "changed")
+                state = self._call(env, "connections")[0]
+                self.assertEqual(state["engine_socket_opens"], 3)
+                self.assertTrue(state["engine_session_cached"])
             finally:
                 self._call(env, "disconnect", "work")
 

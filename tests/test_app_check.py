@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -949,3 +950,440 @@ def test_qvd_prefix_is_incompatible_with_live_preflight(tmp_path, capsys):
     assert code == 1
     assert not out
     assert "not allowed with argument --target" in err
+
+
+def test_manifest_lint_scopes_qvd_evidence_to_the_named_target(tmp_path, capsys):
+    uri = "lib://Finance/orders.qvd"
+    qvs = f"LOAD Num#(Amount) AS Total FROM [{uri}] (qvd);\n"
+    manifest = build_project(tmp_path / "repo", {"one": qvs, "two": qvs}, ["one", "two"])
+    qvd = tmp_path / "orders.qvd"
+    qvd.write_bytes(
+        b"<QvdTableHeader><Fields><QvdFieldHeader><FieldName>Amount</FieldName>"
+        b"<NumberFormat><Type>REAL</Type></NumberFormat></QvdFieldHeader>"
+        b"</Fields></QvdTableHeader>\r\n\x00"
+    )
+    args = ["app", "check", str(manifest), "--lint-scripts", "--qvd-source", f"one={uri}={qvd}"]
+    code, out, err = run_cli(capsys, args)
+    assert code == 2, err
+    report = json.loads(out)
+    assert report["status"] == "failed"
+    assert "targets.one.script.lint" in entry_ids(report["failed"])
+    assert "targets.two.script.lint" in entry_ids(report["not_verified"])
+    scripts = report["scriptLint"]
+    assert scripts["one"]["findings"][0]["code"] == "redundant_type_interpretation"
+    assert not scripts["two"]["findings"]
+    assert scripts["two"]["notes"][0]["code"] == "qvd_source_unverified"
+
+    # No policy is configured: the same lint failure must occur before policy or live preflight.
+    code, out, err = run_cli(capsys, [*args, "--target", "one"])
+    assert code == 2, err
+    live_report = json.loads(out)
+    assert "policy" not in live_report
+    assert list(live_report["scriptLint"]) == ["one"]
+
+
+def test_app_check_lint_uses_explicit_reference_and_preserves_warnings(project, tmp_path, capsys):
+    from qlix.reference import build_payload, write_reference
+
+    root, manifest = project
+    (root / "examples/load.qvs").write_text("LOAD Abs(1) AS SmokeValue;\n", encoding="utf-8")
+    ref = tmp_path / "reference.json"
+    write_reference(
+        ref,
+        build_payload(
+            [{"name": "fAbs", "group": "NUM", "signature": "num fAbs (x)"}],
+            engine_version="fixture",
+        ),
+    )
+    code, out, err = run_cli(
+        capsys, ["app", "check", str(manifest), "--lint-scripts", "--lint-ref", str(ref)]
+    )
+    assert code == 0, err
+    report = json.loads(out)
+    assert "targets.smoke.script.lint" in entry_ids(report["not_verified"])
+    findings = report["scriptLint"]["smoke"]["findings"]
+    assert len(findings) == 1 and findings[0]["code"] == "unknown_function"
+    assert "fAbs" in findings[0]["message"]
+
+
+def test_manifest_lints_nested_local_includes_with_file_and_line(project, capsys):
+    root, manifest = project
+    entries = root / "examples"
+    modules = entries / "modules"
+    modules.mkdir()
+    (entries / "load.qvs").write_text("INCLUDE [modules/a.qvs];\nINCLUDE [modules/b.qvs];\n")
+    (modules / "a.qvs").write_text("INCLUDE [b.qvs];\n")
+    (modules / "b.qvs").write_text(
+        "// fixture\nLOAD Num#(Amount) AS Total FROM [relative.qvd] (qvd);\n"
+    )
+    (modules / "relative.qvd").write_bytes(
+        b"<QvdTableHeader><Fields><QvdFieldHeader><FieldName>Amount</FieldName>"
+        b"<NumberFormat><Type>REAL</Type></NumberFormat></QvdFieldHeader>"
+        b"</Fields></QvdTableHeader>\r\n\x00"
+    )
+    code, out, err = run_cli(capsys, ["app", "check", str(manifest), "--lint-scripts"])
+    assert code == 2, err
+    report = json.loads(out)
+    assert "targets.smoke.script.lint" in entry_ids(report["failed"])
+    lint = report["scriptLint"]["smoke"]
+    assert not lint["findings"]
+    included = lint["includes"]
+    assert [Path(item["file"]).name for item in included] == ["a.qvs", "b.qvs"]
+    assert included[1]["findings"][0]["code"] == "redundant_type_interpretation"
+    assert included[1]["findings"][0]["line"] == 2
+
+
+def test_manifest_lint_does_not_read_external_includes_or_automatic_qvd(project, tmp_path, capsys):
+    root, manifest = project
+    outside = tmp_path / "private.qvs"
+    outside.write_text("LOAD Num#(PrivateOutside) FROM [data.qvd] (qvd);\n")
+    (tmp_path / "data.qvd").write_bytes(b"not a QVD and must not be inspected")
+    (root / "examples/link.qvd").symlink_to(tmp_path / "data.qvd")
+    (root / "examples/load.qvs").write_text(
+        f"INCLUDE [{outside}];\nLOAD Num#(Amount) FROM [link.qvd] (qvd);\n"
+    )
+    code, out, err = run_cli(capsys, ["app", "check", str(manifest), "--lint-scripts"])
+    assert code == 0, err
+    assert "PrivateOutside" not in out
+    report = json.loads(out)
+    lint = report["scriptLint"]["smoke"]
+    assert lint["includesNotVerified"] is True
+    assert "includes" not in lint
+    assert lint["notes"] == [
+        {
+            "code": "qvd_source_unverified",
+            "line": 2,
+            "interpretationCalls": [{"function": "Num#", "line": 2, "column": 6}],
+        }
+    ]
+
+
+def test_formula_check_reports_property_locations_without_formula_text(project, capsys):
+    root, manifest = project
+    (root / "examples/sheet.yaml").write_text(
+        SHEET.replace("Sum(SmokeValue)", "Sum(PrivateAmount) +"), encoding="utf-8"
+    )
+    code, out, err = run_cli(capsys, ["app", "check", str(manifest)])
+    assert code == 2, err
+    report = json.loads(out)
+    failure = next(row for row in report["failed"] if row["id"] == "targets.smoke.structure")
+    assert failure["locations"] == ["measures.total.expression"]
+    assert "missing operand" in failure["detail"]
+    assert "PrivateAmount" not in out + err
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_app_check_syntax_is_transient_and_uses_exact_candidate(
+    project, tmp_path, monkeypatch, capsys, rejected
+):
+    root, manifest = project
+    candidate = QVS.replace("\n", "\r\n").encode("utf-8")
+    (root / "examples/load.qvs").write_bytes(candidate)
+    cert_dir = tmp_path / "certs"
+    cert_dir.mkdir()
+    for name in ("root.pem", "client.pem", "client_key.pem"):
+        (cert_dir / name).touch()
+    policy = direct_policy(tmp_path, cert_dir)
+    policy.write_text(policy.read_text().replace('["read"]', '["read", "script_syntax"]'))
+    enable_policy(monkeypatch, policy)
+    observed = FakeDocumentSession(FakeDocument(), QVS)
+    calls = []
+    sessions = []
+
+    class Transient:
+        async def rpc(self, handle, method, params=None):
+            calls.append((handle, method))
+            if method == "CreateSessionApp":
+                return {"qHandle": 9, "qGenericId": "SessionApp_syntax"}
+            if method == "SetScript":
+                assert params[0].encode("utf-8") == candidate
+                return {}
+            assert method == "CheckScriptSyntax"
+            return {
+                "qErrors": [{"qLineInTab": 0, "qColInLine": 1, "privateMessage": "not output"}]
+                if rejected
+                else []
+            }
+
+    @asynccontextmanager
+    async def session(*args, **kwargs):
+        sessions.append(kwargs["app"])
+        yield Transient() if len(sessions) == 1 else observed
+
+    monkeypatch.setattr(certificate, "certificate_session", session)
+    args = ["app", "check", str(manifest), "--target", "smoke", "--check-script-syntax"]
+    code, out, err = run_cli(capsys, args)
+    assert code == (2 if rejected else 0), err
+    report = json.loads(out)
+    assert "not output" not in out + err
+    assert calls == [(-1, "CreateSessionApp"), (9, "SetScript"), (9, "CheckScriptSyntax")]
+    check_id = "targets.smoke.script.syntax"
+    assert check_id not in entry_ids(report["not_verified"])
+    exact = sha256(candidate).hexdigest()
+    normalized = sha256(QVS.encode("utf-8")).hexdigest()
+    tracked = next(row for row in report["passed"] if row["id"] == "targets.smoke.script.digest")
+    assert exact != normalized and tracked["detail"] == f"tracked sha256 {normalized}"
+    assert report["scriptSyntax"]["scriptSha256"] == exact
+    if rejected:
+        assert observed.opened == [] and len(sessions) == 1
+        assert check_id in entry_ids(report["failed"])
+        assert report["scriptSyntax"]["syntaxLocations"] == [{"qLineInTab": 0, "qColInLine": 1}]
+    else:
+        assert observed.opened == [APP] and len(sessions) == 2
+        assert report["status"] == "not_verified"  # Neither reload nor rendering was checked.
+        assert check_id in entry_ids(report["passed"])
+
+
+def test_app_check_syntax_requires_explicit_target_and_grant(
+    project, tmp_path, monkeypatch, capsys
+):
+    _, manifest = project
+    args = ["app", "check", str(manifest), "--check-script-syntax"]
+    code, _, err = run_cli(capsys, args)
+    assert code == 1 and "requires a policy-bound --target" in err
+    enable_policy(monkeypatch, direct_policy(tmp_path, tmp_path / "certs"))
+    code, _, err = run_cli(capsys, [*args, "--target", "smoke"])
+    assert code == 1 and "does not grant 'script_syntax'" in err
+
+
+def test_manifest_applies_qvd_prefix_assumption_only_to_its_target(tmp_path, capsys):
+    qvs = "LOAD Num#(Amount) AS Total FROM [$(vRoot)orders.qvd] (qvd);\n"
+    manifest = build_project(tmp_path / "repo", {"one": qvs, "two": qvs}, ["one", "two"])
+    schema = tmp_path / "orders.schema.json"
+    schema.write_text(
+        json.dumps(
+            {
+                "kind": "qlix/qvd-schema",
+                "schemaVersion": 1,
+                "fields": [{"name": "Amount", "type": "numeric"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, out, err = run_cli(
+        capsys,
+        [
+            "app",
+            "check",
+            str(manifest),
+            "--lint-scripts",
+            "--qvd-prefix",
+            "one.vRoot=lib://Finance/",
+            "--qvd-source",
+            f"one=lib://Finance/orders.qvd={schema}",
+            "--qvd-source",
+            f"two=lib://Finance/orders.qvd={schema}",
+        ],
+    )
+    assert code == 2, err
+    report = json.loads(out)
+    assert entry_ids(report["failed"]) == ["targets.one.script.lint"]
+    assert report["scriptLint"]["one"]["findings"][0]["code"] == "redundant_type_interpretation"
+    assert not report["scriptLint"]["two"]["findings"]
+    assert report["scriptLint"]["two"]["notes"][0]["code"] == "qvd_source_unverified"
+
+
+def test_ci_can_require_qvd_evidence_before_resolving_any_live_policy(project, capsys):
+    root, manifest = project
+    (root / "examples/load.qvs").write_text("LOAD Amount FROM [lib://Fixture/orders.qvd] (qvd);\n")
+    args = [
+        "app",
+        "check",
+        str(manifest),
+        "--lint-scripts",
+        "--require-qvd-evidence",
+        "--target",
+        "smoke",
+    ]
+    code, out, err = run_cli(capsys, args)
+    assert code == 2, err
+    report = json.loads(out)
+    assert "policy" not in report
+    assert report["scriptLint"]["smoke"]["findings"][0]["code"] == "qvd_evidence_missing"
+    evidence = report["scriptLint"]["smoke"]["qvdEvidence"]
+    assert evidence["missingBindings"][0]["uri"] == "lib://Fixture/orders.qvd"
+    assert evidence["missingBindings"][0]["firstLocation"]["file"].endswith("/examples/load.qvs")
+
+
+@pytest.mark.parametrize(
+    "mode", ["accepted", "rejected", "wrong_app", "wrong_endpoint", "wrong_digest", "no_grant"]
+)
+def test_sso_app_check_syntax_is_bound_to_policy_and_candidate(
+    mode, project, tmp_path, capsys, monkeypatch
+):
+    _, manifest = project
+    policy = sso_policy(tmp_path)
+    if mode != "no_grant":
+        policy.write_text(policy.read_text().replace('["read"]', '["read", "script_syntax"]'))
+    enable_policy(monkeypatch, policy)
+    calls = []
+
+    def ask(connection, **request):
+        assert connection == "work"
+        calls.append(request["op"])
+        if request["op"] == "status":
+            return {"url": ENDPOINT, "state": "ready"}
+        assert request["app"] == APP and request["endpoint"] == ENDPOINT
+        if request["op"] == "check_script_for_target":
+            assert request["text"] == QVS
+            return {
+                "endpoint": ENDPOINT if mode != "wrong_endpoint" else "https://else.invalid",
+                "appId": APP if mode != "wrong_app" else "wrong",
+                "syntax": {
+                    "valid": mode != "rejected",
+                    "errorCount": int(mode == "rejected"),
+                    "scriptSha256": sha256(QVS.encode()).hexdigest()
+                    if mode != "wrong_digest"
+                    else "wrong",
+                },
+            }
+        assert request["op"] == "preflight_app"
+        return preflight_reply()
+
+    monkeypatch.setattr(broker, "ask", ask)
+    code, out, err = run_cli(
+        capsys, ["app", "check", str(manifest), "--target", "smoke", "--check-script-syntax"]
+    )
+    expected = {"accepted": 0, "rejected": 2}.get(mode, 1)
+    assert code == expected, err
+    if mode == "no_grant":
+        assert not calls
+    elif mode == "accepted":
+        assert calls == ["status", "check_script_for_target", "status", "preflight_app"]
+        assert json.loads(out)["scriptSyntax"]["status"] == "accepted"
+    else:
+        assert calls == ["status", "check_script_for_target"]
+        if mode == "rejected":
+            assert json.loads(out)["scriptSyntax"]["status"] == "rejected"
+
+
+def test_lint_config_replays_target_scoped_metadata_from_another_directory(
+    project, tmp_path, monkeypatch, capsys
+):
+    root, manifest = project
+    evidence = tmp_path / "metadata"
+    evidence.mkdir()
+    schema = evidence / "orders.schema.json"
+    schema.write_text(
+        json.dumps(
+            {
+                "kind": "qlix/qvd-schema",
+                "schemaVersion": 1,
+                "fields": [{"name": "Amount", "type": "numeric"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = evidence / "lint.toml"
+    config.write_text(
+        'version = 1\n[targets.smoke.prefixes]\nvRoot = "lib://Finance/"\n'
+        '[targets.smoke.qvds]\n"lib://Finance/orders.qvd" = "orders.schema.json"\n',
+        encoding="utf-8",
+    )
+    (root / "examples/load.qvs").write_text("LOAD Num#(Amount) FROM [$(vRoot)orders.qvd] (qvd);\n")
+    monkeypatch.chdir(root)
+    code, out, err = run_cli(
+        capsys,
+        [
+            "app",
+            "check",
+            str(manifest),
+            "--lint-scripts",
+            "--require-qvd-evidence",
+            "--lint-config",
+            str(config),
+        ],
+    )
+    assert code == 2, err
+    report = json.loads(out)
+    assert report["lintConfig"] == {
+        "file": str(config.resolve()),
+        "sha256": sha256(config.read_bytes()).hexdigest(),
+    }
+    lint = report["scriptLint"]["smoke"]
+    assert [finding["code"] for finding in lint["findings"]] == ["redundant_type_interpretation"]
+    assert "qvdEvidence" not in lint
+    assert lint["qvdInputs"] == [
+        {"line": 1, "kind": "qvd-schema-json", "sha256": sha256(schema.read_bytes()).hexdigest()}
+    ]
+    schema.write_text(schema.read_text().replace('"numeric"', '"text"'), encoding="utf-8")
+    code, out, err = run_cli(
+        capsys,
+        [
+            "app",
+            "check",
+            str(manifest),
+            "--lint-scripts",
+            "--require-qvd-evidence",
+            "--lint-config",
+            str(config),
+        ],
+    )
+    assert code == 0, err
+    second = json.loads(out)
+    assert second["lintConfig"] == report["lintConfig"]
+    assert second["scriptLint"]["smoke"]["qvdInputs"][0]["sha256"] != lint["qvdInputs"][0]["sha256"]
+    assert not second["scriptLint"]["smoke"]["findings"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        'version = 1\nendpoint = "https://else.invalid"\n',
+        'version = 1\nreference = "../outside.json"\n',
+        'version = 1\nreference = "/outside.json"\n',
+        "version = 1\n[targets.other]\n",
+        'version = 1\n[targets.smoke.qvds]\n"lib://Finance/orders.qvd" = "orders.qvd"\n',
+        'version = 1\n[targets.smoke]\ncapabilities = ["script_save"]\n',
+        'version = 1\n[targets.smoke.prefixes]\n"v=lib://Foo/" = "lib://Bar/"\n',
+    ],
+)
+def test_lint_config_refuses_paths_or_settings_outside_static_evidence(
+    project, tmp_path, capsys, body
+):
+    _, manifest = project
+    evidence = tmp_path / "metadata"
+    evidence.mkdir()
+    config = evidence / "lint.toml"
+    config.write_text(body, encoding="utf-8")
+    code, out, err = run_cli(
+        capsys, ["app", "check", str(manifest), "--lint-scripts", "--lint-config", str(config)]
+    )
+    assert code == 1 and not out
+    assert "Lint config" in json.loads(err)["error"]
+
+
+def test_lint_config_refuses_metadata_symlink_outside_its_directory(project, tmp_path, capsys):
+    _, manifest = project
+    evidence = tmp_path / "metadata"
+    evidence.mkdir()
+    (tmp_path / "external.json").write_text("{}", encoding="utf-8")
+    (evidence / "linked.json").symlink_to(tmp_path / "external.json")
+    config = evidence / "lint.toml"
+    config.write_text('version = 1\nreference = "linked.json"\n', encoding="utf-8")
+    code, out, err = run_cli(
+        capsys, ["app", "check", str(manifest), "--lint-scripts", "--lint-config", str(config)]
+    )
+    assert code == 1 and not out
+    assert "stay within its directory" in json.loads(err)["error"]
+
+
+def test_lint_config_refuses_inline_evidence_overrides(project, tmp_path, capsys):
+    _, manifest = project
+    config = tmp_path / "lint.toml"
+    config.write_text("version = 1\n", encoding="utf-8")
+    code, _, err = run_cli(
+        capsys,
+        [
+            "app",
+            "check",
+            str(manifest),
+            "--lint-scripts",
+            "--lint-config",
+            str(config),
+            "--lint-ref",
+            "other.json",
+        ],
+    )
+    assert code == 1
+    assert "Do not combine" in json.loads(err)["error"]

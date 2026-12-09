@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal, cast, get_args
 
 FieldType = Literal["numeric", "date", "timestamp", "time", "interval", "text", "unknown"]
+EvidenceKind = Literal["qvd-xml-header", "qvd-schema-json"]
 
 MAX_HEADER_BYTES = 8 * 1024 * 1024
 MAX_SCHEMA_BYTES = MAX_HEADER_BYTES
@@ -65,6 +67,8 @@ class QvdHeader:
     table_name: str | None
     records: int | None
     fields: tuple[QvdField, ...]
+    evidence_kind: EvidenceKind
+    evidence_sha256: str
 
     def field_type(self, name: str) -> FieldType | None:
         """Return the type of a field using its exact Qlik name."""
@@ -135,7 +139,13 @@ def parse_qvd_header(data: bytes) -> QvdHeader:
         if records_text.isascii() and records_text.isdecimal() and len(records_text) <= 20
         else None
     )
-    return QvdHeader(table_name=table_name, records=records, fields=tuple(fields))
+    return QvdHeader(
+        table_name=table_name,
+        records=records,
+        fields=tuple(fields),
+        evidence_kind="qvd-xml-header",
+        evidence_sha256=sha256(xml).hexdigest(),
+    )
 
 
 def read_qvd_header(path: Path, *, max_bytes: int = MAX_HEADER_BYTES) -> QvdHeader:
@@ -219,4 +229,10 @@ def read_qvd_schema(path: Path) -> QvdHeader:
             raise QvdHeaderError("QVD schema has an invalid or duplicate field.")
         names.add(name)
         fields.append(QvdField(name, cast(FieldType, field_type)))
-    return QvdHeader(table_name=None, records=None, fields=tuple(fields))
+    return QvdHeader(
+        table_name=None,
+        records=None,
+        fields=tuple(fields),
+        evidence_kind="qvd-schema-json",
+        evidence_sha256=sha256(data).hexdigest(),
+    )

@@ -409,6 +409,55 @@ A first-reload attempt consumes a claim beside the creation receipt before the
 Engine call, so a different run directory cannot replay it. Afterward make a
 normal fresh frontend plan; do not reuse the first-reload plan.
 
+## Catch malformed sheet formulas before planning
+
+`qlix dsl compile SHEETS.yaml --check` rejects empty expressions, mismatched
+parentheses/braces, unterminated quotes, bracketed field names or block
+comments, and missing operands such as `Sum(Amount) +`. The offline check also
+covers explicit listbox title formulas. Diagnostics name the YAML property
+(e.g. `measures.total.expression`) and give positions relative to the formula
+body when possible, without echoing the formula. `dsl plan` uses
+the same compiler, so these failures also stop plan generation.
+
+This is not a grammar or a type checker. Formulas containing `$(...)` are left
+to the Engine because expansion can change their syntax. Use
+`qlix dsl validate-expressions SHEETS.yaml --app UUID --connection NAME` against
+the intended model for the Engine verdict, including function and field checks.
+
+### Require Engine validation before frontend review
+
+```sh
+qlix dsl plan SHEETS.yaml --app UUID --snapshot app.json --library library.json \
+  --check-expressions https://HOST/PROXY --connection work
+```
+
+This explicit mode first plans offline. If the result is reviewable, it sends
+that same YAML to the named broker for validation against the intended app.
+The broker must match the specified endpoint before opening an app. If the
+Engine rejects a formula, or a required field, variable or bookmark is missing,
+qlix prints `expressions_rejected` with property locations and exits **2**
+without emitting a plan hash. On acceptance, the same deterministic diff is
+still derived from the supplied snapshots (`offlineOnly: true`). The plan
+does not record that the live gate ran and is not a receipt for a future
+reload or apply. The broker must run a build that supports the option.
+
+For a policy-bound PEM target, the equivalent opt-in checks are:
+
+```sh
+qlix app frontend-plan Qlikfile.toml --target dev --check-expressions --output frontend.json
+qlix app plan Qlikfile.toml --target dev --check-expressions --output combined.json
+```
+
+The sheet-only command writes no review when formulas or dependencies fail.
+A successful sheet-only review does not record whether the gate was used.
+The combined command puts the result in `frontendChecks` and blocks the
+frontend phase on rejection. If the tracked script differs from the saved
+script, or no reload marker is available, the combined command defers the
+check rather than validating against a stale or unavailable model. Both
+commands refuse to use results if the observed script or reload marker changes
+while validating. No syntax check here reloads the app or verifies browser
+rendering.
+
 ## Check a load script against the installed Engine
 
 `qlix ref sync` records what the connected Engine reports for its own script
@@ -468,11 +517,46 @@ that copy, not proof it matches the server file. qlix never opens the Qlik libra
 or decodes QVD records. An unmapped library QVD is a `qvd_source_unverified`
 note, not a type finding. SQL and dynamic sources are not resolved. QVD field names are matched case-sensitively. For
 `RESIDENT`, lint carries forward only unchanged fields or aliases from an
-immediately preceding simple load whose table identity is clear. It does not
-infer a type through calculated expressions or preceding-load chains. The lint is
-text analysis, not a QVS parser: it does not replace `script check` or a reload.
+immediately preceding simple load whose table identity is clear. For stacked
+`LOAD` statements, lint starts at the innermost source and carries only
+unchanged fields and unambiguous aliases to the next layer. It does not infer a
+result type for a calculated field, a duplicate output, or a dynamic field
+list. This is text analysis, not a QVS parser; it does not replace `script check`
+or a reload.
 `--warn-only` downgrades every finding to a warning; `--strict` exits 2 on
 warnings too.
+
+To check a standalone loader and its local modules without a Qlikfile:
+
+```sh
+qlix script lint load.qvs --follow-includes --ref qlik-functions.json
+```
+
+The default still checks one file. With `--follow-includes`, the lint follows
+literal includes beneath the loader's directory, once per file. `status` and
+`findings` describe the loader itself; `includes` contains per-file results and
+`scope.status` is the overall verdict used for the exit code. Missing or cyclic
+local includes are failures (`lineageIssues`); dynamic and outside-directory
+includes remain `not_verified`. `--warn-only` also downgrades lineage findings
+in this standalone mode. Files are linted separately rather than expanded into
+a single script.
+
+If a QVD path starts with one directory variable, specify its effective
+value explicitly. For a `FROM [$(vRoot)orders.qvd] (qvd)` clause:
+
+```sh
+qlix script lint load.qvs \
+  --qvd-prefix 'vRoot=lib://Finance Data/archive/' \
+  --qvd-source 'lib://Finance Data/archive/orders.qvd=orders.schema.json'
+```
+
+This substitutes only the leading variable and looks up the resulting URI in
+explicit local bindings. It doesn't evaluate `SET`/`LET`, fetch the library
+file, or expand the rest of the script. Supply the actual effective prefix for
+the environment being checked. The report records both the assumption and
+where it was used; the type findings are conditional on that assumption.
+In offline `app check --lint-scripts`, use the existing target-qualified form,
+for example `--qvd-prefix 'dev.vRoot=lib://Finance Data/archive/'`.
 
 ### Replay type checks without moving the QVD
 
@@ -493,8 +577,145 @@ The `qlix/qvd-schema` file contains field names and types only: no rows, symbol
 values, table name, record count, source path or connection details. Field
 names can still be sensitive; share the snapshot only with authorized users.
 `--output` writes a new private `.json` file and refuses to overwrite an existing
-file. Refresh the snapshot when the real QVD schema changes; the lint does
+file. `app check --lint-scripts` accepts the same snapshot in a target-scoped
+binding. Refresh the snapshot when the real QVD schema changes; the lint does
 not compare the snapshot with the live file.
+
+### Gate all tracked scripts and sheets in CI
+
+```sh
+qlix app check Qlikfile.toml --lint-scripts --lint-ref qlix-functions.json \
+  --qvd-source 'dev=lib://Finance Data/archive/orders.qvd=./fixtures/orders.qvd'
+```
+
+This adds each target's script lint to the normal manifest, sheet compile and
+lineage checks. It lints the main script and each local `INCLUDE` already
+resolved by lineage within the Qlikfile directory, once per target. The
+included files have separate reports under `scriptLint.<target>.includes`,
+with positions relative to each file; `scope` reports the number of files
+checked and the combined lint status. No type information flows across
+includes. Dynamic and external includes remain unverified, and automatically
+resolved local QVD paths cannot leave that directory. Explicit QVD bindings
+are scoped by the target name, even if two targets
+use the same library URI. `--lint-ref` is optional and explicit: without it,
+function lookup and arity are not verified. See `scriptLint` for per-target
+findings. Errors fail the check (exit **2**); warnings and unverified QVD
+sources are reported separately and do not fail it. A lint error blocks any
+requested `--target` live preflight before qlix resolves credentials. This
+option does not run Engine script syntax validation or prove a reload.
+
+For repeatable CI runs, put the inputs in a separate `lint-evidence.toml`:
+
+```toml
+version = 1
+reference = "qlix-functions.json"
+
+[targets.dev.prefixes]
+vRoot = "lib://Finance Data/archive/"
+
+[targets.dev.qvds]
+"lib://Finance Data/archive/orders.qvd" = "orders.schema.json"
+```
+
+```sh
+qlix app check Qlikfile.toml --lint-scripts --lint-config lint-evidence.toml --require-qvd-evidence
+```
+
+This file accepts only catalogue and schema JSON paths relative to its own
+directory; absolute paths and symlinks that escape it are refused. It does not
+accept QVD data files, endpoints, credentials or grants. Target names must
+exist in the Qlikfile; a selected live target loads only its own QVD schemas.
+Choose either the file or individual `--lint-ref`, `--qvd-source` and
+`--qvd-prefix` options, not both. The report records the config file's
+SHA-256, not an attestation that the snapshots match the live files. Each
+script lint report also records `reference.sha256` for the catalogue it read
+and `qvdInputs` with a line, evidence kind and SHA-256 for each metadata input.
+For a schema snapshot, the digest covers the exact JSON bytes; for a local QVD,
+it covers just the XML prefix before the NUL terminator, never the records.
+
+To fail CI instead of merely noting missing header evidence, add
+`--require-qvd-evidence` alongside `--lint-scripts`. For standalone `script
+lint`, the same option implies `--follow-includes` and is incompatible with
+`--warn-only`. Missing, unreadable or unresolved metadata for recognized
+`FROM ... (qvd)` clauses is reported as `qvd_evidence_missing` and exits **2**.
+An unchecked include also blocks this mode, because it could hide a QVD load.
+This requires readable metadata, not proof of every field's type or of the
+snapshot matching a live source.
+
+When metadata is missing, `qvdEvidence` provides a deduplicated checklist:
+`missingPrefixes` identifies a variable for `--qvd-prefix`, and
+`missingBindings` identifies a literal URI for `--qvd-source`. Each entry
+includes its occurrence count and first reported file/line. In `app check`
+this checklist is per target and includes locally resolved include files.
+`otherMissingOccurrences` counts loads still requiring manual inspection, such
+as complex expansions or unavailable local files. The checklist does not infer
+prefix values or copy QVD records.
+
+Use `interpretationCalls` to prioritize missing metadata: it counts direct
+`Num#`, `Date#`, `Timestamp#` and `Time#` calls on fields of the `LOAD` that directly reads the QVD. The `notes` include the call positions; calls on unresolved
+paths also count in `otherInterpretationCalls`. These are **checks waiting for
+metadata**, not conversion errors. The report does not include formula text or
+field values.
+
+CI can also require the Engine verdict without creating a deployment plan:
+
+```sh
+qlix app check Qlikfile.toml --target dev --lint-scripts --check-script-syntax
+```
+
+This explicit live mode requires `read` and `script_syntax` in trusted policy
+for the selected PEM or browser-SSO target. For SSO, use a ready broker that
+supports the command; it verifies the policy endpoint and app route before
+opening an Engine connection. qlix does the offline checks first, then
+verifies the exact tracked QVS in a transient app. A rejection is reported
+under `scriptSyntax` and exits **2** without opening the persistent app. On
+acceptance qlix continues with normal live preflight. `scriptSyntax.scriptSha256`
+hashes the exact script bytes checked, while the tracked-script comparison
+ignores a UTF-8 BOM and normalizes line endings. These digests can differ.
+Neither step reloads or saves the app, and a successful syntax check does not
+verify reload or browser rendering.
+
+### Require Engine syntax acceptance before script review
+
+```sh
+qlix script plan candidate.qvs --app UUID --connection work --check-syntax --output plan.json
+```
+
+This explicit mode sends the exact candidate to the broker's Engine for
+`CheckScriptSyntax` in a temporary session app. No reload or persistent save.
+On syntax rejection, qlix reports `syntax_rejected` with an error count and available positions, exits
+**2**, does not open the persistent app, and writes no plan. On acceptance,
+qlix reads the target script hash and binds `syntaxChecked: true` into the plan
+hash. `script apply` still checks changed scripts before saving. Without the
+flag, planning sends only the target identifier, not the script. For `--app`,
+use a browser broker running a build that supports the check. To bind the plan
+to a Qlikfile target instead (PEM or SSO):
+
+```sh
+qlix script plan load.qvs --qlikfile Qlikfile.toml --target dev \
+  --check-syntax --output plan.json
+```
+
+The target's trusted policy must grant both `read` and `script_syntax`. The
+latter permits staging the candidate in a separate transient Engine app only;
+it neither grants `script_save` nor permits a reload. SSO checks the policy
+endpoint and app UUID in the receiving broker. For PEM, the certificate files
+must be outside the tracked workspace. This adds SSO planning only; it does
+not change `script apply` routing or write permissions.
+
+For a combined review, use `app plan --check-script-syntax` with the same
+policy grants. A syntax rejection exits **2** before the persistent app is
+opened and no combined plan is written. On acceptance the nested `scriptPlan`
+records `syntaxChecked: true`. You can combine this with `--check-expressions`:
+changed scripts get syntax-checked now, but frontend validation stays deferred
+until the subsequent plan can inspect the loaded model.
+
+Both `script check` and checked planning preserve the Engine's numeric
+coordinates in `syntaxLocations` when available (`qTabIx`, `qLineInTab`,
+`qColInLine`, `qTextPos`, `qErrLen` and optional `qSecondaryFailure`). These are
+QIX coordinates, not editor line numbers: `qLineInTab` is relative to the script
+section. The report lists at most 50 locations and never includes raw
+messages, script excerpts or section names.
 
 ## Expose read-only tools to an agent over MCP
 
