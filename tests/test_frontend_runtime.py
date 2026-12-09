@@ -654,6 +654,28 @@ def test_array_merge_preserves_defaults_only_for_stable_member_order():
     assert all("engineDefault" not in item for item in reordered)
 
 
+def test_retiring_nested_array_member_setting_preserves_unowned_leaves():
+    previous = [
+        {
+            "qLibraryId": "measure-a",
+            "qDef": {
+                "textAlign": {"auto": False, "align": "right"},
+                "columnWidth": {"type": "pixels", "width": 160},
+            },
+        }
+    ]
+    observed = copy.deepcopy(previous)
+    observed[0]["qDef"]["textAlign"]["engineDefault"] = "untouched"
+    desired = [{"qLibraryId": "measure-a", "qDef": {}}]
+
+    merged, conflicts = _merge_target(desired, observed, previous, previous_observed=observed)
+
+    assert conflicts == []
+    assert merged == [
+        {"qLibraryId": "measure-a", "qDef": {"textAlign": {"engineDefault": "untouched"}}}
+    ]
+
+
 @pytest.mark.parametrize(
     "member",
     [
@@ -691,7 +713,8 @@ def test_array_merge_falls_back_for_duplicate_or_missing_member_identities():
         assert all("engineDefault" not in item for item in merged)
 
 
-def test_first_claim_of_conflicting_array_member_value_is_a_plan_conflict():
+@pytest.fixture
+def inline_table():
     spec = parse_spec(
         {
             "version": 1,
@@ -730,6 +753,11 @@ def test_first_claim_of_conflicting_array_member_value_is_a_plan_conflict():
         "modelFields": list(doc.model_fields),
     }
     library = {"appId": APP, "masterLibraryComplete": True, "masters": {}}
+    return doc, spec, snapshot, library
+
+
+def test_first_claim_of_conflicting_array_member_value_is_a_plan_conflict(inline_table):
+    doc, spec, snapshot, library = inline_table
     initial = (
         spec,
         snapshot,
@@ -753,6 +781,71 @@ def test_first_claim_of_conflicting_array_member_value_is_a_plan_conflict():
     object_row = next(row for row in plan["entities"] if row["id"] == object_id)
     assert object_row["action"] == "conflict"
     assert any(item["path"].endswith("/qBrutalSum") for item in object_row["collisions"])
+
+
+@pytest.mark.parametrize("retains_alignment", [False, True])
+def test_apply_verifies_column_setting_removal(inline_table, monkeypatch, retains_alignment):
+    doc, spec, snapshot, library = inline_table
+    object_id = "sample__sheet__main__obj__sales_table"
+
+    def alignment(properties):
+        return properties["qHyperCubeDef"]["qMeasures"][0]["qDef"]["textAlign"]
+
+    normalize = doc.normalized
+
+    def normalize_alignment(properties):
+        result = normalize(properties)
+        if result["qInfo"]["qId"] == object_id:
+            settings = alignment(result)
+            settings["engineDefault"] = "untouched"
+            if "align" not in settings:
+                settings["post_update_default"] = True
+            if retains_alignment:
+                settings.setdefault("align", "right")
+        return result
+
+    monkeypatch.setattr(doc, "normalized", normalize_alignment)
+    with_alignment = spec.model_dump(mode="json")
+    with_alignment["sheets"]["main"]["objects"]["sales_table"]["columns"] = {
+        "sales": {"align": "right"}
+    }
+    initial_spec = parse_spec(with_alignment)
+    initial = (
+        initial_spec,
+        snapshot,
+        library,
+        plan_frontend(initial_spec, snapshot, app_id=APP, library_snapshot=library),
+    )
+    baseline = run_apply(doc, initial)["baseline"]
+    assert alignment(doc.props[object_id]) == {
+        "auto": False,
+        "align": "right",
+        "engineDefault": "untouched",
+    }
+    changed = saved_inputs(doc, spec, baseline)
+    update = next(row for row in changed[3]["entities"] if row["id"] == object_id)
+    assert update["action"] == "update"
+    assert alignment(update["properties"]) == {"engineDefault": "untouched"}
+
+    if retains_alignment:
+        with pytest.raises(ApplyError, match="did not retain intended properties"):
+            run_apply(doc, changed, baseline=baseline)
+        assert doc.saves == 1
+        assert doc.records[-1]["status"] == "failed"
+        assert doc.records[-1]["saveAttempted"] is False
+    else:
+        applied = run_apply(doc, changed, baseline=baseline)
+        assert applied["saved"] is True
+        assert alignment(doc.props[object_id]) == {
+            "engineDefault": "untouched",
+            "post_update_default": True,
+        }
+        assert saved_inputs(doc, spec, applied["baseline"])[3]["summary"] == {
+            "create": 0,
+            "update": 0,
+            "noop": 2,
+            "conflict": 0,
+        }
 
 
 def test_additive_normalization_is_not_permission_to_change_declared_values(inputs):

@@ -560,6 +560,37 @@ def _list_member_identity(value: Any) -> tuple[str, ...] | None:
     return None
 
 
+def _same_ordered_members(first: list[Any], *others: list[Any]) -> bool:
+    identities = [_list_member_identity(item) for item in first]
+    return (
+        None not in identities
+        and len(set(identities)) == len(identities)
+        and all(identities == [_list_member_identity(item) for item in items] for items in others)
+    )
+
+
+def matches_reviewed_write(desired: Any, actual: Any, *, before: Any) -> bool:
+    """Check intended values and removals, allowing genuinely additive Engine defaults."""
+
+    def retains_removed(old: Any, target: Any, live: Any) -> bool:
+        if isinstance(old, dict) and isinstance(target, dict) and isinstance(live, dict):
+            return any(
+                key not in target or retains_removed(old[key], target[key], live[key])
+                for key in old.keys() & live.keys() - GENERATED_OBJECT_KEYS
+            )
+        if (
+            isinstance(old, list)
+            and isinstance(target, list)
+            and isinstance(live, list)
+            and _same_ordered_members(target, old)
+        ):
+            # matches_declared already verified the length of every target array.
+            return any(retains_removed(a, b, c) for a, b, c in zip(old, target, live, strict=True))
+        return False
+
+    return matches_declared(desired, actual) and not retains_removed(before, desired, actual)
+
+
 def _merge_target(
     desired: Any,
     current: Any,
@@ -583,12 +614,31 @@ def _merge_target(
             for key in sorted(set(old) - set(desired) - GENERATED_OBJECT_KEYS):
                 if key not in merged or key not in observed:
                     continue
-                if _same_property_value(merged[key], observed[key]):
+                live_value, old_value, observed_value = merged[key], old[key], observed[key]
+                key_path = _pointer(path, key)
+                if (
+                    isinstance(live_value, dict)
+                    and isinstance(old_value, dict)
+                    and isinstance(observed_value, dict)
+                ):
+                    # A dropped dictionary can contain Engine-owned leaves at any depth.
+                    remainder, issues = _merge_target(
+                        {},
+                        live_value,
+                        old_value,
+                        path=key_path,
+                        previous_observed=observed_value,
+                        retire_missing=True,
+                    )
+                    conflicts.extend(issues)
+                    if remainder:
+                        merged[key] = remainder
+                    else:
+                        merged.pop(key)
+                elif _same_property_value(live_value, observed_value):
                     merged.pop(key)
                 else:
-                    conflicts.append(
-                        _change(_pointer(path, key), observed[key], merged[key], True, True)
-                    )
+                    conflicts.append(_change(key_path, observed_value, live_value, True, True))
         for key in sorted(desired):
             if key in GENERATED_OBJECT_KEYS and key in merged:
                 # Keep the Engine's own value: qlix does not own client cell IDs.
@@ -610,35 +660,26 @@ def _merge_target(
         and isinstance(current, list)
         and isinstance(previous, list)
         and isinstance(previous_observed, list)
-        and len(desired) == len(current) == len(previous) == len(previous_observed)
+        and _same_ordered_members(desired, current, previous, previous_observed)
     ):
-        desired_ids = [_list_member_identity(item) for item in desired]
-        current_ids = [_list_member_identity(item) for item in current]
-        previous_ids = [_list_member_identity(item) for item in previous]
-        observed_ids = [_list_member_identity(item) for item in previous_observed]
-        if (
-            all(identity is not None for identity in desired_ids)
-            and desired_ids == current_ids == previous_ids == observed_ids
-            and len(set(desired_ids)) == len(desired_ids)
+        merged_items = []
+        conflicts = []
+        for index, (want_item, current_item, old_item, observed_item) in enumerate(
+            zip(desired, current, previous, previous_observed, strict=True)
         ):
-            merged_items = []
-            conflicts = []
-            for index, (want_item, current_item, old_item, observed_item) in enumerate(
-                zip(desired, current, previous, previous_observed, strict=True)
-            ):
-                merged_item, issues = _merge_target(
-                    want_item,
-                    current_item,
-                    old_item,
-                    True,
-                    True,
-                    _pointer(path, str(index)),
-                    previous_observed=observed_item,
-                    retire_missing=True,
-                )
-                merged_items.append(merged_item)
-                conflicts.extend(issues)
-            return merged_items, conflicts
+            merged_item, issues = _merge_target(
+                want_item,
+                current_item,
+                old_item,
+                True,
+                True,
+                _pointer(path, str(index)),
+                previous_observed=observed_item,
+                retire_missing=True,
+            )
+            merged_items.append(merged_item)
+            conflicts.extend(issues)
+        return merged_items, conflicts
     if cp:
         if _same_property_value(current, desired):
             return copy.deepcopy(current), []

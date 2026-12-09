@@ -19,6 +19,7 @@ from .planner import (
     _target_index,
     canonical_json,
     matches_declared,
+    matches_reviewed_write,
     ownership_baseline,
     plan_frontend,
     preserve_unmanaged_cells,
@@ -677,6 +678,8 @@ def _check_transition(
     create: bool,
     parent: str | None,
     parent_properties: dict[str, Any] | None = None,
+    *,
+    reviewed_before: dict[str, Any] | None,
 ) -> None:
     group = "masters" if kind in {"dimension", "measure"} else "objects"
     for category in ("objects", "masters"):
@@ -691,7 +694,7 @@ def _check_transition(
                 before[category][other]
             ) != canonical_json(after[category][other]):
                 raise ApplyError(f"Unrelated live properties changed during mutation: {other}.")
-    if not matches_declared(desired, after[group].get(key)):
+    if not matches_reviewed_write(desired, after[group].get(key), before=reviewed_before):
         raise ApplyError(f"Engine did not retain intended properties: {key}.")
     if parent_properties is not None and (
         parent is None or not matches_declared(parent_properties, after["objects"].get(parent))
@@ -746,6 +749,8 @@ async def _apply_scheduled_entity(
     unchanged.
     """
     key, kind = entity["id"], entity["kind"]
+    group = "masters" if kind in {"dimension", "measure"} else "objects"
+    reviewed_before = record["backup"][group].get(key)
     parent = entity.get("parentId", entity["sheetId"])
     create = entity["action"] == "create" and key not in {
         **state["objects"],
@@ -758,10 +763,7 @@ async def _apply_scheduled_entity(
     if kind == "sheet" and create:
         props["cells"] = []
     # A second sheet operation installs its final cells; duplicate final writes are no-ops.
-    if not create and matches_declared(
-        props,
-        (state["masters"] if kind in {"dimension", "measure"} else state["objects"])[key],
-    ):
+    if not create and matches_reviewed_write(props, state[group][key], before=reviewed_before):
         return state
     fresh = await capture_live(doc)
     if canonical_json(fresh) != canonical_json(state):
@@ -816,6 +818,7 @@ async def _apply_scheduled_entity(
         create,
         parent,
         parent_properties,
+        reviewed_before=reviewed_before,
     )
     new_state = after
     attempt["status"] = "verified"
