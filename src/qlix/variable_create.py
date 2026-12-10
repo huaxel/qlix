@@ -16,7 +16,7 @@ from .policy import (
     DirectWriteBusyError,
     ResolvedTarget,
     TargetRequest,
-    open_direct_session,
+    direct_sessions,
     resolve_target,
 )
 
@@ -55,7 +55,23 @@ def reviewed(target: ResolvedTarget, data: bytes) -> dict[str, str]:
     return result
 
 
+class _SaveUnverifiedError(RuntimeError):
+    """The Engine acknowledged DoSave, but the reopened outcome was not verified."""
+
+
+async def _definitions_match(
+    session: EngineSession, doc: Document, variables: dict[str, str]
+) -> bool:
+    observed = {
+        row["name"]: row["definition"]
+        for row in await list_variables(session, doc)
+        if not row.get("scriptCreated")
+    }
+    return all(observed.get(name) == definition for name, definition in variables.items())
+
+
 async def create(session: EngineSession, doc: Document, variables: dict[str, str]) -> None:
+    """Create and save once in the writing session; the caller must verify after reopening."""
     existing = {v["name"].casefold() for v in await list_variables(session, doc)}
     for name in variables:
         if name.casefold() in existing or await doc.variable_exists(name):
@@ -76,8 +92,7 @@ async def create(session: EngineSession, doc: Document, variables: dict[str, str
         handle = returned.get("qHandle") if isinstance(returned, dict) else None
         if type(handle) is not int or handle <= 0:
             raise ValueError("Creation unacknowledged; inspect before retrying.")
-    rows = {v["name"]: v["definition"] for v in await list_variables(session, doc)}
-    if any(rows.get(n) != d for n, d in variables.items()):
+    if not await _definitions_match(session, doc, variables):
         raise ValueError("Variable readback mismatch; save not attempted.")
     await doc.do_save()
 
@@ -92,9 +107,22 @@ async def run(manifest: Path, target_name: str, payload: Path) -> None:
         operation=VARIABLE_CREATE,
     )
     values = reviewed(target, payload.read_bytes())
-    async with open_direct_session(target, VARIABLE_CREATE) as session:
-        doc = await session.open_doc(str(target.app_id))
-        await create(session, doc, values)
+    app = str(target.app_id)
+    acknowledged = False
+    with direct_sessions(target, VARIABLE_CREATE) as connect:
+        try:
+            async with connect() as writer:
+                await create(writer, await writer.open_doc(app), values)
+                acknowledged = True
+            async with connect() as reader:
+                verified = await _definitions_match(reader, await reader.open_doc(app), values)
+        except Exception as exc:
+            if acknowledged:
+                # Includes writer cleanup and a failure to open the verification session.
+                raise _SaveUnverifiedError from exc
+            raise
+        if not verified:
+            raise _SaveUnverifiedError
 
 
 def run_command(manifest: Path, target_name: str, payload: Path) -> int:
@@ -102,6 +130,11 @@ def run_command(manifest: Path, target_name: str, payload: Path) -> int:
         asyncio.run(run(manifest, target_name, payload))
     except DirectWriteBusyError:
         message = "Endpoint is busy; no variables were created."
+    except _SaveUnverifiedError:
+        message = (
+            "Save acknowledged, but the requested definitions could not be verified after reopen; "
+            "inspect the target before retrying."
+        )
     except Exception as exc:
         # Do not echo definitions, server responses, or credential paths.
         message = (

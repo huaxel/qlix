@@ -1,3 +1,4 @@
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from hashlib import sha256
@@ -8,8 +9,8 @@ import pytest
 
 from qlix import app_reload
 from qlix.engine import certificate
-from qlix.engine.client import QlikSessionLimitError
-from qlix.engine.reload import ReloadUncertainError
+from qlix.engine.client import Document, QlikEngineError, QlikSessionLimitError
+from qlix.engine.reload import ReloadUncertainError, reload_open_document
 from qlix.policy import DirectProfile, ResolvedTarget
 
 APP = UUID("00000000-0000-0000-0000-000000000001")
@@ -22,10 +23,16 @@ SCRIPT = "LET x = 1;"
     [
         (None, "verified", ["reload", "save"], None),
         ("drift", None, [], app_reload.ReloadCheckError),
+        ("setup_refused", None, [], QlikEngineError),
+        ("journal_write_failed", None, [], OSError),
+        ("script_changed_during_setup", None, [], app_reload.ReloadCheckError),
+        ("model_changed_during_setup", None, [], app_reload.ReloadCheckError),
         ("reload_lost", "reload_attempted", ["reload"], ReloadUncertainError),
         ("reload_limited", "reload_attempted", ["reload"], ReloadUncertainError),
         ("unknown_diagnostics", "reload_attempted", ["reload"], ReloadUncertainError),
         ("missing_field", "reload_acknowledged", ["reload"], app_reload.ReloadCheckError),
+        ("invalid_field", "reload_acknowledged", ["reload"], QlikEngineError),
+        ("invalid_reopened_field", "save_acknowledged", ["reload", "save"], QlikEngineError),
         ("no_timestamp", "reload_acknowledged", ["reload"], app_reload.ReloadCheckError),
         ("save_lost", "save_attempted", ["reload", "save"], OSError),
         ("stale_reopen", "save_acknowledged", ["reload", "save"], app_reload.ReloadCheckError),
@@ -52,47 +59,70 @@ async def test_guarded_reload_phases(
     }
     calls = []
     opens = 0
+    configured = False
+    observed_running = asyncio.Event()
     timestamp = None if first_reload else "before"
     journal = tmp_path / "journal.json"
     claim = tmp_path / "first-reload.json" if first_reload else None
 
     async def get_script(session, handle):
-        return "edited" if fault == "drift" else SCRIPT
-
-    async def layout():
-        return {
-            "qLastReloadTime": "before" if fault == "stale_reopen" and opens == 2 else timestamp,
-            "qHasData": timestamp is not None,
-            "qIsOpenedWithoutData": False,
-        }
-
-    async def tables():
-        return {"qtr": [] if timestamp is None else [{"qName": "Smoke"}], "qk": []}
-
-    async def field_exists(field):
-        assert field == "SmokeValue"
-        return fault != "missing_field"
+        if fault == "drift" or (configured and fault == "script_changed_during_setup"):
+            return "edited"
+        return SCRIPT
 
     async def open_doc(app):
         assert app == str(APP)
-        return SimpleNamespace(
-            handle=7, get_app_layout=layout, get_tables_and_keys=tables, field_exists=field_exists
-        )
+        return Document(SimpleNamespace(rpc=rpc), 7, app)
 
-    async def rpc(handle, method, params, timeout_ms):
-        nonlocal timestamp
-        assert fault in {"unknown_diagnostics", "reload_limited"}
+    async def rpc(handle, method, params=None, timeout_ms=None):
+        nonlocal configured, timestamp
+        if method == "GetAppLayout":
+            stamp = "before" if fault == "stale_reopen" and opens == 2 else timestamp
+            return {
+                "qLayout": {
+                    "qLastReloadTime": stamp,
+                    "qHasData": timestamp is not None,
+                    "qIsOpenedWithoutData": False,
+                }
+            }
+        if method == "GetTablesAndKeys":
+            return {"qtr": [] if timestamp is None else [{"qName": "Smoke"}], "qk": []}
+        if method == "GetField":
+            assert handle == 7 and params == ["SmokeValue"]
+            if fault == "missing_field":
+                return {"qReturn": None}
+            if fault == "invalid_field" or (fault == "invalid_reopened_field" and opens == 2):
+                return {"qReturn": {"qHandle": -1}}
+            return {"qReturn": {"qHandle": 42}}
         if method == "ConfigureReload":
+            if fault == "setup_refused":
+                raise QlikEngineError("setup unavailable")
+            configured = True
+            if fault == "model_changed_during_setup":
+                timestamp = "another reload"
             return {}
         if method == "DoReloadEx":
-            assert json.loads(journal.read_text())["stage"] == "reload_attempted"
+            assert configured and json.loads(journal.read_text())["stage"] == "reload_attempted"
+            if claim is not None:
+                assert json.loads(claim.read_bytes())["status"] == "attempted"
             calls.append("reload")
             if fault == "reload_limited":
                 raise QlikSessionLimitError("private refusal")
-            timestamp = "after"
-            return {"qResult": {"qSuccess": True, "qFailureData": {"otherDiagnostic": "private"}}}
+            if fault == "reload_lost":
+                raise ConnectionError("lost reply")
+            if fault is None:
+                await observed_running.wait()
+            if fault != "no_timestamp":
+                timestamp = "after"
+            if fault == "unknown_diagnostics":
+                return {
+                    "qResult": {"qSuccess": True, "qFailureData": {"otherDiagnostic": "private"}}
+                }
+            return {"qResult": {"qSuccess": True}}
         assert method == "GetProgress" and handle == -1 and params == [0]
-        return {"qProgressData": {"qFinished": True, "qErrorData": []}}
+        finished = fault is not None or observed_running.is_set()
+        observed_running.set()
+        return {"qProgressData": {"qFinished": finished, "qErrorData": []}}
 
     @asynccontextmanager
     async def session(endpoint, directory, *, app, **kwargs):
@@ -101,20 +131,18 @@ async def test_guarded_reload_phases(
         opens += 1
         yield SimpleNamespace(open_doc=open_doc, rpc=rpc)
 
+    if fault == "journal_write_failed":
+
+        def fail_journal(path, value, **kwargs):
+            assert path == journal and value["stage"] == "reload_attempted" and configured
+            raise OSError("could not install journal")
+
+        monkeypatch.setattr(app_reload, "durable_json", fail_journal)
+
     messages = []
 
-    async def reload(session, handle, *, on_progress):
-        nonlocal timestamp
-        assert json.loads(journal.read_text())["stage"] == "reload_attempted"
-        if claim is not None:
-            assert json.loads(claim.read_bytes())["status"] == "attempted"
-        calls.append("reload")
-        on_progress(False, 0)
-        if fault == "reload_lost":
-            raise ReloadUncertainError("lost reply")
-        on_progress(True, 0)
-        if fault != "no_timestamp":
-            timestamp = "after"
+    async def reload(session, handle, **kwargs):
+        await reload_open_document(session, handle, poll_seconds=0.005, timeout_seconds=2, **kwargs)
 
     async def save(session, handle):
         assert json.loads(journal.read_text())["stage"] == "save_attempted"
@@ -124,8 +152,7 @@ async def test_guarded_reload_phases(
 
     monkeypatch.setattr(certificate, "certificate_session", session)
     monkeypatch.setattr(app_reload, "get_script", get_script)
-    if fault not in {"unknown_diagnostics", "reload_limited"}:
-        monkeypatch.setattr(app_reload, "reload_open_document", reload)
+    monkeypatch.setattr(app_reload, "reload_open_document", reload)
     monkeypatch.setattr(app_reload, "save_script", save)
     if error is None:
         report = await app_reload._execute(
@@ -164,8 +191,13 @@ async def test_guarded_reload_phases(
             await app_reload._execute(
                 target, plan, ("SmokeValue",), another_run, first_reload_claim=claim
             )
+        assert opens == 1 and not (another_run / "journal.json").exists()
     assert calls == operations
     assert (json.loads(journal.read_text())["stage"] if journal.exists() else None) == stage
+    if claim is not None:
+        assert claim.exists() is ("reload" in operations)
+    if fault == "drift":
+        assert not configured  # Even setup is refused on known drift.
 
 
 def test_reload_cli_requires_exact_noop_review_and_grant(tmp_path, monkeypatch, capsys):

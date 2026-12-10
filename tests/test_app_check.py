@@ -1096,8 +1096,11 @@ def test_app_check_syntax_is_transient_and_uses_exact_candidate(
             if method == "CreateSessionApp":
                 return {"qHandle": 9, "qGenericId": "SessionApp_syntax"}
             if method == "SetScript":
-                assert params[0].encode("utf-8") == candidate
+                self.staged = params[0]
+                assert self.staged.encode("utf-8") == candidate
                 return {}
+            if method == "GetScript":
+                return {"qScript": self.staged}
             assert method == "CheckScriptSyntax"
             return {
                 "qErrors": [{"qLineInTab": 0, "qColInLine": 1, "privateMessage": "not output"}]
@@ -1116,7 +1119,12 @@ def test_app_check_syntax_is_transient_and_uses_exact_candidate(
     assert code == (2 if rejected else 0), err
     report = json.loads(out)
     assert "not output" not in out + err
-    assert calls == [(-1, "CreateSessionApp"), (9, "SetScript"), (9, "CheckScriptSyntax")]
+    assert calls == [
+        (-1, "CreateSessionApp"),
+        (9, "SetScript"),
+        (9, "GetScript"),
+        (9, "CheckScriptSyntax"),
+    ]
     check_id = "targets.smoke.script.syntax"
     assert check_id not in entry_ids(report["not_verified"])
     exact = sha256(candidate).hexdigest()

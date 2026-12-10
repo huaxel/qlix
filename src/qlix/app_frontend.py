@@ -155,12 +155,15 @@ async def _apply(
     directory: Path,
     *,
     progress: Callable[[str], None] = lambda _: None,
-    on_leased: Callable[[], None] | None = None,
+    on_prepared: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     binding = _binding(target)
     journal = RecoveryJournal(directory, binding["endpoint"])
 
     def checkpoint(record: dict[str, Any]) -> None:
+        if record["status"] == "prepared" and on_prepared is not None:
+            # Claim the combined phase only after its read-only admission passes.
+            on_prepared()
         if record["status"] == "verified":
             # The runtime verified its own session only; no ownership evidence yet.
             record = {k: v for k, v in record.items() if k != "baseline"}
@@ -177,20 +180,19 @@ async def _apply(
             if last["status"] == "verified":
                 progress(f"Write {len(attempts)} passed readback ({last['action']} {last['kind']})")
 
-    with direct_sessions(target, FRONTEND_APPLY, on_acquired=on_leased) as connect:
+    with direct_sessions(target, FRONTEND_APPLY) as connect:
         progress("Checking live frontend against the reviewed plan")
         async with connect() as session:
             doc = await session.open_doc(binding["appId"])
-            if await _model_state(session, doc, review["scriptSha256"]) != review["lastReloadTime"]:
-                raise ReviewError("App reload time changed after frontend review.")
 
-            async def check_before_save() -> None:
+            async def verify_target() -> None:
                 if (
                     await _model_state(session, doc, review["scriptSha256"])
                     != review["lastReloadTime"]
                 ):
-                    raise ReviewError("App reload time changed before frontend save.")
+                    raise ReviewError("App reload time changed after frontend review.")
 
+            await verify_target()
             result = await apply_frontend(
                 doc,
                 spec,
@@ -201,7 +203,7 @@ async def _apply(
                 checkpoint=checkpoint,
                 baseline=review["baseline"],
                 library_snapshot=review["library"],
-                before_save=check_before_save,
+                verify_target=verify_target,
                 progress=progress,
             )
         progress("Reopening the app to verify the frontend against the plan")

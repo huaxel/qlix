@@ -222,15 +222,38 @@ from individual writes that passed readback; a sheet can require more than one
 write. Reopen verification is reported separately. A finished reload poll is not proof of success: save and verification follow. A script deployment
 must keep the same run directory through save, reload, and frontend review.
 If the endpoint is busy, `app apply` leaves the previous phase intact; retry in
-the same run directory once the endpoint is free. If a phase has **started** but
-not verified, inspect its journal instead of replaying it. For a direct frontend
-apply, `reopen-unverified` in `journal.json` means same-session readback passed,
-not that the reopened app matched. Check `saved` to see whether a save was
-acknowledged. Legacy `dsl apply` verifies in the writing session only.
+the same run directory once the endpoint is free. For the reload phase, qlix
+checks the reviewed script and model marker (or blank model), configures the
+Engine session, then checks them again before asking it to run the script.
+A setup refusal or drift found there leaves the verified script phase intact.
+Resolve the refusal or review the changed state before explicitly trying again;
+there is no automatic retry. These reads are not a server-side lock.
+If a phase has **started** but not verified, inspect the run and its phase
+directory instead of replaying it. A local write can fail after the phase
+directory or `started` record is installed but before its journal exists.
+Do not clear those records to force a retry.
+
+Direct frontend apply checks the reviewed script digest and reload marker after
+reading the initial inventory and again before each persistent object write and
+save. If initial checks fail, `app apply --phase frontend` leaves the prior run
+record intact. Once backup starts, inspect the phase rather than replaying it.
+In a failed `journal.json`, a `not-sent` object entry means that particular
+write was withheld; it says nothing about earlier entries. An `attempted` entry
+without readback is uncertain. If a final check prevented `DoSave`,
+`saveAttempted` is false. These checks do not lock out other Qlik writers.
+
+For a direct frontend apply, `reopen-unverified` means same-session readback
+passed, not that the reopened app matched. Check `saved` to see whether a save
+was acknowledged. Legacy `dsl apply` verifies in the writing session only.
 
 For all four writers (script, reload, frontend, and variable creation), only
 `DoSave`'s empty result (`{}`) acknowledges a save. If the reply is lost or
 unrecognized, the app may already have been saved. Inspect it before retrying.
+
+An inconclusive name lookup is not evidence that an object is missing.
+`app create-variables` stops before creating any variable if it cannot settle
+every name. A reload that cannot confirm a required field stops before save;
+if the field check fails on reopen, the save stays acknowledged but unverified.
 
 A suspected session-limit refusal also starts a five-minute local cooldown for
 new PEM sessions to the same Engine endpoint, including reads.
@@ -433,9 +456,11 @@ phase must precede reload, and Qlik must report no loaded tables, no
 associations, and no prior reload timestamp. A never-reloaded app may omit its
 data flags; an empty table inventory is the required evidence. Reload still requires a
 new timestamp, expected fields, and a successful reopen before it is verified.
-A first-reload attempt consumes a claim beside the creation receipt before the
-Engine call, so a different run directory cannot replay it. Afterward make a
-normal fresh frontend plan; do not reuse the first-reload plan.
+A first reload consumes a claim beside the creation receipt immediately before
+`DoReloadEx`, not during session setup. A different run directory cannot replay
+that attempt. A crash between recording it and sending the request is still
+uncertain: do not clear the claim. After a verified reload, make a fresh frontend
+plan; do not reuse the first-reload plan.
 
 ## Create missing document variables (direct PEM only)
 
@@ -460,9 +485,12 @@ printed by the CLI. This command never updates an existing variable or reloads
 the app. It takes the same local endpoint lease as direct script, reload, and
 frontend writes, before opening the app. A busy refusal creates nothing; retry
 once the other writer finishes. Once admitted, it checks all names before
-creation and saves only after verifying all requested definitions. A failure
-after creation starts is not a rollback: inspect the app before retrying.
-Writers on other hosts or outside qlix do not share the lease.
+creation and saves once, after reading back the requested definitions. It reports
+`created` only after a fresh session on the same app reads back every requested
+name and exact definition. A variable marked as script-created does not count.
+The lease is held through that check. If the save is acknowledged but the check
+fails, inspect the app; the command does not retry or undo the write. Writers on
+other hosts or outside qlix do not share the lease and can still change the app.
 
 ## Catch malformed sheet formulas before planning
 
@@ -742,14 +770,28 @@ qlix script plan candidate.qvs --app UUID --connection work --check-syntax --out
 ```
 
 This explicit mode sends the exact candidate to the broker's Engine for
-`CheckScriptSyntax` in a temporary session app. No reload or persistent save.
+`CheckScriptSyntax` in a temporary session app. qlix first reads the script back
+from that app and compares it exactly, including line endings. If the readback
+is missing, ambiguous or different, checked planning exits **1** without a plan.
+Guarded script apply also stops before opening the persistent app. A clean
+check means the Engine reported no syntax errors, not that a reload will succeed.
 On syntax rejection, qlix reports `syntax_rejected` with an error count and available positions, exits
 **2**, does not open the persistent app, and writes no plan. On acceptance,
 qlix reads the target script hash and binds `syntaxChecked: true` into the plan
 hash. `script apply` still checks changed scripts before saving. Without the
-flag, planning sends only the target identifier, not the script. For `--app`,
-use a browser broker running a build that supports the check. To bind the plan
-to a Qlikfile target instead (PEM or SSO):
+flag, planning sends only the target identifier, not the script.
+
+When reusing an SSO connection, the running broker performs the check. Script
+checks (including MCP), checked plans and script saves sent through that
+connection require a broker that supports exact script readback. Brokered
+`dsl apply --connection` likewise requires a broker running the updated build.
+An older broker refuses the request before calling the Engine;
+qlix does not reconnect or retry it. Reconnect the named broker with the updated
+build when ready. Unchecked, hash-only planning and ordinary reads still work
+with the older broker.
+If a save request loses its reply, inspect the app and journal before retrying.
+
+To bind the plan to a Qlikfile target instead (PEM or SSO):
 
 ```sh
 qlix script plan load.qvs --qlikfile Qlikfile.toml --target dev \

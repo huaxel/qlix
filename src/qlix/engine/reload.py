@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 
@@ -62,21 +62,26 @@ async def reload_open_document(
     *,
     timeout_seconds: float = 600,
     poll_seconds: float = 10,
+    before_reload: Callable[[], Awaitable[None]] | None = None,
     on_progress: Callable[[bool, int], None] | None = None,
 ) -> None:
     """Run one full reload of an already authorized document without saving it.
 
     Use a dedicated Engine session with no competing reload/save or progress
     consumers: GetProgress(0) is not request-ID scoped. The caller owns backup,
-    domain validation, recovery, save, and any cancellation policy. Script STORE
-    side effects can occur even if this helper raises. No raw diagnostics, script
-    text, or log paths are emitted through the progress callback.
+    domain validation, recovery, save, and any cancellation policy. After
+    ConfigureReload, await before_reload to recheck the review and install any
+    write-ahead claims. No DoReloadEx is scheduled if either step fails. Once
+    dispatched, script STORE side effects can occur even if the helper raises.
+    No raw diagnostics, script text, or log paths reach the progress callback.
     """
     if type(handle) is not int or handle <= 0:
         raise ValueError("An open document handle is required.")
     if not all(math.isfinite(value) and value > 0 for value in (timeout_seconds, poll_seconds)):
         raise ValueError("Monitoring durations must be positive and finite.")
     await session.rpc(-1, "ConfigureReload", [True, True, False], timeout_ms=10000)
+    if before_reload is not None:
+        await before_reload()
     task = asyncio.create_task(
         session.rpc(
             handle,

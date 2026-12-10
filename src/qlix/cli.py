@@ -606,7 +606,7 @@ def _parser() -> argparse.ArgumentParser:
         description=(
             "Create document variables only on one direct policy-bound app, from the exact "
             "JSON bytes authorized by the policy. Refuses existing names and verifies "
-            "definitions before saving. Does not update variables or reload the app."
+            "definitions before saving and after reopening. Does not update variables or reload the app."
         ),
     )
     app_create_variables.add_argument(

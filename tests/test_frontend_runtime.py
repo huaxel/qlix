@@ -235,7 +235,7 @@ class FakeDocument:
             self.props[next(iter(self.props))]["manual-change"] = True
 
 
-def run_apply(doc, inputs, *, baseline=None, checkpoint=None, reviewed=None, confirm=None):
+def run_apply(doc, inputs, *, baseline=None, checkpoint=None, reviewed=None, confirm=None, **hooks):
     spec, snapshot, library, plan = inputs
     return asyncio.run(
         apply_frontend(
@@ -248,6 +248,7 @@ def run_apply(doc, inputs, *, baseline=None, checkpoint=None, reviewed=None, con
             checkpoint=checkpoint or doc.checkpoint,
             baseline=baseline,
             library_snapshot=library,
+            **hooks,
         )
     )
 
@@ -366,6 +367,52 @@ def test_saved_normalization_is_idempotent_and_noop_does_not_save(inputs):
     second_result = run_apply(doc, second, baseline=baseline)
     assert doc.calls == old_calls and doc.saves == 1
     assert second_result["saved"] is False
+
+
+def test_target_check_follows_update_handle_lookup_and_save_hook_runs_only_for_save(inputs):
+    doc = FakeDocument()
+    baseline = run_apply(doc, inputs)["baseline"]
+    spec = parse_spec(inputs[0].model_dump())
+    spec.sheets["overview"].title = "Reviewed sheet title"
+    changed = saved_inputs(doc, spec, baseline)
+    assert changed[3]["summary"]["update"] == 1
+    events = []
+    lookup, before_write, do_save = doc.get_object, doc.before_write, doc.do_save
+
+    async def get_object(key):
+        events.append("lookup")
+        return await lookup(key)
+
+    def send_update(key):
+        events.append("update")
+        before_write(key)
+
+    async def save():
+        events.append("save")
+        await do_save()
+
+    async def verify():
+        events.append("check")
+
+    async def before_save():
+        events.append("save hook")
+
+    doc.get_object, doc.before_write, doc.do_save = get_object, send_update, save
+    hooks = {"verify_target": verify, "before_save": before_save}
+    result = run_apply(doc, changed, baseline=baseline, **hooks)
+    assert (
+        result["saved"]
+        and events.count("update") == events.count("save hook") == events.count("save") == 1
+    )
+    i, j = events.index("update"), events.index("save")
+    assert events[i - 2 : i] == ["lookup", "check"]
+    assert events[j - 2 : j] == ["save hook", "check"]
+    events.clear()
+    replay = run_apply(
+        doc, saved_inputs(doc, spec, result["baseline"]), baseline=result["baseline"], **hooks
+    )
+    assert not replay["saved"] and events.count("check") == 1
+    assert not {"save hook", "save", "update"}.intersection(events)
 
 
 def test_intended_update_preserves_unmanaged_properties(inputs):
@@ -601,6 +648,13 @@ def test_partial_failure_is_journaled_without_automatic_rollback(inputs, failure
     assert record["status"] == "failed" and "rollback" in record["recovery"]
     assert "baseline" not in record
     assert record["saved"] is (failure == "post-save")
+    if failure == "mutation":
+        assert record["attempts"][0]["status"] == "attempted"
+    assert record["saveAttempted"] is (failure in {"save", "post-save"})
+    outcome = {"save": "Save outcome unknown.", "post-save": "Save acknowledged."}
+    assert record["recovery"].startswith(
+        outcome.get(failure, "No save was sent; object changes may remain.")
+    )
     if failure == "substituted-id":
         assert record["attempts"][0]["actualId"].endswith("-unexpected")
     if failure in {"mutation", "layout", "substituted-id"}:
@@ -1310,7 +1364,17 @@ def test_cancellation_during_save_is_journaled_as_failed(inputs):
 
 
 @pytest.mark.parametrize(
-    "drift", [None, "before_apply", "before_save", "after_save", "reopen_fields"]
+    "drift",
+    [
+        None,
+        "before_apply",
+        "inventory_script",
+        "during_intent",
+        "between_writes",
+        "before_save",
+        "after_save",
+        "reopen_fields",
+    ],
 )
 async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatch, drift):
     from contextlib import asynccontextmanager
@@ -1346,13 +1410,29 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
         assert app == APP
         return doc
 
+    inventory_seen = False
+    list_objects = doc.list_objects
+
+    async def inventory():
+        nonlocal inventory_seen
+        if len(opened) == 2:
+            inventory_seen = True
+        return await list_objects()
+
+    doc.list_objects = inventory
+
     async def get_script(session, handle):
+        if drift == "inventory_script" and inventory_seen:
+            return "// PRIVATE_OTHER_SCRIPT"
         return script
 
     async def app_layout():
+        latest = doc.records[-1] if doc.records else {}
         changed = (
             (drift == "before_apply" and len(opened) > 1)
-            or (drift == "before_save" and bool(doc.calls))
+            or (drift == "during_intent" and any(r["status"] == "mutating" for r in doc.records))
+            or (drift == "between_writes" and bool(doc.calls))
+            or (drift == "before_save" and latest.get("status") == "pending-save")
             or (drift == "after_save" and doc.saves > 0)
         )
         return {"qLastReloadTime": "changed" if changed else "reviewed"}
@@ -1405,8 +1485,25 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
             journal = json.loads((tmp_path / "journal.json").read_bytes())
             assert journal["status"] == "reopen-unverified" and journal["saved"]
             assert "baseline" not in journal
-        if drift == "before_apply":
-            assert not doc.calls
+        if drift in {"before_apply", "inventory_script"}:
+            assert not doc.calls and not doc.records
+            assert not (tmp_path / "backup.json").exists()
+        if drift in {"during_intent", "between_writes", "before_save"}:
+            journal = json.loads((tmp_path / "journal.json").read_bytes())
+            assert journal["status"] == "failed" and journal["saveAttempted"] is False
+            assert journal["recovery"].startswith(
+                "No persistent write was sent"
+                if drift == "during_intent"
+                else "No save was sent; object changes may remain."
+            )
+            if drift == "before_save":
+                assert doc.calls and all(a["status"] == "verified" for a in journal["attempts"])
+            else:
+                expected_sent = int(drift == "between_writes")
+                assert len(doc.calls) == expected_sent
+                assert [a["status"] for a in journal["attempts"]] == [
+                    "verified"
+                ] * expected_sent + ["not-sent"]
     else:
         result = await app_frontend._apply(target, spec, review, tmp_path, progress=messages.append)
         assert result["saved"] and result["status"] == "verified"
@@ -1425,7 +1522,13 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
         assert doc.records[-2]["status"] == "reopen-unverified"
         replay = await app_frontend._plan(target, spec, digest, baseline)
         assert replay["plan"]["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
-        assert doc.saves == 1
+        unchanged = tmp_path / "unchanged"
+        unchanged.mkdir()
+        sent = list(doc.calls)
+        result = await app_frontend._apply(target, spec, replay, unchanged)
+        assert result["status"] == "verified" and not result["saved"]
+        assert json.loads((unchanged / "baseline.json").read_bytes()) == baseline
+        assert doc.calls == sent and doc.saves == 1
 
 
 @pytest.mark.parametrize(

@@ -39,6 +39,7 @@ import copy
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import string
@@ -119,25 +120,55 @@ def _translate_error(message: str) -> QlikEngineError:
     return error
 
 
-def is_not_found_error(error: Exception) -> bool:
-    """True when an engine or mock error explicitly indicates the object does not exist."""
-    if isinstance(error, QlikEngineError):
-        msg = str(error).lower()
-        if any(marker in msg for marker in ("websocket", "closed", "timeout", "session", "1001")):
+_MISSING_OBJECT_DIAGNOSTICS = frozenset(
+    {
+        "object not found",
+        "object does not exist",
+        "no such object",
+        "unknown object",
+        "locerr_generic_object_not_found",
+    }
+)
+
+
+def is_not_found_error(error: Exception, *, method: str | None = None) -> bool:
+    """Recognize an explicit missing-object diagnostic, not a fragment of another error."""
+    if not isinstance(error, QlikEngineError) or isinstance(error, QlikSessionLimitError):
+        return False
+    message = str(error).strip()
+    if "1001" in message:
+        return False
+    reported, wrapped, body = message.partition(" failed: ")
+    if wrapped:
+        if not re.fullmatch(r"Get[A-Za-z0-9]+", reported) or method not in (None, reported):
             return False
-        return any(
-            marker in msg
-            for marker in (
-                "object not found",
-                "measure not found",
-                "dimension not found",
-                "object does not exist",
-                "no such object",
-                "unknown object",
-                "locerr_generic_object_not_found",
-            )
-        )
-    return False
+        method, message = reported, body
+    # Only remove the wrappers emitted by EngineSession, Playwright and our browser shim.
+    # Do not use a private diagnostic body or infer absence from a numeric RPC error code.
+    message = message.removeprefix("Page.evaluate: ").removeprefix("Error: ")
+    message = re.sub(r"^Qlik Engine RPC error \(code -?[0-9]+\): ", "", message)
+    diagnostic = message.lower().removesuffix(".")
+    return (
+        diagnostic in _MISSING_OBJECT_DIAGNOSTICS
+        or (method in (None, "GetMeasure") and diagnostic == "measure not found")
+        or (method in (None, "GetDimension") and diagnostic == "dimension not found")
+    )
+
+
+def _is_missing_object_ref(ref: object) -> bool:
+    """Qlik answers a lookup for a missing object with null qHandle and qType.
+
+    Qlik's own client maps exactly this shape to "Object not found". A null handle
+    with a type, or any other populated field, stays indeterminate.
+    """
+    return (
+        isinstance(ref, dict)
+        and ref.keys() >= {"qHandle", "qType"}
+        and ref.keys() <= {"qHandle", "qType", "qGenericType", "qGenericId"}
+        and ref["qHandle"] is None
+        and ref["qType"] is None
+        and all(ref.get(key) in (None, "") for key in ("qGenericType", "qGenericId"))
+    )
 
 
 def app_patch_path(base_path: Path, app_id: str) -> Path:
@@ -724,41 +755,46 @@ class Document:
             raise QlikEngineError("CheckExpression returned invalid result fields.")
         return result
 
+    async def _lookup_exists(self, method: str, kind: str, key: str) -> bool:
+        """A usable handle means present; unresolved lookups cannot authorize either branch."""
+        try:
+            result = await self._session.rpc(self.handle, method, [key])
+        except QlikSessionLimitError:
+            raise  # The session owner needs the typed refusal for its cooldown.
+        except QlikEngineError as error:
+            if is_not_found_error(error, method=method):
+                return False
+            # Unknown error text can contain the requested name or other private data.
+            failure = QlikEngineError(f"{method} lookup failed; existence is unknown.")
+            failure.detail = error.detail
+            raise failure from error
+        if isinstance(result, dict) and result.keys() == {"qReturn"}:
+            ref = result["qReturn"]
+            if ref is None or _is_missing_object_ref(ref):
+                return False
+            # GetBookmark takes a generic ID; variable and field lookups take names.
+            if (
+                isinstance(ref, dict)
+                and ref.keys() <= {"qHandle", "qType", "qGenericType", "qGenericId"}
+                and ref.get("qType", kind) == kind
+                and (method != "GetBookmark" or ref.get("qGenericId", key) == key)
+            ):
+                handle = ref.get("qHandle")
+                if type(handle) is int and handle > 0 and handle != self.handle:
+                    return True
+        raise QlikEngineError(f"{method} returned an indeterminate object lookup.")
+
     async def variable_exists(self, name: str) -> bool:
         """Check a variable by name without reading its definition or current value."""
-        try:
-            result = await self._session.rpc(self.handle, "GetVariableByName", [name])
-        except QlikEngineError as error:
-            if is_not_found_error(error):
-                return False
-            raise
-        variable = result.get("qReturn") if isinstance(result, dict) else None
-        handle = variable.get("qHandle") if isinstance(variable, dict) else None
-        return isinstance(handle, int) and not isinstance(handle, bool)
+        return await self._lookup_exists("GetVariableByName", "GenericVariable", name)
 
     async def field_exists(self, name: str) -> bool:
         """Check a field by name without retrieving its values or data."""
-        try:
-            result = await self._session.rpc(self.handle, "GetField", [name])
-        except QlikEngineError as error:
-            if is_not_found_error(error):
-                return False
-            raise
-        field = result.get("qReturn") if isinstance(result, dict) else None
-        handle = field.get("qHandle") if isinstance(field, dict) else None
-        return isinstance(handle, int) and not isinstance(handle, bool)
+        return await self._lookup_exists("GetField", "Field", name)
 
     async def bookmark_exists(self, bookmark_id: str) -> bool:
         """Check bookmark access by ID without reading saved selections or variables."""
-        try:
-            result = await self._session.rpc(self.handle, "GetBookmark", [bookmark_id])
-        except QlikEngineError as error:
-            if is_not_found_error(error):
-                return False
-            raise
-        bookmark = result.get("qReturn") if isinstance(result, dict) else None
-        handle = bookmark.get("qHandle") if isinstance(bookmark, dict) else None
-        return isinstance(handle, int) and not isinstance(handle, bool) and handle > 0
+        return await self._lookup_exists("GetBookmark", "GenericBookmark", bookmark_id)
 
     async def get_object(self, object_id: str) -> GenericObject:
         result = await self._session.rpc(self.handle, "GetObject", [object_id])

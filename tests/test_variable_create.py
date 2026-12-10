@@ -3,7 +3,7 @@ import hashlib
 import json
 import os
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 from uuid import uuid4
 
 import pytest
@@ -30,7 +30,9 @@ def test_exact_payload_and_app_required():
         vc.reviewed(target, data)
 
 
-@pytest.mark.parametrize("case", ["exists", "unacknowledged", "mismatch", "success"])
+@pytest.mark.parametrize(
+    "case", ["exists", "unacknowledged", "mismatch", "script_owned", "success"]
+)
 def test_create_only_and_verified_before_save(case, monkeypatch):
     doc = AsyncMock()
     doc.handle = 1
@@ -42,7 +44,11 @@ def test_create_only_and_verified_before_save(case, monkeypatch):
             [{"name": "B"}] if case == "exists" else [],
             [
                 {"name": "a", "definition": "1"},
-                {"name": "b", "definition": "2" if case != "mismatch" else "3"},
+                {
+                    "name": "b",
+                    "definition": "2" if case != "mismatch" else "3",
+                    "scriptCreated": case == "script_owned",
+                },
             ],
         ]
     )
@@ -66,6 +72,8 @@ def test_create_only_and_verified_before_save(case, monkeypatch):
         "approved",
         "busy",
         "save_lost",
+        "writer_close_failed",
+        "reopen_failed",
         "changed",
         "read_only",
         "wrong_app",
@@ -123,6 +131,15 @@ def test_cli_requires_exact_payload_and_one_direct_app(case, tmp_path, monkeypat
     doc.variable_exists.return_value = False
     rows = []
     opened = []
+    leases = []
+    real_lock = broker.lock_endpoint
+
+    def track_lease(url):
+        fd = real_lock(url)
+        leases.append(url)
+        return fd
+
+    monkeypatch.setattr(broker, "lock_endpoint", track_lease)
 
     async def rpc(handle, method, params):
         assert handle == doc.handle
@@ -141,12 +158,23 @@ def test_cli_requires_exact_payload_and_one_direct_app(case, tmp_path, monkeypat
     async def direct(base, directory, *, app, **kwargs):
         assert (base, directory, str(app)) == (endpoint, certs, app_id)
         opened.append(base)
+        try:
+            competing = real_lock(base)
+        except BlockingIOError:
+            pass  # Both sessions must be covered by the same admission.
+        else:
+            os.close(competing)
+            pytest.fail("A competing writer acquired the endpoint during variable creation")
+        if len(opened) == 2 and case == "reopen_failed":
+            raise OSError("private reopen diagnostic")
         yield session
+        if len(opened) == 1 and case == "writer_close_failed":
+            raise OSError("private close diagnostic")
 
     monkeypatch.setattr(certificate, "certificate_session", direct)
     args = ["app", "create-variables", "--target", "smoke", "--payload", str(payload)]
     if case == "busy":
-        lease = broker.lock_endpoint(endpoint)  # Simulate a deployment holding its writer lease.
+        lease = real_lock(endpoint)  # Simulate a deployment holding its writer lease.
         try:
             code = main(args)
         finally:
@@ -163,23 +191,28 @@ def test_cli_requires_exact_payload_and_one_direct_app(case, tmp_path, monkeypat
     code = main(args)  # A busy pre-admission refusal has consumed nothing.
     result = capsys.readouterr()
     assert "private" not in result.out + result.err
-    if case in {"approved", "busy", "save_lost"}:
-        assert opened == [endpoint]
-        session.open_doc.assert_awaited_once_with(app_id)
+    if case in {"approved", "busy", "save_lost", "writer_close_failed", "reopen_failed"}:
+        success = case in {"approved", "busy"}
+        assert leases == [endpoint]  # No release/reacquire window between write and readback.
+        assert opened == [endpoint] * (2 if success or case == "reopen_failed" else 1)
+        assert session.open_doc.await_args_list == [call(app_id)] * (2 if success else 1)
         assert [c.args[1] for c in session.rpc.await_args_list] == [
             "GetVariables",
             "CreateVariableEx",
             "GetVariables",
+            *(["GetVariables"] if success else []),
         ]
         assert rows == [{"qName": "vLanguage", "qDefinition": "private"}]
         doc.do_save.assert_awaited_once()
-        if case == "save_lost":
-            assert code == 1 and not result.out
-            assert "inspect" in json.loads(result.err)["error"]
-        else:
+        if success:
             assert code == 0 and not result.err
             assert json.loads(result.out) == {"status": "created"}
-        os.close(broker.lock_endpoint(endpoint))  # Released even on a lost save reply.
+        else:
+            assert code == 1 and not result.out
+            error = json.loads(result.err)["error"].lower()
+            assert "inspect" in error
+            assert ("save acknowledged" in error) is (case != "save_lost")
+        os.close(real_lock(endpoint))  # Released even if save, cleanup or verification failed.
     else:
         assert code == 1
         assert "error" in json.loads(result.err)

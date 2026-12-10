@@ -11,7 +11,7 @@ from .dsl.expression_audit import collect_expressions, collect_variables
 from .dsl.field_audit import collect_fields
 from .dsl.spec import FrontendSpec, parse_spec
 from .engine.client import Document, EngineSession, QlikEngineError
-from .engine.load_script import set_script
+from .engine.load_script import get_script, set_script
 
 
 def _unwrap(value: Any) -> Any:
@@ -85,6 +85,12 @@ async def check_script(
         if type(created_handle) is not int or created_handle <= 0:
             raise QlikEngineError("Could not seed a syntax-only variable.")
     await set_script(session, handle, script)
+    # CheckScriptSyntax takes no text: it checks this temporary document's current script.
+    staged = await get_script(session, handle)
+    if staged != script:
+        raise QlikEngineError(
+            "Temporary app script differs from the candidate; syntax not checked."
+        )
     result = _unwrap(await session.rpc(handle, "CheckScriptSyntax"))
     errors = result.get("qErrors") if isinstance(result, dict) else None
     if not isinstance(errors, list):
@@ -95,7 +101,7 @@ async def check_script(
         "valid": not errors,
         "errorCount": len(errors),
         **({"syntaxLocations": locations} if locations else {}),
-        "scriptSha256": sha256(script.encode("utf-8")).hexdigest(),
+        "scriptSha256": sha256(staged.encode("utf-8")).hexdigest(),
         **({"seededVariableCount": len(seed_zero)} if seed_zero else {}),
     }
 

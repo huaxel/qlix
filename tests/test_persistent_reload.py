@@ -267,6 +267,24 @@ async def test_polling_stays_bounded_when_every_request_hangs():
     assert_no_writes(engine)
 
 
+async def test_cancellation_during_final_admission_does_not_dispatch_or_cancel_a_reload():
+    engine = Engine()
+    checking = asyncio.Event()
+
+    async def before_reload():
+        checking.set()
+        await asyncio.Event().wait()
+
+    task = asyncio.create_task(reload_open_document(engine, 7, before_reload=before_reload))
+    try:
+        await asyncio.wait_for(checking.wait(), timeout=2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert engine.calls == ["ConfigureReload"]
+
+
 async def test_cancellation_propagates_without_save_cancel_or_retry():
     class Started(Engine):
         def __init__(self):

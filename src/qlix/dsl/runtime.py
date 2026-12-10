@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Awaitable, Callable, Mapping
+from functools import partial
 from typing import Any, Protocol
 
 from ..engine.session_objects import LayoutHandle, read_session_layout
@@ -738,6 +739,49 @@ async def _verify_layout(doc: EngineDocument, entity: dict[str, Any], expected_t
     check(layout)
 
 
+async def _bind_entity_write(
+    doc: EngineDocument,
+    kind: str,
+    key: str,
+    props: dict[str, Any],
+    state: dict[str, Any],
+    indexed: dict[str, Any],
+    *,
+    create: bool,
+    parent: str | None,
+) -> tuple[Callable[[], Awaitable[str | None]], dict[str, Any] | None]:
+    """Resolve handles and child cell edits without issuing the mutation."""
+    if not create:
+        handle = await _handle(doc, kind, key)
+        return partial(handle.set_properties, props), None
+    if kind == "dimension":
+        return partial(doc.create_library_dimension, props), None
+    if kind == "measure":
+        return partial(doc.create_library_measure, props), None
+    if kind == "sheet":
+
+        async def create_sheet() -> str:
+            return await (await doc.create_object(props)).resolved_id()
+
+        return create_sheet, None
+    if kind != "object" or parent is None:
+        raise ApplyError("Child creation requires a reviewed parent.")
+    parent_properties = None
+    parent_props = state["objects"].get(parent)
+    if parent_props and parent_props.get("qInfo", {}).get("qType") == "sheet":
+        parent_properties = copy.deepcopy(parent_props)
+        cells = parent_properties.get("cells")
+        planned_cells = indexed[parent]["properties"].get("cells")
+        if not isinstance(cells, list) or not isinstance(planned_cells, list):
+            raise ApplyError(f"Sheet cell properties are unavailable: {parent}.")
+        additions = [cell for cell in planned_cells if cell.get("name") == key]
+        if len(additions) != 1 or any(cell.get("name") == key for cell in cells):
+            raise ApplyError(f"Expected one new sheet cell for child: {key}.")
+        parent_properties["cells"] = [*cells, copy.deepcopy(additions[0])]
+    handle = await doc.get_object(parent)
+    return partial(handle.create_child, props, parent_properties), parent_properties
+
+
 async def _apply_scheduled_entity(
     doc: EngineDocument,
     entity: dict[str, Any],
@@ -746,6 +790,7 @@ async def _apply_scheduled_entity(
     indexed: dict[str, Any],
     record: dict[str, Any],
     checkpoint: Callable[[dict[str, Any]], None],
+    verify_target: Callable[[], Awaitable[None]] | None,
 ) -> dict[str, Any]:
     """Apply one planned entity and return the verified live state.
 
@@ -764,7 +809,6 @@ async def _apply_scheduled_entity(
     if kind == "sheet" and not final_sheet and not create:
         return state
     props = copy.deepcopy(entity["properties"])
-    parent_properties = None
     if kind == "sheet" and create:
         props["cells"] = []
     # A second sheet operation installs its final cells; duplicate final writes are no-ops.
@@ -781,38 +825,28 @@ async def _apply_scheduled_entity(
     }
     record["attempts"].append(attempt)
     record["status"] = "mutating"
-    checkpoint(copy.deepcopy(record))
-    journal_state = await capture_live(doc)
-    if canonical_json(journal_state) != canonical_json(state):
-        _raise_state_drift(
-            "Live state changed while journaling the mutation.", state, journal_state
+    try:
+        checkpoint(copy.deepcopy(record))
+        journal_state = await capture_live(doc)
+        if canonical_json(journal_state) != canonical_json(state):
+            _raise_state_drift(
+                "Live state changed while journaling the mutation.", state, journal_state
+            )
+        write, parent_properties = await _bind_entity_write(
+            doc, kind, key, props, state, indexed, create=create, parent=parent
         )
+        if verify_target is not None:
+            await verify_target()
+    except BaseException:
+        # The failure checkpoint can distinguish a refused intent from a lost reply.
+        attempt["status"] = "not-sent"
+        raise
+    actual_id = await write()
     if create:
-        if kind == "dimension":
-            actual_id = await doc.create_library_dimension(props)
-        elif kind == "measure":
-            actual_id = await doc.create_library_measure(props)
-        elif kind == "sheet":
-            actual_id = await (await doc.create_object(props)).resolved_id()
-        else:
-            parent_props = state["objects"].get(parent)
-            if parent_props and parent_props.get("qInfo", {}).get("qType") == "sheet":
-                parent_properties = copy.deepcopy(parent_props)
-                cells = parent_properties.get("cells")
-                planned_cells = indexed[parent]["properties"].get("cells")
-                if not isinstance(cells, list) or not isinstance(planned_cells, list):
-                    raise ApplyError(f"Sheet cell properties are unavailable: {parent}.")
-                additions = [cell for cell in planned_cells if cell.get("name") == key]
-                if len(additions) != 1 or any(cell.get("name") == key for cell in cells):
-                    raise ApplyError(f"Expected one new sheet cell for child: {key}.")
-                parent_properties["cells"] = [*cells, copy.deepcopy(additions[0])]
-            actual_id = await (await doc.get_object(parent)).create_child(props, parent_properties)
         attempt["actualId"] = actual_id
         checkpoint(copy.deepcopy(record))
         if actual_id != key:
             raise ApplyError(f"Engine substituted a requested stable ID: {key}.")
-    else:
-        await (await _handle(doc, kind, key)).set_properties(props)
     after = await capture_live(doc)
     _check_transition(
         state,
@@ -917,11 +951,14 @@ async def apply_frontend(
     library_snapshot: dict[str, Any] | None = None,
     progress: Callable[[str], None] | None = None,
     before_save: Callable[[], Awaitable[None]] | None = None,
+    verify_target: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     """Apply ONLY a regenerated conflict-free plan explicitly confirmed by its hash.
 
-    checkpoint MUST durably write the complete recovery record or raise. There is
-    no automatic destructive rollback and no global Qlik transaction/lock.
+    checkpoint MUST durably write the complete recovery record or raise. The
+    optional read-only verify_target checks the review after preflight and before
+    every persistent write, including save. before_save remains a save-only hook.
+    There is no automatic destructive rollback and no global Qlik transaction/lock.
     """
     computed = plan_frontend(
         spec, snapshot, app_id=app_id, baseline=baseline, library_snapshot=library_snapshot
@@ -967,6 +1004,8 @@ async def apply_frontend(
             "No persistent write attempted.",
             exc,
         ) from exc
+    if verify_target is not None:
+        await verify_target()
     record: dict[str, Any] = {
         "schemaVersion": 1,
         "appId": app_id,
@@ -1008,7 +1047,7 @@ async def apply_frontend(
         ]
         for entity, final_sheet in scheduled:
             state = await _apply_scheduled_entity(
-                doc, entity, final_sheet, state, indexed, record, checkpoint
+                doc, entity, final_sheet, state, indexed, record, checkpoint, verify_target
             )
         declared = _target_index(compile_spec(spec))
         if preserve_legacy:
@@ -1016,13 +1055,20 @@ async def apply_frontend(
         await _require_final_target(doc, state, declared, entities, spec)
         record["status"] = "pending-save"
         record["saveAttempted"] = bool(record["attempts"])
-        checkpoint(copy.deepcopy(record))
-        pre_save = await capture_live(doc, progress=progress)
-        if canonical_json(pre_save) != canonical_json(state):
-            _raise_state_drift("Live state changed immediately before save.", state, pre_save)
+        try:
+            checkpoint(copy.deepcopy(record))
+            pre_save = await capture_live(doc, progress=progress)
+            if canonical_json(pre_save) != canonical_json(state):
+                _raise_state_drift("Live state changed immediately before save.", state, pre_save)
+            if record["attempts"]:
+                if before_save is not None:
+                    await before_save()
+                if verify_target is not None:
+                    await verify_target()
+        except BaseException:
+            record["saveAttempted"] = False  # Our DoSave has not been dispatched.
+            raise
         if record["attempts"]:
-            if before_save is not None:
-                await before_save()
             await doc.do_save()
             record["saved"] = True
         post = await capture_live(doc, progress=progress)
@@ -1045,11 +1091,19 @@ async def apply_frontend(
         checkpoint(copy.deepcopy(record))
         return record
     except BaseException as exc:  # includes cancellation by SIGTERM/SIGINT mid-write
+        if record["saved"]:
+            outcome = "Save acknowledged."
+        elif record["saveAttempted"]:
+            outcome = "Save outcome unknown."
+        elif any(a["status"] != "not-sent" for a in record["attempts"]):
+            outcome = "No save was sent; object changes may remain."
+        else:
+            outcome = "No persistent write was sent by this apply."
         record.update(
             status="failed",
             errorType=type(exc).__name__,
             errorMessage=str(exc)[:1000],
-            recovery="Do not assume rollback. Inspect live state and restore reviewed backup manually; save outcome may be unknown.",
+            recovery=f"{outcome} Inspect the journal and live app; do not assume rollback.",
         )
         try:
             checkpoint(copy.deepcopy(record))

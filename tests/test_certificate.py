@@ -525,6 +525,7 @@ async def test_create_app_tls_uses_global_scope_only(tls_export):
         pytest.param(True, True, "remove", id="empty-definition-removed"),
         pytest.param(True, True, "edit", id="definition-edited"),
         pytest.param(True, True, "script", id="replaced-by-script-variable"),
+        pytest.param(True, True, "unknown-lookup", id="indeterminate-second-name"),
     ],
 )
 async def test_variable_save_verdict_over_tls(
@@ -546,7 +547,10 @@ async def test_variable_save_verdict_over_tls(
     (project / "load.qvs").touch()
     (project / "sheet.yaml").touch()
     payload = project / "variables.json"
-    values = [{"name": "vProbe", "definition": "PRIVATE_ORIGINAL"}, {"name": "vUnit", "definition": ""}]
+    values = [
+        {"name": "vProbe", "definition": "PRIVATE_ORIGINAL"},
+        {"name": "vUnit", "definition": ""},
+    ]
     payload.write_text(json.dumps({"targetAppId": str(APP), "variables": values}))
     policy = directory / "policy.toml"
     monkeypatch.setenv("QLIX_POLICY_FILE", str(policy))
@@ -554,7 +558,7 @@ async def test_variable_save_verdict_over_tls(
     calls = []
 
     async def engine(ws):
-        if len(calls) == 1 and change:
+        if len(calls) == 1 and change in {"remove", "edit", "script"}:
             # Model an external writer after acknowledgment, before the next connection.
             assert persisted[-1]["qName"] == "vUnit"
             if change == "remove":
@@ -578,8 +582,13 @@ async def test_variable_save_verdict_over_tls(
             elif method == "GetVariables":
                 result = {"qList": staged}
             elif method == "GetVariableByName":
-                assert rpc["params"][0] not in {row["qName"] for row in staged}
-                result = {"qReturn": None}
+                name = rpc["params"][0]
+                assert name not in {row["qName"] for row in staged}
+                result = (
+                    {"diagnostic": "PRIVATE_LOOKUP"}
+                    if change == "unknown-lookup" and name == "vUnit"
+                    else {"qReturn": {"qType": None, "qHandle": None}}
+                )
             elif method == "CreateVariableEx":
                 (props,) = rpc["params"]
                 staged.append({"qName": props["qName"], "qDefinition": props["qDefinition"]})
@@ -620,6 +629,15 @@ async def test_variable_save_verdict_over_tls(
             observed = await list_variables(reader, await reader.open_doc(str(APP)))
 
     expected = [{"name": "vOther", "definition": "PRIVATE_UNRELATED"}]
+    assert "PRIVATE_" not in output.out + output.err
+    if change == "unknown-lookup":
+        assert code == 1 and not output.out, (output.out, observed, calls)
+        assert observed == expected
+        assert calls == [
+            ["OpenDoc", "GetVariables", "GetVariableByName", "GetVariableByName"],
+            ["OpenDoc", "GetVariables"],  # Independent inspection, not an automatic retry.
+        ]
+        return
     if committed:
         expected.extend(row.copy() for row in values)
         if change == "remove":
@@ -629,7 +647,6 @@ async def test_variable_save_verdict_over_tls(
         elif change == "script":
             expected[-1]["scriptCreated"] = True
     assert observed == expected  # Independent inspection, never part of the command verdict.
-    assert "PRIVATE_" not in output.out + output.err
     if acknowledged and committed and change is None:
         assert code == 0 and json.loads(output.out) == {"status": "created"}
     else:
@@ -639,14 +656,26 @@ async def test_variable_save_verdict_over_tls(
         assert ("save acknowledged" in diagnostic) is acknowledged
 
     writer = [
-        "OpenDoc", "GetVariables", "GetVariableByName", "GetVariableByName",
-        "CreateVariableEx", "CreateVariableEx", "GetVariables", "DoSave",
+        "OpenDoc",
+        "GetVariables",
+        "GetVariableByName",
+        "GetVariableByName",
+        "CreateVariableEx",
+        "CreateVariableEx",
+        "GetVariables",
+        "DoSave",
     ]
     read = ["OpenDoc", "GetVariables"]
     assert calls == ([writer, read, read] if acknowledged else [writer, read])
 
 
-async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tls(tls_export):
+@pytest.mark.parametrize(
+    "scenario",
+    ["ack-without-staging", "exact-staging", "lost-first-reload-reply", "lost-frontend-reply"],
+)
+async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tls(
+    tls_export, scenario
+):
     import copy
     import os
     import sys
@@ -683,7 +712,12 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
     connections = 0
     created = False
     persisted_script = ""
+    syntax_inputs = []
     persisted_reload = False
+    refuse_setup = False
+    edit_during_frontend_inventory = False
+    claim = directory / "policy.toml.creation/blank.first-reload.json"
+    reload_journal = run / "reload/journal.json"
     reload_wait_displayed = asyncio.Event()
     reload_in_engine, probe_done = asyncio.Event(), asyncio.Event()
     persisted_objects = {}
@@ -697,6 +731,9 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
         connections += 1
         opened = False
         pending_script = persisted_script
+        temporary_script = (
+            "// PRIVATE_DEFAULT: unchanged until SetScript actually stages the candidate"
+        )
         pending_reload = persisted_reload
         listings = {}
         objects = copy.deepcopy(persisted_objects)
@@ -731,10 +768,12 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
                 result = {"qReturn": {"qHandle": 9, "qGenericId": "SessionApp_syntax"}}
             elif method == "CheckScriptSyntax":
                 assert handle == 9 and not opened
+                # Both scripts are clean; record which text the parser actually received.
+                syntax_inputs.append(temporary_script)
                 result = {"qErrors": []}
             elif method == "GetScript":
-                assert opened and handle == 7
-                result = {"qScript": pending_script}
+                assert (opened and handle == 7) or (not opened and handle == 9)
+                result = {"qScript": pending_script if opened else temporary_script}
             elif method == "SetScript":
                 assert params == [script]
                 if handle == 7:
@@ -742,6 +781,9 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
                     pending_script = params[0]
                 else:
                     assert handle == 9 and not opened
+                    if scenario != "ack-without-staging":
+                        temporary_script = params[0]
+                    # Return the normal empty acknowledgment even when staging was ignored.
             elif method == "DoSave":
                 assert opened and handle == 7
                 persisted_script, persisted_reload = pending_script, pending_reload
@@ -761,10 +803,18 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
                 result = {"qtr": [], "qk": []}
             elif method == "ConfigureReload":
                 assert opened and handle == -1 and pending_script == script
+                if refuse_setup:
+                    await ws.send(json.dumps({"id": request["id"], "error": {"code": 15}}))
+                    continue
             elif method == "DoReloadEx":
                 assert handle == 7 and not pending_reload and persisted_script == script
-                claim = directory / "policy.toml.creation/blank.first-reload.json"
                 assert json.loads(claim.read_bytes())["status"] == "attempted"
+                assert json.loads(reload_journal.read_bytes())["stage"] == "reload_attempted"
+                state = json.loads((run / "run.json").read_bytes())
+                assert (state["phase"], state["status"]) == ("reload", "started")
+                if scenario == "lost-first-reload-reply":
+                    await ws.close(code=1011)
+                    return
                 # Hold the reply while a competing CLI requests the same endpoint.
                 reload_in_engine.set()
                 await asyncio.wait_for(
@@ -791,7 +841,11 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
                 result = {"qList": [{"qName": n, "qDefinition": d} for n, d in variables.items()]}
             elif method == "GetVariableByName":
                 assert opened and handle == 7 and params == ["vProbe"]
-                result = {"qReturn": {"qHandle": 15} if params[0] in variables else None}
+                result = {
+                    "qReturn": {"qHandle": 15}
+                    if params[0] in variables
+                    else {"qType": None, "qHandle": None}
+                }
             elif method == "CreateVariableEx":
                 assert opened and handle == 7 and "vProbe" not in variables
                 (props,) = params
@@ -811,6 +865,9 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
                 }
             elif method == "GetAllInfos":
                 assert persisted_reload
+                if edit_during_frontend_inventory:
+                    # An unrelated script edit; the loaded field and object inventories stay the same.
+                    pending_script = persisted_script = "// PRIVATE_EXTERNAL_EDIT"
                 result = {
                     "qInfos": [
                         p["qInfo"] for p in objects.values() if p["qInfo"]["qType"] != "measure"
@@ -843,6 +900,16 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
                 key = props["qInfo"]["qId"]
                 assert key not in objects
                 objects[key] = props
+                if method == "CreateMeasure" and scenario == "lost-frontend-reply":
+                    # The peer received the mutation. Check its write-ahead evidence before closing.
+                    intent = json.loads((run / "frontend/journal.json").read_bytes())
+                    assert intent["attempts"] == [
+                        {"id": key, "kind": "measure", "action": "create", "status": "attempted"}
+                    ]
+                    assert (run / "frontend/backup.json").is_file()
+                    assert json.loads((run / "run.json").read_bytes())["status"] == "started"
+                    await ws.close(code=1011)
+                    return
                 if method == "CreateChild":
                     parent = handles[handle]
                     parents[key] = parent
@@ -934,7 +1001,7 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
         assert process.returncode == expected, (out, err)
         return json.loads(out if expected == 0 else err)
 
-    async def apply(phase, plan_name, plan_hash):
+    async def apply(phase, plan_name, plan_hash, *, expected=0):
         return await cli(
             "apply",
             "--target",
@@ -948,8 +1015,9 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
             "--run-dir",
             str(run),
             "--progress",
-            "plain",
-            phase=phase,
+            "plain" if expected == 0 else "never",
+            expected=expected,
+            phase=phase if expected == 0 else None,
         )
 
     async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
@@ -974,7 +1042,20 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
             )
         before = await cli("plan", "--target", "bound", "--output", str(directory / "script.json"))
         assert before["phases"]["script"] == "changed"
+        if scenario == "ack-without-staging":
+            start = len(requests)
+            report = await apply("script", "script.json", before["planHash"], expected=1)
+            assert "PRIVATE_" not in json.dumps(report)
+            assert requests[start:] == [
+                ("CreateSessionApp", -1),
+                ("SetScript", 9),
+                ("GetScript", 9),
+            ]
+            assert persisted_script == ""
+            assert not (run / "script/journal.json").exists()
+            return
         assert (await apply("script", "script.json", before["planHash"]))["status"] == "verified"
+        assert syntax_inputs == [script]
         boot = await cli(
             "plan",
             "--target",
@@ -985,6 +1066,29 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
             str(directory / "reload.json"),
         )
         assert boot["phases"]["reload"] == "first_reload"
+        predecessor = (run / "run.json").read_bytes()
+        start = len(requests)
+        if scenario == "lost-first-reload-reply":
+            failed = await apply("reload", "reload.json", boot["planHash"], expected=1)
+            assert "uncertain" in failed["error"]
+            assert requests[start:].count(("DoReloadEx", 7)) == 1
+            assert ("DoSave", 7) not in requests[start:] and not persisted_reload
+            assert json.loads(reload_journal.read_bytes())["stage"] == "reload_attempted"
+            assert json.loads(claim.read_bytes())["status"] == "attempted"
+            before_retry = connections
+            retry = await apply("reload", "reload.json", boot["planHash"], expected=2)
+            assert "already attempted" in retry["error"] and connections == before_retry
+            return
+        # A refusal from the separate setup RPC is not a lost reload reply.
+        refuse_setup = True
+        await apply("reload", "reload.json", boot["planHash"], expected=1)
+        assert requests[start:][-1] == ("ConfigureReload", -1)
+        assert not {("DoReloadEx", 7), ("DoSave", 7)}.intersection(requests[start:])
+        assert not claim.exists(), (requests[start:], json.loads(claim.read_bytes()))
+        assert not (run / "reload").exists()
+        assert (run / "run.json").read_bytes() == predecessor
+        refuse_setup = False
+        # Explicit new invocation with the same receipt, run directory and review.
         reloading = asyncio.create_task(apply("reload", "reload.json", boot["planHash"]))
         try:
             await asyncio.wait_for(reload_in_engine.wait(), timeout=10)
@@ -998,7 +1102,53 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
         assert reload_report["status"] == "verified"
         after = await cli("plan", "--target", "bound", "--output", str(directory / "frontend.json"))
         assert after["phases"]["frontend"] == "reviewable"
+        writes = {
+            "CreateDimension",
+            "CreateMeasure",
+            "CreateObject",
+            "CreateChild",
+            "SetProperties",
+            "DoSave",
+        }
+        if scenario == "lost-frontend-reply":
+            start = len(requests)
+            await apply("frontend", "frontend.json", after["planHash"], expected=1)
+            assert [method for method, _ in requests[start:] if method in writes] == [
+                "CreateMeasure"
+            ]
+            failed = json.loads((run / "frontend/journal.json").read_bytes())
+            assert failed["status"] == "failed" and not failed["saveAttempted"]
+            assert [a["status"] for a in failed["attempts"]] == ["attempted"]
+            assert not (run / "frontend/baseline.json").exists()
+            before_retry = connections
+            retry = await apply("frontend", "frontend.json", after["planHash"], expected=2)
+            assert "not verified" in retry["error"] and connections == before_retry
+            return
+        predecessor = (run / "run.json").read_bytes()
+        edit_during_frontend_inventory = True
+        start = len(requests)
+        rejected = await apply("frontend", "frontend.json", after["planHash"], expected=2)
+        assert "PRIVATE_" not in json.dumps(rejected)
+        assert [method for method, _ in requests[start:] if method in writes] == []
+        assert (run / "run.json").read_bytes() == predecessor and not (run / "frontend").exists()
+        assert persisted_script == "// PRIVATE_EXTERNAL_EDIT"
+        # Restore the reviewed fixture externally; the refused CLI must not do this itself.
+        persisted_script = script
+        edit_during_frontend_inventory = False
+        start = len(requests)
         assert (await apply("frontend", "frontend.json", after["planHash"]))["status"] == "verified"
+        methods = [method for method, _ in requests[start:]]
+        assert [m for m in methods if m in writes] == [
+            "CreateMeasure",
+            "CreateObject",
+            "CreateChild",
+            "DoSave",
+        ]
+        assert all(
+            methods[i - 2 : i] == ["GetScript", "GetAppLayout"]
+            for i, method in enumerate(methods)
+            if method in writes
+        )
         replay = await cli(
             "plan",
             "--target",

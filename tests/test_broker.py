@@ -224,6 +224,8 @@ class EngineSession:
         if m == 'SetScript' and h == 7:
             self.script = args[0][0]
             return {}
+        if m == 'GetScript' and h == 7 and not self.opened:
+            return {'qReturn': {'qScript': self.script}}
         if m == 'CheckScriptSyntax' and h == 7:
             if self.script == 'anchored':
                 assert self.route == '00000000-0000-0000-0000-000000000002'
@@ -293,11 +295,110 @@ class BrokerSocketErrors(unittest.TestCase):
             client.connect.assert_called_once()
             client.sendall.assert_called_once()
 
+    def test_syntax_dependent_requests_do_not_fall_back_to_an_older_broker(self):
+        # The old peer dispatches by top-level op. It must not be sent even one
+        # executable legacy request, including if it would otherwise report success.
+        cases = [
+            ({"op": "check_script", "text": "PRIVATE_CANDIDATE"}, "readback.*reconnect"),
+            (
+                {"op": "script_checked_plan_basis", "text": "PRIVATE_CANDIDATE"},
+                "readback.*reconnect",
+            ),
+            ({"op": "check_script_for_target", "text": "PRIVATE_CANDIDATE"}, "readback.*reconnect"),
+            ({"op": "script_plan_for_target", "text": ""}, "readback.*reconnect"),
+            ({"op": "apply_script", "script": "PRIVATE_CANDIDATE"}, "readback.*reconnect"),
+            ({"op": "apply_frontend", "spec": "PRIVATE_SPEC"}, "frontend apply.*reconnect"),
+            ({"op": "script_plan_for_target", "app": "sample"}, None),
+            ({"op": "script_plan_basis", "app": "sample"}, None),
+            ({"op": "inspect", "app": "sample"}, None),
+            ({"op": "status"}, None),
+        ]
+        for request, expected_error in cases:
+            with (
+                self.subTest(request=request["op"], expected_error=expected_error),
+                patch.object(broker, "root", return_value=Path("unused")),
+                patch.object(broker.socket, "socket") as socket_factory,
+            ):
+                client = socket_factory.return_value.__enter__.return_value
+                handled = []
+
+                def legacy_reply(*_, client=client, handled=handled):
+                    packet = json.loads(client.sendall.call_args.args[0])
+                    if not isinstance(packet.get("op"), str):
+                        return b'{"error":"invalid request"}\n'
+                    handled.append(packet)
+                    return b'{"result":"legacy result"}\n'
+
+                client.makefile.return_value.__enter__.return_value.readline.side_effect = (
+                    legacy_reply
+                )
+                if expected_error is not None:
+                    with self.assertRaisesRegex(ValueError, expected_error) as failure:
+                        broker.ask("work", **request)
+                    self.assertNotIn("PRIVATE_", str(failure.exception))
+                    self.assertEqual(handled, [])
+                else:
+                    self.assertEqual(broker.ask("work", **request), "legacy result")
+                    self.assertEqual(handled, [request])
+                client.connect.assert_called_once()
+                client.sendall.assert_called_once()
+
+    def test_unacknowledged_readback_result_is_not_success_and_is_never_replayed(self):
+        # The receiver may already have saved. Neither a legacy success body nor
+        # a non-boolean or mismatched marker licenses success or a second call.
+        cases = [
+            (
+                {"op": "apply_script", "script": "PRIVATE_CANDIDATE"},
+                "readback",
+                (
+                    {},
+                    {"scriptReadbackV1": False},
+                    {"scriptReadbackV1": 1},
+                    {"frontendApplyV1": True},
+                ),
+            ),
+            (
+                {"op": "apply_frontend", "spec": "PRIVATE_SPEC"},
+                "frontend apply",
+                (
+                    {},
+                    {"frontendApplyV1": False},
+                    {"frontendApplyV1": 1},
+                    {"scriptReadbackV1": True},
+                ),
+            ),
+        ]
+        for request, expected_error, markers in cases:
+            for marker in markers:
+                with (
+                    self.subTest(op=request["op"], marker=marker),
+                    patch.object(broker, "root", return_value=Path("unused")),
+                    patch.object(broker.socket, "socket") as socket_factory,
+                ):
+                    client = socket_factory.return_value.__enter__.return_value
+                    reply = {
+                        "result": {"status": "verified", "private": "PRIVATE_DETAIL"},
+                        **marker,
+                    }
+                    client.makefile.return_value.__enter__.return_value.readline.return_value = (
+                        json.dumps(reply).encode() + b"\n"
+                    )
+                    with self.assertRaisesRegex(ConnectionError, expected_error) as failure:
+                        broker.ask("work", **request)
+                    self.assertNotIn("PRIVATE_", str(failure.exception))
+                    client.connect.assert_called_once()
+                    client.sendall.assert_called_once()
+
     def test_scoped_app_reads_refuse_oversized_and_truncated_replies(self):
-        for op in ("export_app", "adopt_app"):
+        for request in (
+            {"op": "export_app"},
+            {"op": "adopt_app"},
+            {"op": "check_script_for_target", "text": "sample"},
+            {"op": "script_plan_for_target", "text": "sample"},
+        ):
             for raw, error in ((b"1" * 9, ValueError), (b'{"r":1}', ConnectionError)):
                 with (
-                    self.subTest(op=op, raw=raw),
+                    self.subTest(op=request["op"], raw=raw),
                     patch.object(broker, "root", return_value=Path("unused")),
                     patch.object(broker, "MAX_APP_READ_REPLY_BYTES", 8),
                     patch.object(broker.socket, "socket") as socket_factory,
@@ -306,7 +407,7 @@ class BrokerSocketErrors(unittest.TestCase):
                     file = client.makefile.return_value.__enter__.return_value
                     file.readline.return_value = raw
                     with self.assertRaises(error):
-                        broker.ask("work", op=op)
+                        broker.ask("work", **request)
                     file.readline.assert_called_once_with(9)
 
 
@@ -1413,11 +1514,16 @@ class Lifecycle(unittest.TestCase):
                     read = pool.submit(self._call, env, "apps")
                     try:
                         self._wait_until((root / "rpc-started").exists)
-                        for op in ("apply_frontend", "apply_script"):
+                        for request in (
+                            {"op": "apply_frontend", "app": app},
+                            {"frontendApplyV1": {"op": "apply_frontend", "app": app}},
+                            {"op": "apply_script", "app": app},
+                            {"scriptReadbackV1": {"op": "apply_script", "app": app}},
+                        ):
                             with socket.socket(socket.AF_UNIX) as client:
                                 client.settimeout(3)
                                 client.connect(str(root / "runtime/work.sock"))
-                                client.sendall(json.dumps({"op": op, "app": app}).encode() + b"\n")
+                                client.sendall(json.dumps(request).encode() + b"\n")
                                 with client.makefile("rb") as reply:
                                     error = json.loads(reply.readline())
                             self.assertEqual(error["error_code"], "busy")
@@ -1437,13 +1543,7 @@ class Lifecycle(unittest.TestCase):
             address = Path(tmp) / "runtime/work.sock"
             self._call(env, "connect", "work", "--url", url, "--wait")
 
-            def send(endpoint, target=app):
-                request = {
-                    "op": "check_script_for_target",
-                    "endpoint": endpoint,
-                    "app": target,
-                    "text": "LOAD 1;",
-                }
+            def send(request):
                 with socket.socket(socket.AF_UNIX) as client:
                     client.settimeout(10)
                     client.connect(str(address))
@@ -1452,10 +1552,32 @@ class Lifecycle(unittest.TestCase):
                         return json.loads(reply.readline())
 
             try:
-                self.assertIn("endpoint mismatch", send("https://other.invalid")["error"])
-                self.assertIn("explicit app UUID", send(url, None)["error"])
+                query = {
+                    "op": "check_script_for_target",
+                    "endpoint": url,
+                    "app": app,
+                    "text": "LOAD 1;",
+                }
+                for malformed in (
+                    {"scriptReadbackV1": None},
+                    {"scriptReadbackV1": {"op": "apps"}},
+                    {"scriptReadbackV1": {"op": "script_plan_for_target", "app": app}},
+                    {"scriptReadbackV1": {"op": "apply_frontend", "app": app}},
+                    {"scriptReadbackV1": query, "op": "status"},
+                    {"frontendApplyV1": None},
+                    {"frontendApplyV1": {"op": "apps"}},
+                    {"frontendApplyV1": {"op": "apply_script", "app": app}},
+                    {"frontendApplyV1": {"op": "apply_frontend", "frontendApplyV1": True}},
+                    {"frontendApplyV1": {"op": "apply_frontend"}, "op": "status"},
+                ):
+                    self.assertIn("error", send(malformed))
+                wrong = send({"scriptReadbackV1": {**query, "endpoint": "https://other.invalid"}})
+                self.assertIn("endpoint mismatch", wrong["error"])
+                self.assertIn(
+                    "explicit app UUID", send({"scriptReadbackV1": {**query, "app": None}})["error"]
+                )
                 self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 0)
-                result = send(url)["result"]
+                result = send({"scriptReadbackV1": query})["result"]
                 self.assertEqual(result["appId"], app)
                 self.assertEqual(result["endpoint"], url)
                 self.assertTrue(result["syntax"]["valid"])
