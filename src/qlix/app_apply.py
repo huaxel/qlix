@@ -172,10 +172,14 @@ def run(args: argparse.Namespace) -> int:
             previous, phase, stamp, script_plan["status"], origin, first_reload=first_reload
         )
         phase_directory = directory / phase
+        if os.path.lexists(phase_directory):
+            raise FileExistsError(
+                f"Phase path already exists: {phase_directory}. Inspect it before retrying."
+            )
         record = {**origin, "phase": phase, "status": "started", "planHash": args.confirm_plan}
 
         def start_phase() -> None:
-            # Both the run lock and endpoint lease are held. No Engine session is open yet.
+            # Both locks are held. Claim before dispatch, never on a frontend preflight refusal.
             phase_directory.mkdir(mode=0o700)
             durable_json(phase_directory / "reviewed-app-plan.json", report)
             durable_json(state_path, record, replace=previous is not None)
@@ -203,7 +207,7 @@ def run(args: argparse.Namespace) -> int:
                     expected_before=stamp,
                     first_reload_claim=claim,
                     progress=progress,
-                    on_leased=start_phase,
+                    on_attempt=start_phase,
                 )
             )
         else:
@@ -215,7 +219,7 @@ def run(args: argparse.Namespace) -> int:
                     frontend,
                     phase_directory,
                     progress=progress,
-                    on_leased=start_phase,
+                    on_prepared=start_phase,
                 )
             )
         if result.get("status") != "verified":

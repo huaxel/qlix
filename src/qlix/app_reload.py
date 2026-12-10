@@ -91,7 +91,7 @@ async def _execute(
     expected_before: str | None = None,
     first_reload_claim: Path | None = None,
     progress: Callable[[str], None] = lambda _: None,
-    on_leased: Callable[[], None] | None = None,
+    on_attempt: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     endpoint = direct_endpoint(target)
     app = str(target.app_id)
@@ -109,26 +109,48 @@ async def _execute(
         state = "finished; checking result" if finished else "running"
         progress(f"Engine reload: {state} (reported errors: {errors})")
 
-    with direct_sessions(target, RELOAD, on_acquired=on_leased) as connect:
+    if first_reload_claim is not None and expected_before is not None:
+        raise ReloadCheckError("First reload cannot carry a previous reload timestamp.")
+
+    with direct_sessions(target, RELOAD) as connect:
+        # Another run may have claimed the receipt since review. The later
+        # no-clobber install remains authoritative even if this precheck passes.
+        if first_reload_claim is not None and os.path.lexists(first_reload_claim):
+            raise FileExistsError(f"First reload already attempted. Inspect {first_reload_claim}.")
         async with connect() as session:
             document = await session.open_doc(app)
-            if first_reload_claim is not None:
-                if expected_before is not None:
-                    raise ReloadCheckError("First reload cannot carry a previous reload timestamp.")
-                require_blank_model(
-                    await document.get_app_layout(), await document.get_tables_and_keys()
-                )
-                before = None
-            else:
-                before = await _reload_time(document)
-            if expected_before is not None and before != expected_before:
-                raise ReloadCheckError("The app was reloaded after review; no reload attempted.")
-            await _check_script(session, document, expected)
-            checkpoint("reload_attempted")
-            if first_reload_claim is not None:
-                durable_json(first_reload_claim, {**record, "status": "attempted"})
-            progress("Waiting for the Engine reload result")
-            await reload_open_document(session, document.handle, on_progress=on_progress)
+
+            async def check_basis(expected_time: str | None) -> str | None:
+                if first_reload_claim is not None:
+                    require_blank_model(
+                        await document.get_app_layout(), await document.get_tables_and_keys()
+                    )
+                    stamp = None
+                else:
+                    stamp = await _reload_time(document)
+                    if expected_time is not None and stamp != expected_time:
+                        raise ReloadCheckError(
+                            "The app was reloaded after review; no reload attempted."
+                        )
+                await _check_script(session, document, expected)
+                return stamp
+
+            before = await check_basis(expected_before)
+
+            async def admit_reload() -> None:
+                # The setup RPC can take time. Neither the run nor the one-shot
+                # receipt is consumed until the review still matches after it.
+                await check_basis(before)
+                if on_attempt is not None:
+                    on_attempt()
+                checkpoint("reload_attempted")
+                progress("Waiting for the Engine reload result")
+                if first_reload_claim is not None:
+                    durable_json(first_reload_claim, {**record, "status": "attempted"})
+
+            await reload_open_document(
+                session, document.handle, before_reload=admit_reload, on_progress=on_progress
+            )
             checkpoint("reload_acknowledged")
             progress("Reload acknowledged; checking fields and reload time")
             await _check_fields(document, fields)

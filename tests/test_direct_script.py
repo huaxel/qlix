@@ -2,6 +2,7 @@ import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -9,6 +10,7 @@ from qlix import app_apply, script_apply
 from qlix.cli import main
 from qlix.engine import certificate
 from qlix.engine.client import QlikEngineError
+from qlix.engine.load_script import get_script
 
 APP = "00000000-0000-0000-0000-000000000001"
 ENDPOINT = "wss://engine.invalid:4747"
@@ -54,6 +56,7 @@ capabilities = ["read", "script_save"]
         syntax_errors=[],
         documents=[],
         staged=None,
+        staged_reply=None,
         reject_stage=False,
     )
 
@@ -75,6 +78,12 @@ capabilities = ["read", "script_save"]
                 assert handle == 9
                 return {"qErrors": state.syntax_errors}
             if method == "GetScript":
+                if handle == 9:
+                    return (
+                        {"qScript": state.staged}
+                        if state.staged_reply is None
+                        else state.staged_reply
+                    )
                 assert handle == 7
                 return {"qScript": state.script}
             if method == "SetScript":
@@ -197,7 +206,12 @@ def test_pem_checked_plan_uses_only_transient_syntax_then_reads_target(direct, t
     assert "not output" not in captured.out + captured.err
     assert not output.exists() and state.documents == []
     assert state.staged == AFTER
-    assert state.calls == [(-1, "CreateSessionApp"), (9, "SetScript"), (9, "CheckScriptSyntax")]
+    assert state.calls == [
+        (-1, "CreateSessionApp"),
+        (9, "SetScript"),
+        (9, "GetScript"),
+        (9, "CheckScriptSyntax"),
+    ]
     assert len(state.opens) == 2
 
     state.syntax_errors = []
@@ -209,6 +223,72 @@ def test_pem_checked_plan_uses_only_transient_syntax_then_reads_target(direct, t
     assert "script_save" in json.loads(capsys.readouterr().err)["error"]
     assert state.script == BEFORE
     assert len(state.opens) == 4
+
+
+SYNTAX_INPUT = "// PRIVATE_CANDIDATE café\r\nLET x = 2;\r\n"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        SYNTAX_INPUT,
+        {"qScript": SYNTAX_INPUT},
+        {"qReturn": SYNTAX_INPUT},
+        {"qResult": {"qScript": SYNTAX_INPUT}},
+        {"qReturn": {"qResult": {"qScript": SYNTAX_INPUT}}},
+        {"qReturn": {"qType": "String", "qScript": SYNTAX_INPUT}},
+        {"qType": "String", "qResult": {"qScript": SYNTAX_INPUT}},
+    ],
+    ids=[
+        "text",
+        "qScript",
+        "wrapped-text",
+        "wrapped-qScript",
+        "twice-wrapped",
+        "typed-text",
+        "typed-envelope",
+    ],
+)
+async def test_script_readback_preserves_unwrapped_and_wrapped_text(reply):
+    session = AsyncMock()
+    session.rpc.return_value = reply
+    assert await get_script(session, 9) == SYNTAX_INPUT
+    session.rpc.assert_awaited_once_with(9, "GetScript")
+
+
+@pytest.mark.parametrize(
+    "staged_reply",
+    [
+        {"qScript": "PRIVATE_OTHER"},
+        {"qScript": SYNTAX_INPUT.replace("\r\n", "\n")},
+        {"qReturn": {"qScript": None}},
+        {"qType": "String", "qScript": "PRIVATE_OTHER", "qReturn": {"qScript": SYNTAX_INPUT}},
+        {"qResult": {"qType": "String", "qScript": SYNTAX_INPUT, "qSuccess": False}},
+    ],
+    ids=[
+        "different-script",
+        "normalized-line-endings",
+        "no-script-text",
+        "conflicting-texts",
+        "failed-result",
+    ],
+)
+def test_checked_plan_refuses_unconfirmed_syntax_input(direct, tmp_path, capsys, staged_reply):
+    state, apply_args, policy, text = direct
+    policy.write_text(text.replace('"script_save"', '"script_syntax"'))
+    Path(apply_args[2]).write_bytes(SYNTAX_INPUT.encode())
+    state.staged_reply = staged_reply
+    state.calls.clear()
+    state.documents.clear()
+    capsys.readouterr()
+    output = tmp_path / "checked.json"
+
+    code = main(_checked_plan_args(apply_args, output))
+    captured = capsys.readouterr()
+    assert code == 1, (captured.out, state.calls)
+    assert not captured.out and "PRIVATE_" not in captured.err
+    assert not output.exists() and not state.documents
+    assert state.calls == [(-1, "CreateSessionApp"), (9, "SetScript"), (9, "GetScript")]
 
 
 @pytest.mark.parametrize("capabilities", ['"read"', '"script_syntax"', '"read", "script_save"'])
@@ -264,7 +344,12 @@ def test_combined_pem_plan_requires_syntax_before_reviewing_changed_script(
     messages = json.loads(capsys.readouterr().out)
     assert messages["status"] == "syntax_rejected" and messages["errorCount"] == 1
     assert not output.exists() and state.documents == []
-    assert state.calls == [(-1, "CreateSessionApp"), (9, "SetScript"), (9, "CheckScriptSyntax")]
+    assert state.calls == [
+        (-1, "CreateSessionApp"),
+        (9, "SetScript"),
+        (9, "GetScript"),
+        (9, "CheckScriptSyntax"),
+    ]
 
     state.syntax_errors = []
     assert main(cli) == 0

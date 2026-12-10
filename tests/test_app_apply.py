@@ -71,16 +71,24 @@ capabilities = ["script_save", "reload", "frontend_apply"]
         return {"status": "verified", "saved": True}
 
     async def reload(
-        target, plan, fields, directory, *, expected_before, first_reload_claim, progress, on_leased
+        target,
+        plan,
+        fields,
+        directory,
+        *,
+        expected_before,
+        first_reload_claim,
+        progress,
+        on_attempt,
     ):
-        on_leased()
+        on_attempt()
         assert target.app_id == APP and fields == ("SmokeValue",)
         assert expected_before == (None if first_reload_claim else "before")
         recorded("reload", plan["planHash"])
         return {"status": "verified", "saved": True, "lastReloadTime": "after"}
 
-    async def frontend(target, spec, review, directory, *, progress, on_leased):
-        on_leased()
+    async def frontend(target, spec, review, directory, *, progress, on_prepared):
+        on_prepared()
         recorded("frontend", review["reviewHash"])
         return {"status": "verified", "saved": False}
 
@@ -177,6 +185,23 @@ def test_busy_endpoint_preserves_verified_predecessor(workflow, monkeypatch):
     assert not (run / "reload").exists()
     assert invoke("reload") == 0
     assert calls == ["script", "reload"]
+
+
+def test_existing_reload_directory_requires_inspection_before_any_setup(workflow, monkeypatch):
+    invoke, _, _, run, _, _ = workflow
+    assert invoke("script", changed=True) == 0
+    predecessor = (run / "run.json").read_bytes()
+    # An interruption may leave the directory before its started state was installed.
+    (run / "reload").mkdir(mode=0o700)
+    evidence = run / "reload/reviewed-app-plan.json"
+    evidence.write_bytes(b"existing private evidence")
+    monkeypatch.setattr(app_apply.app_reload, "_execute", execute_reload)
+    monkeypatch.setattr(
+        certificate, "certificate_session", lambda *a, **k: pytest.fail("opened Engine")
+    )
+    assert invoke("reload") == 1
+    assert (run / "run.json").read_bytes() == predecessor
+    assert evidence.read_bytes() == b"existing private evidence"
 
 
 def test_uncertain_phase_is_not_replayed(workflow):

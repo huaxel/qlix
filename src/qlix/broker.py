@@ -52,6 +52,11 @@ _BOUNDED_APP_READS = frozenset(
         "script_plan_for_target",
     }
 )
+# A flag beside a legacy "op" would be ignored by an already-running broker.
+# No top-level op means those brokers refuse before queueing work or opening an Engine.
+_SCRIPT_READBACK_V1 = "scriptReadbackV1"
+_FRONTEND_APPLY_V1 = "frontendApplyV1"
+_PROTOCOL_ENVELOPES = (_SCRIPT_READBACK_V1, _FRONTEND_APPLY_V1)
 SESSION_LIMIT_BACKOFF_SECONDS = 300
 BACKENDS = ("playwright", "terminal-browser", "chrome-cdp")
 
@@ -287,10 +292,54 @@ def _prepare_transient_reload(
     return str(allowed_anchor), script, digest, None if raw is None else parse_expectation(raw)
 
 
+def _checks_syntax_on_app_route(request: dict[str, Any]) -> bool:
+    op = request.get("op")
+    return op in ("check_script_for_target", "script_checked_plan_basis") or (
+        op == "script_plan_for_target" and "text" in request
+    )
+
+
+def _requires_script_readback(request: dict[str, Any]) -> bool:
+    return request.get("op") in ("check_script", "apply_script") or _checks_syntax_on_app_route(
+        request
+    )
+
+
+def _required_protocol(request: dict[str, Any]) -> tuple[str, str] | None:
+    if _requires_script_readback(request):
+        return _SCRIPT_READBACK_V1, "script readback"
+    if request.get("op") == "apply_frontend":
+        return _FRONTEND_APPLY_V1, "frontend apply"
+    return None
+
+
+def _unpack_request(packet: object) -> tuple[dict[str, Any], str | None]:
+    if not isinstance(packet, dict):
+        raise ValueError("invalid request")
+    for envelope in _PROTOCOL_ENVELOPES:
+        if envelope in packet:
+            inner = packet[envelope]
+            required = _required_protocol(inner) if isinstance(inner, dict) else None
+            if (
+                len(packet) != 1
+                or not isinstance(inner, dict)
+                or any(key in inner for key in _PROTOCOL_ENVELOPES)
+                or required is None
+                or required[0] != envelope
+            ):
+                raise ValueError(f"invalid {envelope} request")
+            return inner, envelope
+    if not isinstance(packet.get("op"), str):
+        raise ValueError("invalid request")
+    return packet, None
+
+
 def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
     name = checked_name(name)
     sock = socket_path(name)
-    payload = json.dumps(request, ensure_ascii=False).encode() + b"\n"
+    protocol = _required_protocol(request)
+    packet = {protocol[0]: request} if protocol is not None else request
+    payload = json.dumps(packet, ensure_ascii=False).encode() + b"\n"
     if len(payload) > MAX_REQUEST_BYTES:
         raise ValueError("request exceeds the 4 MiB broker message limit")
     try:
@@ -332,7 +381,16 @@ def ask(name: str, *, timeout: float = 75, **request: Any) -> Any:
     if "error" in reply:
         if reply.get("error_code") == "busy":
             raise BrokerBusyError(reply["error"])
+        if protocol is not None and reply["error"] == "invalid request":
+            raise ValueError(
+                f"Broker rejected the required {protocol[1]} protocol; reconnect {name!r} "
+                "with the updated qlix build. No fallback attempted."
+            )
         raise ValueError(reply["error"])
+    if protocol is not None and reply.get(protocol[0]) is not True:
+        raise ConnectionError(
+            f"Broker result did not acknowledge the required {protocol[1]} protocol."
+        )
     return reply["result"]
 
 
@@ -875,9 +933,7 @@ async def serve(
         if op == "preflight_app":
             check_preflight_endpoint(req.get("endpoint"), url)
         syntax = None
-        if op in {"script_checked_plan_basis", "check_script_for_target"} or (
-            op == "script_plan_for_target" and "text" in req
-        ):
+        if _checks_syntax_on_app_route(req):
             from qlix.checks import check_script
 
             async with isolated_session(app) as temporary_session:
@@ -979,10 +1035,8 @@ async def serve(
             if op in {"check_script", "functions"}:
                 await close_engine()
 
-    async def dispatch(req: Any) -> Any:
+    async def dispatch(req: dict[str, Any]) -> Any:
         nonlocal active_operation, write_in_progress
-        if not isinstance(req, dict) or not isinstance(req.get("op"), str):
-            raise ValueError("invalid request")
         op = req["op"]
         if op == "status":
             return {
@@ -1083,13 +1137,11 @@ async def serve(
                 raw = await asyncio.wait_for(reader.readline(), 5)
                 if not raw:
                     return
-                request = json.loads(raw)
-                bound_reply = (
-                    isinstance(request, dict)
-                    and isinstance(request.get("op"), str)
-                    and request["op"] in _BOUNDED_APP_READS
-                )
+                request, envelope = _unpack_request(json.loads(raw))
+                bound_reply = request["op"] in _BOUNDED_APP_READS
                 reply = {"result": await dispatch(request)}
+                if envelope is not None:
+                    reply[envelope] = True
             except BrokerBusyError as exc:
                 reply = {"error": _first_line(exc), "error_code": "busy"}
             except Exception as exc:
