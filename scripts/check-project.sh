@@ -46,6 +46,14 @@ fi
 export UV_PYTHON=${UV_PYTHON:-3.12}
 cd -- "$root"
 
+# The loopback mutual TLS tests mint certificates with openssl and skip without
+# it. Those tests cover every direct PEM writer, so a pass here must include them.
+if ! command -v openssl >/dev/null; then
+    printf 'openssl is required: without it the mutual TLS tests are skipped.\n' >&2
+    printf 'Put an openssl binary on PATH and run this script again.\n' >&2
+    exit 1
+fi
+
 # Select the suites explicitly so a renamed or missing pattern fails here
 # instead of silently reducing coverage.
 shopt -s nullglob
