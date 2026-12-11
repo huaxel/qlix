@@ -124,6 +124,17 @@ def test_script_lint_tool(tmp_path):
     result = payload(call("script_lint", {"file": str(script)}, context))
     assert result["status"] == "errors"
     assert result["findings"][0]["code"] == "redundant_type_interpretation"
+    assert result["referenceSource"] == "argument"
+
+
+def test_script_lint_tool_without_reference_is_not_verified(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("QLIX_FUNCTIONS", raising=False)
+    script = tmp_path / "load.qvs"
+    script.write_text("T:\nLOAD Left(a) AS x INLINE [\na\n1\n];\n", encoding="utf-8")
+    result = payload(call("script_lint", {"file": str(script)}, Context()))
+    assert result["status"] == "not_verified"
+    assert result["referenceSource"] == "none"
 
 
 def test_script_check_tool_uses_the_broker(tmp_path, monkeypatch):

@@ -12,6 +12,7 @@ Nothing here contacts Qlik: :mod:`qlix.engine.functions` performs the read and
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ from datetime import UTC, datetime
 from difflib import get_close_matches
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .artifacts import durable_bytes
 
@@ -78,6 +79,41 @@ class Reference:
         names = {entry.name.lower(): entry for entry in self.functions}
         matches = get_close_matches(wanted, list(names), n=limit, cutoff=0.6)
         return [names[match] for match in matches]
+
+
+ReferenceSource = Literal["argument", "environment", "working_directory", "none"]
+
+
+@dataclass(frozen=True)
+class ReferenceLocation:
+    """Where a command found its function reference, or that it found none."""
+
+    path: Path | None
+    source: ReferenceSource
+
+
+def locate_reference(explicit: Path | None) -> ReferenceLocation:
+    """Resolve the reference the same way for every offline caller.
+
+    An explicit path or ``$QLIX_FUNCTIONS`` is returned even if it does not
+    exist, so loading it fails loudly. Only the working-directory default is
+    optional; when it is absent the source is ``none``.
+    """
+    if explicit is not None:
+        return ReferenceLocation(explicit, "argument")
+    configured = os.getenv("QLIX_FUNCTIONS")
+    if configured:
+        return ReferenceLocation(Path(configured), "environment")
+    default = Path(DEFAULT_REFERENCE)
+    if default.is_file():
+        return ReferenceLocation(default, "working_directory")
+    return ReferenceLocation(None, "none")
+
+
+MISSING_REFERENCE = (
+    "No function reference: pass --ref, set QLIX_FUNCTIONS, or run `qlix ref sync` "
+    f"to write {DEFAULT_REFERENCE} in the working directory."
+)
 
 
 def _clean(value: object, field: str, pattern: re.Pattern[str]) -> str:

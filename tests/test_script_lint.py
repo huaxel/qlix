@@ -136,6 +136,14 @@ def test_missing_reference_runs_type_checks_only(tmp_path):
     assert "reference" not in report
 
 
+def test_missing_reference_is_never_ok(tmp_path):
+    clean = "T:\nLOAD Left(a) AS x, Bogus(a) AS y INLINE [\na\n1\n];\n"
+    without = lint_script(clean, base_dir=tmp_path, reference=None)
+    assert without["status"] == "not_verified"
+    assert without["findings"] == []
+    assert lint_script(clean, base_dir=tmp_path, reference=reference())["status"] != "ok"
+
+
 def test_unreadable_qvd_is_a_note_not_a_finding(tmp_path):
     (tmp_path / "orders.qvd").write_bytes(b"not a qvd")
     report = lint_script(
@@ -205,6 +213,36 @@ def test_ref_fn_cli(tmp_path, monkeypatch, capsys):
     report = json.loads(capsys.readouterr().out)
     assert report["found"] is True
     assert report["signature"].startswith("dual Num#")
+
+
+def test_cli_without_reference_reports_not_verified(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("QLIX_FUNCTIONS", raising=False)
+    script = tmp_path / "load.qvs"
+    script.write_text("T:\nLOAD fAbs(a) AS x INLINE [\na\n1\n];\n", encoding="utf-8")
+    assert main(["script", "lint", str(script)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "not_verified"
+    assert report["referenceSource"] == "none"
+    assert "reference" not in report
+    assert main(["script", "lint", str(script), "--strict"]) == 2
+    capsys.readouterr()
+    assert main(["script", "lint", str(script), "--follow-includes", "--strict"]) == 2
+    assert json.loads(capsys.readouterr().out)["scope"]["status"] == "not_verified"
+
+    write_reference(tmp_path)
+    assert main(["script", "lint", str(script), "--strict"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "ok"
+    assert report["referenceSource"] == "working_directory"
+
+
+def test_ref_fn_without_reference_names_the_lookup(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("QLIX_FUNCTIONS", raising=False)
+    assert main(["ref", "fn", "Num#"]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "--ref" in error and "QLIX_FUNCTIONS" in error and "qlix ref sync" in error
 
 
 def test_cli_rejects_missing_reference(tmp_path, monkeypatch, capsys):
@@ -395,7 +433,7 @@ def test_cli_optional_include_scope_blocks_nested_error(tmp_path, monkeypatch, c
     assert "scope" not in report
     assert main([*args, "--follow-includes"]) == 2
     report = json.loads(capsys.readouterr().out)
-    assert report["status"] == "ok"
+    assert report["status"] == "not_verified"
     assert report["scope"] == {"status": "errors", "filesChecked": 3}
     child = report["includes"][1]
     assert child["file"].endswith("/modules/two.qvs")
@@ -405,6 +443,7 @@ def test_cli_optional_include_scope_blocks_nested_error(tmp_path, monkeypatch, c
 def test_cli_include_coverage_reports_unresolved_and_failed_includes(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("QLIX_FUNCTIONS", raising=False)
+    write_reference(tmp_path)  # isolate include coverage from the missing-reference rule
     entrypoint = tmp_path / "load.qvs"
     args = ["script", "lint", str(entrypoint), "--follow-includes"]
     entrypoint.write_text("$(Must_Include=$(vPath));\n", encoding="utf-8")

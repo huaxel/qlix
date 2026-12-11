@@ -2,6 +2,43 @@
 
 Run `qlix` with no arguments for the command overview and starting points. Use `qlix --version` and `qlix COMMAND --help` to check your installed build. This reference describes the source checkout. `qlix` is not Qlik's official `qlik` CLI.
 
+A close top-level typo such as `qlix scirpt` suggests a command without running
+it. Inventory reads, `script lint`, and `ref fn` print plain-language runtime
+errors when both stdout and stderr are terminals. Redirect either stream to
+keep JSON errors; inventory `--json` also forces JSON errors. Exit codes and
+lint/lookup report formats are unchanged by this diagnostic mode.
+
+## Shell completion
+
+Load completion for the current shell using the installed `qlix` you trust:
+
+```bash
+# Bash: generate once, then add the source line to ~/.bashrc
+qlix completion bash > ~/.qlix-completion.bash
+source ~/.qlix-completion.bash
+```
+
+```zsh
+# Zsh (or add to ~/.zshrc, after compinit)
+autoload -Uz compinit && compinit
+source <(qlix completion zsh)
+```
+
+Nushell: save the adapter with `qlix completion nushell | save qlix-completion.nu`,
+then import it from `config.nu` (use the actual path to the saved module):
+
+```nu
+use /path/to/qlix-completion.nu qlix-complete
+# If you already have an external completer, call qlix-complete $spans in
+# that closure and keep your existing fallback when the result is null.
+$env.config.completions.external.completer = {|spans| qlix-complete $spans }
+```
+
+Completion suggests subcommands, flags, and fixed option values such as
+`--phase frontend`. It does not read local profiles, start a broker, or
+contact Qlik. When it has no suggestion, the shell can fall back to file
+completion.
+
 ## Start a local project
 
 `qlix init [DIR]` creates `Qlikfile.toml`, `load.qvs`, and `sheets.yaml`. Omit
@@ -100,7 +137,12 @@ qlix direct --profile work fields "$APP_ID"
 - `apps` without a selector lists all visible apps. `apps UUID` filters that list; it doesn't open the app. A UUID or name filter with no matches returns `[]` in JSON mode.
 - `sheets` and `fields` take a positional UUID, `--app UUID`, or `--app-name NAME`. Name selection is case-insensitive, requires an exact match, and fails if no app or multiple apps match. Use a UUID for stable automation.
 - The same selectors work with SSO: `qlix sheets "$APP_ID" --connection work`. SSO can also remember an app: `qlix use "$APP_ID" --connection work --context my-task`, then `qlix sheets --connection work --context my-task`. A PEM profile can remember one too: `qlix use "$APP_ID" --profile work`, then `qlix sheets` (or `qlix sheets --profile work`) reads that app until an explicit selector or `qlix setup --clear`.
-- `--table` is for interactive reading, not parsing. JSON remains the default. App names, sheet titles, and field names come from Qlik; treat them as data.
+- `apps`, `sheets`, and `fields` show a table when stdout is a terminal and JSON when piped or redirected, including under `direct`. Use `--json` to force JSON or `--table` to force a table. App names, sheet titles, and field names come from Qlik; treat them as data.
+- Reads still running after one second show a single status line on stderr with
+  the SSO connection or PEM profile, never the URL, app, or credentials. The
+  default (`--progress auto`) requires both streams to be terminals and is silent
+  with `--json`. Use `--progress plain` for logs or `--progress never` to disable;
+  the flag overrides `QLIX_PROGRESS`. Fast reads have no progress line.
 
 | Command | Default stdout |
 | --- | --- |
@@ -558,7 +600,10 @@ app, and writes a deterministic JSON file recording the engine version, the sync
 date, and each function's name, group and signature. Commit the file if the
 project wants the check reproducible. `ref fn` and `script lint` read it without
 a connection: `--ref`, else `$QLIX_FUNCTIONS`, else `qlix-functions.json` in the
-working directory.
+working directory. The lint report's `referenceSource` records which one was
+used (`argument`, `environment`, `working_directory` or `none`). Without a
+reference the unknown-function and arity checks do not run, so a clean report is
+`not_verified`, never `ok`; `ref fn` refuses instead.
 
 If another machine has already captured the native `GetFunctions` response,
 import the full successful JSON-RPC response or its `result` object offline:
@@ -607,7 +652,7 @@ result type for a calculated field, a duplicate output, or a dynamic field
 list. This is text analysis, not a QVS parser; it does not replace `script check`
 or a reload.
 `--warn-only` downgrades every finding to a warning; `--strict` exits 2 on
-warnings too.
+warnings too, and when no function reference was found.
 
 To check a standalone loader and its local modules without a Qlikfile:
 
@@ -867,7 +912,7 @@ process that can change or rename files inside the root while the check runs.
 - `app audit` exits **0** when it reports no findings, **2** when any finding is present, and **1** for a missing, unreadable, or invalid export artifact. **0** with a non-empty `unknown` list means nothing was found among the objects it could read, not that the app is clean.
 - `dsl plan` prints the plan and exits **2** when its JSON `status` is `"conflicts"`, **0** when it is `"reviewable"`. Still require `status == "reviewable"` before considering apply. `dsl apply` in preview mode exits **2** for a matching but conflicting plan and **1** for a handled failure such as a changed reviewed plan.
 - `dsl validate-fields`, `dsl validate-expressions`, and `script check` can print a JSON report and still exit **1** when validation fails. `dsl ui-run` exits **1** for a failing report.
-- `script lint` exits **2** when a finding is an error, or when only warnings remain and `--strict` is set; otherwise **0**. `--warn-only` downgrades errors and exits **0**. `ref fn` exits **0** whether or not the name is listed: check `found`. `ref sync` refuses to overwrite a file that is not a qlix function reference.
+- `script lint` exits **2** when a finding is an error, or with `--strict` when only warnings remain or no function reference was found; otherwise **0**, so check `status` (`not_verified` without a reference). `--warn-only` downgrades errors and exits **0**. `ref fn` exits **0** whether or not the name is listed: check `found`. `ref sync` refuses to overwrite a file that is not a qlix function reference.
 - A lost reply from a write is not a rollback. Inspect recovery artifacts and live state before retrying. Do not retry session-limit refusals in a loop.
 
 ## Disposable pinned reload

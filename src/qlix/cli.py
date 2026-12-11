@@ -7,13 +7,12 @@ import json
 import os
 import sys
 from functools import partial
-from importlib.metadata import version
-from importlib.resources import files
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 from uuid import UUID
 
-from . import broker
+from . import broker_cli
+from .completion import SCRIPTS
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_ERROR
 from .inventory_cli import (
     INVENTORY_HELP,
@@ -24,11 +23,29 @@ from .inventory_cli import (
     inventory_table,
     selected_app,
 )
-from .progress import PROGRESS_MODES
+from .progress import PROGRESS_MODES, Progress
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+class _VersionAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> Never:
+        from importlib.metadata import version
+
+        print(version("qlix"))
+        raise SystemExit(0)
+
+
+class _RootParser(argparse.ArgumentParser):
+    command_choices: dict[str, argparse.ArgumentParser]
+
+
+def _parser() -> _RootParser:
+    parser = _RootParser(
         prog="qlix",
         description="Inspect Qlik Sense apps and manage QVS and sheet YAML from Git.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -43,8 +60,12 @@ def _parser() -> argparse.ArgumentParser:
             "Run qlix COMMAND --help for options and examples."
         ),
     )
-    parser.add_argument("--version", action="version", version=version("qlix"))
-    commands = parser.add_subparsers(dest="op", metavar="COMMAND", required=True)
+    parser.add_argument(
+        "--version", action=_VersionAction, nargs=0, help="show the installed version and exit"
+    )
+    commands = parser.add_subparsers(
+        dest="op", metavar="COMMAND", required=True, parser_class=argparse.ArgumentParser
+    )
     init = commands.add_parser(
         "init",
         help="start a local Qlik project (offline)",
@@ -62,7 +83,7 @@ def _parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="project directory (default: current directory)",
     )
-    broker.add_commands(commands)
+    broker_cli.add_commands(commands)
     setup = commands.add_parser(
         "setup",
         help="choose the default connection for read-only commands",
@@ -91,11 +112,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     setup.add_argument(
         "--backend",
-        choices=broker.BACKENDS,
+        choices=broker_cli.BACKENDS,
         default=None,
         help="explicit browser backend when setting up a URL",
     )
     commands.add_parser("skill", help="print this build's bundled agent guide (offline)")
+    completion = commands.add_parser("completion", help="print offline shell completion setup")
+    completion.add_argument("shell", choices=SCRIPTS)
     direct = commands.add_parser(
         "direct",
         help="read Engine metadata using a PEM client certificate",
@@ -285,7 +308,9 @@ def _parser() -> argparse.ArgumentParser:
         help="fail on missing QVD metadata or unchecked includes (implies --follow-includes)",
     )
     script_lint.add_argument(
-        "--strict", action="store_true", help="exit 2 when only warnings are found"
+        "--strict",
+        action="store_true",
+        help="exit 2 when only warnings are found or no function reference was used",
     )
     script_check = script_ops.add_parser("check", help="syntax check in a transient app")
     script_check.add_argument("file", type=Path)
@@ -686,10 +711,13 @@ def _parser() -> argparse.ArgumentParser:
                 "--confirm-plan", required=True, help="exact reviewed envelope hash"
             )
             frontend.add_argument("--artifacts-dir", type=Path, required=True)
+    parser.command_choices = commands.choices
     return parser
 
 
 def _read_broker_input(path: Path) -> str:
+    from . import broker
+
     with path.open("rb") as source:
         data = source.read(broker.MAX_REQUEST_BYTES + 1)
     if len(data) > broker.MAX_REQUEST_BYTES:
@@ -698,6 +726,7 @@ def _read_broker_input(path: Path) -> str:
 
 
 def _dsl(args: argparse.Namespace) -> Any:
+    from . import broker
     from .dsl.planner import load_plan_json, plan_frontend
     from .dsl.schema import frontend_json_schema
     from .dsl.spec import QlikSpecError, parse_spec
@@ -782,11 +811,16 @@ def _dsl(args: argparse.Namespace) -> Any:
         raise ValueError(str(exc)) from exc
 
 
+def _inventory_progress(args: argparse.Namespace) -> Progress:
+    return Progress(args.progress, auto_allowed=not args.json and sys.stdout.isatty())
+
+
 async def _direct(args: argparse.Namespace) -> Any:
     from .direct_config import DirectProfile, load_direct_profile
     from .engine.certificate import certificate_session
     from .engine.client import QlikEngineError
     from .engine.inspection import list_apps, list_fields, list_sheets
+    from .terminal import terminal_text
 
     explicit = {
         "--engine-url": args.engine_url,
@@ -820,19 +854,21 @@ async def _direct(args: argparse.Namespace) -> Any:
         user_id=target.user_id,
         connect_ip=target.connect_ip,
     )
+    label = f"PEM profile {terminal_text(args.profile)}" if args.profile else "direct PEM"
     try:
-        app_name = getattr(args, "app_name", None)
-        if app_name is not None:
-            async with open_session() as lookup:
-                app = exact_app_id(await list_apps(lookup), app_name)
-        async with open_session(app=None if listing_apps else app) as session:
-            if listing_apps:
-                return filter_apps(await list_apps(session), app, args.match)
-            assert app is not None  # The parser requires an app for direct sheets and fields.
-            doc = await session.open_doc(str(app))
-            if args.direct_op == "fields":
-                return await list_fields(session, doc)
-            return await list_sheets(session, doc)
+        with _inventory_progress(args).waiting(f"Waiting for {args.direct_op} via {label}…"):
+            app_name = getattr(args, "app_name", None)
+            if app_name is not None:
+                async with open_session() as lookup:
+                    app = exact_app_id(await list_apps(lookup), app_name)
+            async with open_session(app=None if listing_apps else app) as session:
+                if listing_apps:
+                    return filter_apps(await list_apps(session), app, args.match)
+                assert app is not None  # The parser requires an app for direct sheets and fields.
+                doc = await session.open_doc(str(app))
+                if args.direct_op == "fields":
+                    return await list_fields(session, doc)
+                return await list_sheets(session, doc)
     except QlikEngineError as exc:
         raise ValueError(str(exc)) from exc
 
@@ -902,6 +938,7 @@ def _read_route(args: argparse.Namespace) -> tuple[str | None, Any]:
 
 
 async def _model(args: argparse.Namespace) -> Any:
+    from . import broker
     from .engine.certificate import certificate_session
     from .engine.client import QlikEngineError
     from .model import read_model
@@ -926,6 +963,7 @@ async def _model(args: argparse.Namespace) -> Any:
 
 
 async def _app_inventory(args: argparse.Namespace) -> Any:
+    from . import broker
     from .app_inventory import read_inventory
     from .engine.certificate import certificate_session
     from .engine.client import QlikEngineError
@@ -954,7 +992,9 @@ async def _app_inventory(args: argparse.Namespace) -> Any:
 def _inventory(args: argparse.Namespace) -> Any:
     import asyncio
 
+    from . import broker
     from .inventory_setup import load_preference
+    from .terminal import terminal_text
 
     if args.connection is None:
         preference = load_preference()
@@ -986,7 +1026,9 @@ def _inventory(args: argparse.Namespace) -> Any:
                     )
                 )
             args.connection = preference.name
-    return broker.run_command(args)
+    label = terminal_text(args.connection)
+    with _inventory_progress(args).waiting(f"Waiting for {args.op} via SSO connection {label}…"):
+        return broker.run_command(args)
 
 
 BROKER_ONLY = {"inspect", "script-hash", "masters"}
@@ -994,6 +1036,7 @@ BROKER_ONLY = {"inspect", "script-hash", "masters"}
 
 def _use(args: argparse.Namespace) -> Any:
     """Remember an app: on disk for a PEM profile, in the broker for browser SSO."""
+    from . import broker
     from .inventory_setup import broker_name, load_preference, remember_app
 
     profile = getattr(args, "profile", None)
@@ -1042,15 +1085,23 @@ def _write_reference_summary(output: Path, payload: dict[str, Any]) -> dict[str,
 
 def _ref(args: argparse.Namespace) -> Any:
     """Sync, import, or query the offline function reference."""
-    from .reference import DEFAULT_REFERENCE, build_payload, import_engine_capture, load_reference
+    from .reference import (
+        MISSING_REFERENCE,
+        ReferenceError,
+        build_payload,
+        import_engine_capture,
+        load_reference,
+        locate_reference,
+    )
 
     if args.ref_op == "import":
         payload = import_engine_capture(args.capture, engine_version=args.engine_version)
         return _write_reference_summary(args.output, payload)
 
     if args.ref_op == "fn":
-        configured = os.getenv("QLIX_FUNCTIONS")
-        path = args.ref or (Path(configured) if configured else Path(DEFAULT_REFERENCE))
+        path = locate_reference(args.ref).path
+        if path is None:
+            raise ReferenceError(MISSING_REFERENCE)
         reference = load_reference(path)
         entry = reference.find(args.name)
         if entry is None:
@@ -1099,6 +1150,7 @@ def _ref(args: argparse.Namespace) -> Any:
 
         catalogue = asyncio.run(read())
     else:
+        from . import broker
         from .inventory_setup import broker_name
 
         connection = broker_name("qlix ref sync", args.connection)
@@ -1111,7 +1163,7 @@ def _ref(args: argparse.Namespace) -> Any:
 
 def _script_lint(args: argparse.Namespace) -> dict[str, object]:
     from .qvd_lineage import parse_script_prefixes
-    from .reference import DEFAULT_REFERENCE, load_reference
+    from .reference import load_reference, locate_reference
     from .script_lint import (
         attach_lint_scope,
         bind_qvd_sources,
@@ -1119,14 +1171,8 @@ def _script_lint(args: argparse.Namespace) -> dict[str, object]:
         summarize_missing_qvd_evidence,
     )
 
-    path = args.ref
-    if path is None:
-        configured = os.getenv("QLIX_FUNCTIONS")
-        if configured:
-            path = Path(configured)
-        elif Path(DEFAULT_REFERENCE).is_file():
-            path = Path(DEFAULT_REFERENCE)
-    reference = load_reference(path) if path is not None else None
+    location = locate_reference(args.ref)
+    reference = load_reference(location.path) if location.path is not None else None
     prefixes = parse_script_prefixes(args.qvd_prefix)
     bindings = bind_qvd_sources(args.qvd_source)
     entrypoint = args.file.resolve()
@@ -1167,6 +1213,7 @@ def _script_lint(args: argparse.Namespace) -> dict[str, object]:
         )
     elif (missing := summarize_missing_qvd_evidence([report])) is not None:
         report["qvdEvidence"] = missing
+    report["referenceSource"] = location.source
     return report
 
 
@@ -1230,6 +1277,8 @@ def _run(args: argparse.Namespace) -> Any:
         return _inventory(args)
     if args.op == "use":
         return _use(args)
+    from . import broker
+
     _resolve_broker(args)
     if args.op == "app" and args.app_op == "export":
         from .app_export import run as run_app_export
@@ -1401,9 +1450,24 @@ def _run(args: argparse.Namespace) -> Any:
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     parser = _parser()
+    commands = parser.command_choices
+    if raw[:3] == ["completion", "--candidates", "--"]:
+        from .completion import candidates
+
+        for candidate in candidates(parser, raw[3:]):
+            print(candidate)
+        return 0
     if not raw:
         parser.print_help()
         return 0
+    if raw[0] and not raw[0].startswith("-") and raw[0] not in commands:
+        from difflib import get_close_matches
+
+        matches = get_close_matches(raw[0], commands, n=2, cutoff=0.75)
+        if len(matches) == 1:
+            parser.error(
+                f"unknown command {raw[0]!r}; did you mean {matches[0]!r}? Run qlix --help."
+            )
     try:
         args = parser.parse_args(raw)
     except SystemExit as exc:
@@ -1413,7 +1477,12 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_ERROR
         raise
     try:
+        if args.op == "completion":
+            sys.stdout.write(SCRIPTS[args.shell])
+            return 0
         if args.op == "skill":
+            from importlib.resources import files
+
             sys.stdout.write(files("qlix").joinpath("SKILL.md").read_text(encoding="utf-8"))
             return 0
         if args.op == "app" and args.app_op == "check":
@@ -1468,8 +1537,10 @@ def main(argv: list[str] | None = None) -> int:
             return run(args)
         result = _run(args)
         if result is not None:
-            if getattr(args, "table", False):
-                command = args.direct_op if args.op == "direct" else args.op
+            command = args.direct_op if args.op == "direct" else args.op
+            if command in INVENTORY_HELP and (
+                args.table or (not args.json and sys.stdout.isatty())
+            ):
                 print(inventory_table(command, result))
             else:
                 print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
@@ -1495,7 +1566,9 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_CHECK_FAILED
         if args.op == "script" and args.script_op == "lint":
             status = result.get("scope", result)["status"]
-            if status == "errors" or (args.strict and status == "warnings"):
+            if status == "errors" or (
+                args.strict and (status == "warnings" or "reference" not in result)
+            ):
                 return EXIT_CHECK_FAILED
         if (
             (args.op == "script" and args.script_op == "check")
@@ -1503,9 +1576,25 @@ def main(argv: list[str] | None = None) -> int:
         ) and result["valid"] is not True:
             return 1
     except (ValueError, OSError) as exc:
-        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        if _use_terminal_diagnostics(args):
+            from .terminal import diagnostic
+
+            print(diagnostic(exc), file=sys.stderr)
+        else:
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
     return 0
+
+
+def _use_terminal_diagnostics(args: argparse.Namespace) -> bool:
+    if getattr(args, "json", False) or not (sys.stdout.isatty() and sys.stderr.isatty()):
+        return False
+    return (
+        args.op in INVENTORY_HELP
+        or args.op == "direct"
+        or (args.op == "script" and args.script_op == "lint")
+        or (args.op == "ref" and args.ref_op == "fn")
+    )
 
 
 if __name__ == "__main__":
