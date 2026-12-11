@@ -184,12 +184,13 @@ qlix direct --profile work fields "$APP_ID"
 ```
 
 With a UUID, `apps` filters the visible app list; it doesn't open the app or
-fetch its sheets. It still returns a JSON array, empty if the app isn't visible.
+fetch its sheets. In JSON mode, it returns an empty array if the app isn't visible.
 `sheets` and `fields` require an app in direct mode. All three commands also
 accept `--app UUID`, including on the SSO path.
 
-To browse instead of scripting, add `--table` to any of these commands. On
-`apps`, `--match TEXT` filters by a case-insensitive literal name substring.
+These commands show a readable table in a terminal and JSON when piped or
+redirected. Use `--json` to force JSON (including in scripts that run in a
+terminal), or `--table` to force a table. On `apps`, `--match TEXT` filters by a case-insensitive literal name substring.
 It works with either connection mode and never selects an app for you.
 
 ```sh
@@ -207,7 +208,7 @@ Name lookup is case-insensitive but requires exactly one visible match. It
 works for `sheets` and `fields` in both connection modes. If the title is
 missing or ambiguous, use `apps --match` and pass the UUID. Direct name lookup
 uses a short app-list connection followed by the app connection; a UUID skips
-the first connection. Without `--table`, these commands still emit JSON.
+the first connection.
 
 A profile replaces all the connection flags; don't mix the two forms.
 It stores only the path to the PEM export, never passwords or keys. Protect the

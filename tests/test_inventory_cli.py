@@ -1,4 +1,5 @@
 import json
+import sys
 
 import pytest
 
@@ -97,3 +98,35 @@ def test_parser_requires_one_unambiguous_app_where_needed(args):
     with pytest.raises(SystemExit) as exc:
         main(args)
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize(
+    ("tty", "flags", "table"),
+    [(True, [], True), (False, [], False), (True, ["--json"], False), (False, ["--table"], True)],
+)
+def test_inventory_format_follows_stdout_with_explicit_overrides(
+    monkeypatch, capsys, direct, tty, flags, table
+):
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: tty)
+    monkeypatch.setattr(broker, "ask", lambda *args, **kwargs: ROWS)
+
+    async def direct_read(args):
+        return ROWS
+
+    monkeypatch.setattr("qlix.cli._direct", direct_read)
+    prefix = ["direct", "--profile", "work"] if direct else []
+    assert main([*prefix, "apps", *flags]) == 0
+    output = capsys.readouterr().out
+    if table:
+        assert output.splitlines()[0].split() == ["ID", "APP"]
+        assert "Target" in output
+    else:
+        assert json.loads(output) == ROWS
+
+
+def test_inventory_rejects_conflicting_formats(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["apps", "--table", "--json"])
+    assert exc.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err

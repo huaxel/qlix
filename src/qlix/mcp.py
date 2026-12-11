@@ -16,7 +16,6 @@ diagnostics only to stderr, so it can be launched as ``qlix mcp``.
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -25,7 +24,7 @@ from uuid import UUID
 
 from . import broker
 from .qvd_header import read_qvd_header
-from .reference import DEFAULT_REFERENCE, load_reference
+from .reference import MISSING_REFERENCE, ReferenceLocation, load_reference, locate_reference
 from .script_lint import lint_script
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -127,16 +126,9 @@ def _server_version() -> str:
         return "0"
 
 
-def _reference_path(explicit: str | None, context: Context) -> Path | None:
-    if explicit:
-        return Path(explicit)
-    if context.ref is not None:
-        return context.ref
-    configured = os.getenv("QLIX_FUNCTIONS")
-    if configured:
-        return Path(configured)
-    default = Path(DEFAULT_REFERENCE)
-    return default if default.is_file() else None
+def _reference_location(explicit: str | None, context: Context) -> ReferenceLocation:
+    # A tool argument overrides the server's --ref; both count as explicit.
+    return locate_reference(Path(explicit) if explicit else context.ref)
 
 
 def _required(arguments: dict[str, Any], name: str) -> str:
@@ -164,9 +156,9 @@ def _read_script(path: Path) -> str:
 
 def _tool_ref_fn(arguments: dict[str, Any], context: Context) -> dict[str, Any]:
     name = _required(arguments, "name")
-    path = _reference_path(None, context)
+    path = _reference_location(None, context).path
     if path is None:
-        raise ToolError("No function reference; run `qlix ref sync` first.")
+        raise ToolError(MISSING_REFERENCE)
     reference = load_reference(path)
     entry = reference.find(name)
     if entry is None:
@@ -191,16 +183,17 @@ def _tool_ref_fn(arguments: dict[str, Any], context: Context) -> dict[str, Any]:
 
 def _tool_script_lint(arguments: dict[str, Any], context: Context) -> dict[str, Any]:
     path = Path(_required(arguments, "file"))
-    reference_path = _reference_path(
+    location = _reference_location(
         arguments.get("ref") if isinstance(arguments.get("ref"), str) else None, context
     )
-    reference = load_reference(reference_path) if reference_path is not None else None
+    reference = load_reference(location.path) if location.path is not None else None
     report = lint_script(
         _read_script(path),
         base_dir=path.resolve().parent,
         reference=reference,
     )
     report["file"] = str(path.resolve())
+    report["referenceSource"] = location.source
     return report
 
 

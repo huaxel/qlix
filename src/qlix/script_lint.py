@@ -37,6 +37,7 @@ LIMITATIONS = [
     "RESIDENT type evidence is limited to direct field passthrough from a simple preceding LOAD.",
     "Field types come only from readable QVD headers; lib:// sources need explicit bindings.",
     "A function absent from both the reference and the script-function list is a warning.",
+    "Without a function reference, unknown-function and arity checks do not run.",
 ]
 
 #: Script functions that the Engine catalogue has been observed to omit.
@@ -867,7 +868,16 @@ def lint_script(
         ]
     errors = sum(1 for item in findings if item.severity == "error")
     warnings = len(findings) - errors
-    status = "errors" if errors else "warnings" if warnings else "ok"
+    # "ok" claims every advertised check ran; without a reference two did not.
+    status = (
+        "errors"
+        if errors
+        else "warnings"
+        if warnings
+        else "ok"
+        if reference is not None
+        else "not_verified"
+    )
     return {
         "schemaVersion": SCHEMA_VERSION,
         "kind": KIND,

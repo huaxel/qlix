@@ -4,6 +4,9 @@ from argparse import ArgumentParser, ArgumentTypeError, Namespace
 from typing import Any
 from uuid import UUID
 
+from .progress import PROGRESS_MODES
+from .terminal import terminal_text
+
 INVENTORY_HELP = {
     "apps": "List visible apps, optionally filtered by UUID",
     "sheets": "List sheets in an app",
@@ -37,8 +40,13 @@ def selected_app(args: Namespace) -> UUID | None:
 
 
 def add_inventory_options(parser: ArgumentParser, command: str) -> None:
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--table", action="store_true", help="force a readable table")
+    output.add_argument("--json", action="store_true", help="force JSON even in a terminal")
     parser.add_argument(
-        "--table", action="store_true", help="print a readable table instead of JSON"
+        "--progress",
+        choices=PROGRESS_MODES,
+        help="slow-read feedback on stderr: auto (interactive), plain (also in logs), or never; overrides QLIX_PROGRESS",
     )
     if command == "apps":
         parser.add_argument(
@@ -78,11 +86,7 @@ def exact_app_id(rows: list[dict[str, Any]], name: str) -> UUID:
 
 
 def _cell(value: Any) -> str:
-    # Metadata can contain newlines, terminal escapes, or invisible formatting.
-    return "".join(
-        char if char.isprintable() else char.encode("unicode_escape").decode("ascii")
-        for char in ("" if value is None else str(value))
-    )
+    return terminal_text("" if value is None else str(value))
 
 
 def inventory_table(command: str, rows: list[Any]) -> str:
