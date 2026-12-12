@@ -148,9 +148,41 @@ def test_duplicate_pinned_id_is_refused():
         parse_spec(_with_pinned_sheet(spec))
 
 
+def test_existing_ids_compile_unchanged():
+    obj = "stock-kpi-123"
+    sheet_id = "other_app__sheet__stock"
+    master = "other_app__dim__region"
+    spec = _with_pinned_sheet(_spec(table={"id": obj}), sheet_id)
+    spec["dimensions"]["region"]["library_id"] = master
+    compiled = compile_spec(parse_spec(spec))
+    sheet = compiled["sheets"][0]
+    assert sheet["id"] == sheet_id
+    assert sheet["properties"]["cells"][0]["name"] == obj
+    assert compiled["masterDimensions"] == []
+    assert (
+        sheet["children"][0]["children"][0]["properties"]["qListObjectDef"]["qLibraryId"] == master
+    )
+
+
+def test_pinned_id_cannot_claim_implicit_object_id():
+    spec = _spec(
+        table={"id": f"{APP}__sheet__main__obj__k"},
+        objects={"k": {"type": "kpi", "measure": "total", "position": [6, 0, 6, 4]}},
+    )
+    with pytest.raises(ValidationError, match="declared twice"):
+        parse_spec(spec)
+
+
+def test_library_reference_cannot_alias_a_generated_master():
+    spec = _spec()
+    spec["dimensions"]["new_region"] = {"field": "Region", "label": "New region"}
+    spec["dimensions"]["region"]["library_id"] = f"{APP}__dim__new_region"
+    with pytest.raises(ValidationError, match="declared twice"):
+        parse_spec(spec)
+
+
 def test_malformed_pinned_ids_are_refused():
-    # The accepted ID shapes exclude '_', so a reserved-looking ID is simply invalid.
-    for bad in ("main__sheet__x", "not an id", "ab"):
+    for bad in ("__reserved", "not an id", "ab", "abc/def", "aaa\n", "a" * 513):
         spec = _with_pinned_sheet(_spec(), sheet_id=bad)
         with pytest.raises(ValidationError, match="Qlik object and library IDs"):
             parse_spec(spec)

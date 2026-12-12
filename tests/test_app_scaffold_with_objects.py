@@ -418,6 +418,14 @@ def test_multi_measure_table_declaration_compiles_all_columns():
     assert table["qHyperCubeDef"]["columnWidths"] == [100, 120, 140]
 
 
+def test_derived_scaffold_keys_do_not_end_with_separator_before_collision_suffix():
+    builder = ObjectBuilder(APP)
+    name = "a" * 39 + "_more"
+    first = builder.unique("obj", name, {})
+    second = builder.unique("obj", name, {first: {}})
+    assert second == "a" * 39 + "_2"
+
+
 def test_pruning_keeps_plural_measure_references():
     spec = {
         "dimensions": {"region": {}, "unused": {}},

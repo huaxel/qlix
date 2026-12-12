@@ -73,8 +73,8 @@ UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 
-# Qlik app library items carry either a UUID or a short base62 generic ID.
-LIBRARY_ID_RE = re.compile(r"^[A-Za-z0-9]{3,64}$")
+# Existing Engine IDs include UUIDs, legacy hyphenated IDs, and qlix-derived IDs.
+ENGINE_ID_RE = re.compile(r"(?!__)[A-Za-z0-9_][A-Za-z0-9_-]{2,511}")
 INLINE_DOC = (
     "Keep this definition inside each referencing object instead of creating a master "
     "item. Required to adopt an object whose dimension or measure is not a library item."
@@ -383,16 +383,18 @@ def validate_pinned_id(value: str | None) -> str | None:
     """Accept a Qlik generic ID for an existing sheet or object."""
     if value is None:
         return None
-    # The accepted ID shapes exclude '_', so the reserved '__' prefix cannot appear.
     return validate_library_id(value)
 
 
 def validate_library_id(value: str | None) -> str | None:
-    """Accept a Qlik library item ID: a UUID or a short base62 generic ID."""
+    """Accept an existing Engine ID without changing its spelling."""
     if value is None:
         return None
-    if UUID_RE.fullmatch(value) is None and LIBRARY_ID_RE.fullmatch(value) is None:
-        raise ValidationError("Qlik object and library IDs are 3-64 letters or digits, or a UUID.")
+    if ENGINE_ID_RE.fullmatch(value) is None:
+        raise ValidationError(
+            "Qlik object and library IDs are 3-512 ASCII letters, digits, hyphens or "
+            "underscores; they cannot start with a hyphen or '__'."
+        )
     return value
 
 
@@ -4388,25 +4390,39 @@ class FrontendSpec(StrictBaseModel):
         return sheet_entries
 
     def _validate_pinned_ids(self, sheet_entries: list[tuple[str, SheetSpec]]) -> None:
-        """Reject a pinned sheet or object ID that is declared twice."""
+        """Check effective IDs after explicit IDs and derived IDs share a namespace."""
         seen: dict[str, str] = {}
+
+        def add(object_id: str, where: str) -> None:
+            if object_id in seen:
+                raise ValidationError(
+                    f"Qlik ID {object_id!r} is declared twice: {seen[object_id]} and {where}."
+                )
+            seen[object_id] = where
+
+        references: set[str] = set()
+        for kind, masters in (("dim", self.dimensions), ("meas", self.measures)):
+            for key, master in masters.items():
+                if master.library_id is not None:
+                    references.add(master.library_id)
+                elif not master.inline:
+                    add(f"{self.app}__{kind}__{key}", f"{kind}.{key}")
+        for reference in sorted(references):
+            add(reference, "referenced library item")
         for sheet_key, sheet in sheet_entries:
-            if sheet.id is not None:
-                if sheet.id in seen:
-                    raise ValidationError(
-                        f"Pinned ID {sheet.id!r} is declared twice: "
-                        f"{seen[sheet.id]} and sheets.{sheet_key}."
-                    )
-                seen[sheet.id] = f"sheets.{sheet_key}"
+            sheet_id = sheet.id or f"{self.app}__sheet__{sheet_key}"
+            where = f"sheets.{sheet_key}"
+            add(sheet_id, where)
             for obj_key, obj in sheet.resolved_objects():
-                if obj.id is None:
-                    continue
-                location = f"sheets.{sheet_key}.objects.{obj_key}"
-                if obj.id in seen:
-                    raise ValidationError(
-                        f"Pinned ID {obj.id!r} is declared twice: {seen[obj.id]} and {location}."
-                    )
-                seen[obj.id] = location
+                obj_id = obj.id or f"{sheet_id}__obj__{obj_key}"
+                location = f"{where}.objects.{obj_key}"
+                add(obj_id, location)
+                if obj.type == "filter":
+                    for field_key in obj.resolved_dimensions():
+                        child_id = (obj.listbox_ids or {}).get(field_key)
+                        add(child_id or f"{obj_id}__field__{field_key}", f"{location}.{field_key}")
+            for entry in sheet.unmanaged:
+                add(entry.id, f"{where}.unmanaged")
 
     def _validate_selection_policy(self) -> None:
         """Check the selection policy against the declared dimensions and sheets."""

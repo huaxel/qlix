@@ -51,6 +51,16 @@ def test_scaffold_pins_ids_and_declares_every_cell_unmanaged():
     parse_spec(dump(spec))
 
 
+def test_scaffold_keeps_legacy_and_compiler_generated_ids():
+    sid = "older_app__sheet__overview"
+    ids = ["legacy-kpi-123", f"{sid}__obj__table"]
+    bundle = _export([_sheet(sid, "Overview", [_cell(i, "table") for i in ids])])
+    spec, _ = scaffold(bundle, app=APP, all_sheets=True)
+    parsed = parse_spec(dump(spec)).sheets["overview"]
+    assert parsed.id == sid
+    assert [item.id for item in parsed.unmanaged] == ids
+
+
 def test_selector_accepts_an_id_and_refuses_ambiguity():
     bundle = _export([_sheet("aa1", "Same", []), _sheet("bb2", "Same", [])])
     spec, _ = scaffold(bundle, app=APP, selector="bb2")
