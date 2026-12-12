@@ -1,8 +1,10 @@
+import importlib.metadata
 import subprocess
 import sys
 
 import pytest
 
+import qlix
 from qlix.cli import main
 
 
@@ -79,9 +81,29 @@ def test_adoption_help(args, phrases, capsys):
         assert phrase in output
 
 
+def test_version_matches_package_metadata(capsys):
+    expected = importlib.metadata.version("qlix")
+    assert qlix.__version__ == expected
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    captured = capsys.readouterr()
+    assert captured.out == f"{expected}\n"
+    assert captured.err == ""
+
+
 @pytest.mark.parametrize("args", [["--help"], ["script", "lint", "--help"], ["--version"]])
-def test_early_cli_does_not_load_broker_or_asyncio(args):
+def test_early_cli_does_not_load_heavy_runtime_modules(args):
     # Use a fresh interpreter so other tests cannot pre-load runtime modules.
+    forbidden = (
+        "qlix.broker",
+        "asyncio",
+        "importlib.metadata",
+        "pydantic",
+        "yaml",
+        "playwright",
+        "websockets",
+    )
     script = f"""
 import sys
 from qlix.cli import main
@@ -91,9 +113,7 @@ except SystemExit as exc:
     assert exc.code == 0
 else:
     raise AssertionError('expected argparse to exit')
-assert 'qlix.broker' not in sys.modules
-assert 'asyncio' not in sys.modules
-if '--help' in {args!r}:
-    assert 'importlib.metadata' not in sys.modules
+for mod in {forbidden!r}:
+    assert mod not in sys.modules, f'unexpected startup import: {{mod}}'
 """
     subprocess.run([sys.executable, "-I", "-c", script], check=True, capture_output=True)

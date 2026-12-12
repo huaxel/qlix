@@ -48,6 +48,19 @@ def add_inventory_options(parser: ArgumentParser, command: str) -> None:
         choices=PROGRESS_MODES,
         help="slow-read feedback on stderr: auto (interactive), plain (also in logs), or never; overrides QLIX_PROGRESS",
     )
+    cache_group = parser.add_mutually_exclusive_group()
+    cache_group.add_argument(
+        "--cache-ttl",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help="reuse private local metadata cache up to SECONDS old (overrides QLIX_CACHE_TTL; default: 0)",
+    )
+    cache_group.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="bypass local metadata cache even when QLIX_CACHE_TTL is set",
+    )
     if command == "apps":
         parser.add_argument(
             "--match", metavar="TEXT", help="filter by a case-insensitive name substring"
