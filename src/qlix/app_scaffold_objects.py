@@ -196,7 +196,7 @@ class ObjectBuilder:
             character if character.isascii() and character.isalnum() else "_"
             for character in hint.casefold()
         ).strip("_")
-        slug = "_".join(part for part in slug.split("_") if part)[:40] or prefix
+        slug = "_".join(part for part in slug.split("_") if part)[:40].rstrip("_") or prefix
         if slug[0].isdigit():
             slug = f"{prefix}_{slug}"
         key, suffix = slug, 2
