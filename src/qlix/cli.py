@@ -1670,6 +1670,43 @@ def _run(args: argparse.Namespace) -> Any:
     return broker.run_command(args)
 
 
+def _subparsers(node: argparse.ArgumentParser) -> argparse._SubParsersAction | None:
+    return next(
+        (action for action in node._actions if isinstance(action, argparse._SubParsersAction)),
+        None,
+    )
+
+
+def _unknown_command(
+    parser: argparse.ArgumentParser, raw: list[str]
+) -> tuple[argparse.ArgumentParser, list[str], str, str] | None:
+    """Find the first unknown command name at any depth, with one close match.
+
+    Depth 1 was the only level that suggested a name, so `qlix scirpt` guided the
+    user while the more likely `qlix app chek` dumped thirteen choices. Walking the
+    subparser chain keeps both levels on the same rule. It returns None when the
+    token is valid, when nothing is close enough (argparse's own message is better
+    than a bad guess), or when the next token is an option.
+    """
+    from difflib import get_close_matches
+
+    node, prefix = parser, []
+    for token in raw:
+        if not token or token.startswith("-"):
+            return None
+        subparsers = _subparsers(node)
+        if subparsers is None:
+            return None
+        names = list(subparsers.choices)
+        if token in names:
+            node = subparsers.choices[token]
+            prefix.append(token)
+            continue
+        matches = get_close_matches(token, names, n=2, cutoff=0.75)
+        return (node, prefix, token, matches[0]) if len(matches) == 1 else None
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw == ["--version"]:
@@ -1678,7 +1715,6 @@ def main(argv: list[str] | None = None) -> int:
         print(__version__)
         raise SystemExit(0)
     parser = _parser()
-    commands = parser.command_choices
     if raw[:3] == ["completion", "--candidates", "--"]:
         from .completion import candidates
 
@@ -1688,14 +1724,18 @@ def main(argv: list[str] | None = None) -> int:
     if not raw:
         parser.print_help()
         return 0
-    if raw[0] and not raw[0].startswith("-") and raw[0] not in commands:
-        from difflib import get_close_matches
-
-        matches = get_close_matches(raw[0], commands, n=2, cutoff=0.75)
-        if len(matches) == 1:
-            parser.error(
-                f"unknown command {raw[0]!r}; did you mean {matches[0]!r}? Run qlix --help."
-            )
+    if (mistake := _unknown_command(parser, raw)) is not None:
+        node, prefix, bad, best = mistake
+        trail = " ".join(prefix)
+        scope = f" for qlix {trail}" if trail else ""
+        else_run = f"qlix {trail} {best} --help" if trail else "qlix --help"
+        try:
+            node.error(f"unknown command {bad!r}{scope}; did you mean {best!r}? Run {else_run}.")
+        except SystemExit as exc:
+            # Same rule as any other `app` usage error: a typo is exit 1, never 2.
+            if exc.code == 2 and prefix[:1] == ["app"]:
+                return EXIT_ERROR
+            raise
     try:
         args = parser.parse_args(raw)
     except SystemExit as exc:
@@ -1720,11 +1760,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.op == "app" and args.app_op == "scaffold-sheet":
             from .app_sheet_scaffold import run as run_app_scaffold_sheet
 
-            try:
-                return run_app_scaffold_sheet(args)
-            except (OSError, ValueError) as exc:
-                print(json.dumps({"error": str(exc)}), file=sys.stderr)
-                return 1
+            # Errors fall through to main's single handler so a terminal gets the
+            # same prose (and hint) as every other command instead of JSON.
+            return run_app_scaffold_sheet(args)
         if args.op == "app" and args.app_op == "audit":
             from .app_audit import run as run_app_audit
 
@@ -1872,17 +1910,17 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _use_terminal_diagnostics(args: argparse.Namespace) -> bool:
-    if getattr(args, "json", False) or not (sys.stdout.isatty() and sys.stderr.isatty()):
+    """Whether a runtime failure should read as prose instead of a JSON object.
+
+    The earlier rule listed commands, so `qlix app check` explained itself while
+    `qlix app plan` printed `{"error": …}` on the same terminal. The deciding
+    question is not which command ran but where its output goes: a person reading
+    a terminal gets `error:` and a hint, and anything piped, redirected or passing
+    `--json` keeps the JSON error contract.
+    """
+    if getattr(args, "json", False):
         return False
-    return (
-        args.op in INVENTORY_HELP
-        or args.op
-        in {"direct", "connections", "sign-ins", "disconnect", "use", "setup", "cache", "init"}
-        or (args.op == "script" and args.script_op == "lint")
-        or (args.op == "ref" and args.ref_op == "fn")
-        or (args.op == "qvd" and args.qvd_op == "schema")
-        or (args.op == "app" and args.app_op == "check")
-    )
+    return sys.stdout.isatty() and sys.stderr.isatty()
 
 
 if __name__ == "__main__":

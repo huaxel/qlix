@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import errno
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -769,7 +770,7 @@ class Lifecycle(unittest.TestCase):
     def test_disconnect_cancels_overdue_rpc(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
-            env = make_env(tmp, FAKE_BLOCK_RPC="1")
+            env = make_env(tmp, FAKE_BLOCK_RPC="1", QLIX_SHUTDOWN_GRACE="0.1")
             url = "https://example.invalid/proxy"
             self._call(env, "connect", "work", "--url", url, "--wait")
             try:
@@ -788,7 +789,7 @@ class Lifecycle(unittest.TestCase):
     def test_stalled_browser_cleanup_does_not_hold_broker_lease(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
-            env = make_env(tmp, FAKE_HANG_CLEANUP="1")
+            env = make_env(tmp, FAKE_HANG_CLEANUP="1", QLIX_SHUTDOWN_DEADLINE="0.5")
             url = "https://example.invalid/proxy"
             before = self._call(env, "connect", "work", "--url", url, "--wait")
             stopped = self._call(env, "disconnect", "work", timeout=25)
@@ -2022,3 +2023,49 @@ class Lifecycle(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SignInWaitNotice(unittest.TestCase):
+    """A silent --wait looks hung; one line after a second explains the wait."""
+
+    def _wait(self, states, *, tty, env=None):
+        calls = iter(states)
+
+        def fake_ask(_name, **_kwargs):
+            return next(calls)
+
+        with (
+            patch.object(broker, "ask", fake_ask),
+            patch.object(broker, "SIGN_IN_NOTICE_AFTER", 0.0),
+            patch.dict(os.environ, {"QLIX_PROGRESS": env} if env else {}, clear=False),
+        ):
+            if env is None:
+                os.environ.pop("QLIX_PROGRESS", None)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                with patch.object(sys.stderr, "isatty", lambda: tty):
+                    status = broker.wait_for_ready(
+                        "work", {"pid": 7, "state": "signing-in"}, timeout=5
+                    )
+        return status, err.getvalue()
+
+    def test_a_terminal_gets_one_announcement_then_the_status(self):
+        status, err = self._wait(
+            [{"pid": 7, "state": "signing-in"}, {"pid": 7, "state": "ready"}], tty=True
+        )
+        self.assertEqual(status["state"], "ready")
+        self.assertEqual(err.count("complete it in the browser"), 1)
+        self.assertIn("'work'", err)
+
+    def test_a_redirected_stderr_stays_silent(self):
+        _, err = self._wait(
+            [{"pid": 7, "state": "signing-in"}, {"pid": 7, "state": "ready"}], tty=False
+        )
+        self.assertEqual(err, "")
+
+    def test_qlix_progress_never_silences_the_notice(self):
+        _, err = self._wait(
+            [{"pid": 7, "state": "signing-in"}, {"pid": 7, "state": "ready"}],
+            tty=True,
+            env="never",
+        )
+        self.assertEqual(err, "")

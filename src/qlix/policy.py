@@ -184,14 +184,32 @@ def policy_path(env: Mapping[str, str] | None = None) -> Path:
     return root / "qlix" / "policy.toml"
 
 
+DEFAULT_POLICY_LABEL = "qlix policy"
+
+
+class PolicyFileMissing(PolicyError):
+    """No policy file where the resolution expected one.
+
+    A distinct type so the terminal presenter can name the next step without
+    matching on message text; the message itself is unchanged for JSON callers.
+    """
+
+
+class CredentialFileMissing(PolicyError):
+    """A PEM credential the resolution expected is absent or unreadable as a file."""
+
+
 def assert_trusted_policy_location(
-    path: Path, manifest_path: Path, *, label: str = "qlix policy"
+    path: Path, manifest_path: Path, *, label: str = DEFAULT_POLICY_LABEL
 ) -> Path:
     """Refuse a policy a checkout could grant itself access with."""
     try:
         resolved = path.resolve(strict=True)
     except FileNotFoundError:
-        raise PolicyError(f"No {label} file at {path}.") from None
+        # Which file is missing decides the next step, so the type carries it:
+        # a policy has to be written, a credential has to be exported.
+        missing = PolicyFileMissing if label == DEFAULT_POLICY_LABEL else CredentialFileMissing
+        raise missing(f"No {label} file at {path}.") from None
     except OSError as exc:
         raise PolicyError(f"Could not read {label} file {path}: {exc.strerror or exc}.") from None
     if not resolved.is_file():
@@ -227,7 +245,7 @@ def load_policy(path: Path, *, manifest_path: Path | None = None) -> Policy:
     try:
         text = policy_file.read_text(encoding="utf-8")
     except FileNotFoundError:
-        raise PolicyError(f"No qlix policy file at {policy_file}.") from None
+        raise PolicyFileMissing(f"No qlix policy file at {policy_file}.") from None
     except UnicodeDecodeError:
         raise PolicyError(f"Policy {policy_file} is not valid UTF-8.") from None
     except OSError as exc:
@@ -556,10 +574,9 @@ def resolve_target(
         variable_create_sha256=target.variable_create_sha256,
     )
     resolved.require_operation(operation)
-    if (
-        operation in {SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY, VARIABLE_CREATE}
-        and resolved.direct is not None
-    ):
+    if resolved.direct is not None:
+        # The credential decides which identity an operation acts as, so reads use
+        # the same rule as writes: a checkout cannot name its own PEM files.
         for name in ("root.pem", "client.pem", "client_key.pem"):
             assert_trusted_policy_location(
                 resolved.direct.cert_dir / name, manifest_path, label="PEM credential"

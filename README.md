@@ -502,7 +502,7 @@ combined with `--target`.
 
 - Policy lives in `$XDG_CONFIG_HOME/qlix/policy.toml`, or at the absolute path in `QLIX_POLICY_FILE` for CI. A policy inside the Qlikfile's directory or Git worktree is refused.
 - SSO targets name an existing broker connection and its exact endpoint. The receiving broker re-checks that endpoint before opening an Engine session, so a reconnect between requests cannot redirect the check.
-- Direct targets name a `[direct.NAME]` profile or carry inline `engine_url`/`cert_dir`/`user_directory`/`user_id`/`connect_ip` settings.
+- Direct targets name a `[direct.NAME]` profile or carry inline `engine_url`/`cert_dir`/`user_directory`/`user_id`/`connect_ip` settings. Every direct operation — reads included — requires `root.pem`, `client.pem` and `client_key.pem` to exist outside the tracked directory and the checkout, and to be owner-writable only; a checkout cannot name its own credentials.
 - Target-aware adapters implement `read`; the direct adapter also implements the guarded `script_save`, `reload`, and `frontend_apply` workflows below. Grants are independent of adapter support. Start with `read` and grant additional operations only where intended. `app check` never saves, reloads, or otherwise mutates the app. Transport identifies how to connect, not what an identity may do: trusted policy limits `qlix`, and Qlik enforces its own permissions. The [backlog](BACKLOG.md#architectural-principles) describes how guarded writes will extend this boundary.
 
 See [the example manifest](examples/Qlikfile.toml) and [example policy](examples/policy.example.toml).

@@ -429,10 +429,29 @@ def lock(path: Path) -> int:
     return fd
 
 
+# How long a silent sign-in wait may last before the terminal explains itself.
+SIGN_IN_NOTICE_AFTER = 1.0
+
+
 def wait_for_ready(name: str, status: dict[str, Any], timeout: float) -> dict[str, Any]:
     deadline = time.monotonic() + timeout
     pid = status["pid"]
+    # A sign-in waits on the operator inside a browser, so a silent terminal looks
+    # hung. Announce it once after a second; Progress stays quiet unless stderr is
+    # a terminal, and QLIX_PROGRESS=never turns it off. No threads: the loop below
+    # already wakes every 250 ms.
+    from .progress import Progress
+
+    notice = Progress(None)
+    started = time.monotonic()
+    announced = False
     while status.get("state") == "signing-in":
+        if not announced and time.monotonic() - started >= SIGN_IN_NOTICE_AFTER:
+            notice(
+                f"waiting for {name!r} to finish sign-in; complete it in the browser "
+                f"(up to {timeout:g}s, Ctrl-C then `qlix connections` to check)"
+            )
+            announced = True
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -452,6 +471,26 @@ def wait_for_ready(name: str, status: dict[str, Any], timeout: float) -> dict[st
 
 
 DEFAULT_IDLE_TIMEOUT = 1200.0
+DEFAULT_SHUTDOWN_DEADLINE = 15.0
+DEFAULT_SHUTDOWN_GRACE = 5.0
+
+
+def _env_seconds(name: str, default: float, *, upper: float) -> float:
+    """Read a shutdown duration from the environment; tests set it, users do not.
+
+    Not a public knob: it exists so the lifecycle tests can assert behaviour without
+    waiting out production timeouts. `upper` keeps a value below the client's lease wait.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a positive number") from None
+    if not math.isfinite(value) or value <= 0 or value >= upper:
+        raise ValueError(f"{name} must be greater than 0 and less than {upper:g}")
+    return value
 
 
 def _parse_idle_timeout(value: float | None) -> float:
@@ -1206,10 +1245,11 @@ async def serve(
         # Let the active Engine operation close its session before proxy
         # logout. If it stalls, cancel it and give cleanup a short grace.
         if (operation := active_operation) is not None:
-            _, pending = await asyncio.wait((operation,), timeout=5)
+            grace = _env_seconds("QLIX_SHUTDOWN_GRACE", DEFAULT_SHUTDOWN_GRACE, upper=20.0)
+            _, pending = await asyncio.wait((operation,), timeout=grace)
             if pending:
                 operation.cancel()
-                await asyncio.wait((operation,), timeout=2)
+                await asyncio.wait((operation,), timeout=min(2.0, grace))
         await close_engine()
 
     async def login() -> None:
@@ -1427,7 +1467,13 @@ if __name__ == "__main__":
         # It must expire before the client's 20-second lease wait.
         # No I/O in the fallback. Closing the Playwright pipe hands Chromium
         # shutdown to its driver; leave all browser profile locks untouched.
-        shutdown_deadline = Timer(15, os._exit, args=(1,))
+        # The value is overridable for tests and must stay below the client's
+        # 20-second lease wait, which `upper=20.0` enforces.
+        shutdown_deadline = Timer(
+            _env_seconds("QLIX_SHUTDOWN_DEADLINE", DEFAULT_SHUTDOWN_DEADLINE, upper=20.0),
+            os._exit,
+            args=(1,),
+        )
         shutdown_deadline.daemon = True
         try:
             name, url, timeout = sys.argv[1:4]

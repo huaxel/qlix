@@ -1,5 +1,19 @@
 # qlix roadmap
 
+## 0.8.0: a terminal-first CLI and verifiable delivery (released)
+
+Every command that prints a result now writes for people on a terminal and keeps
+the JSON contract when piped or passed `--json`, with `NO_COLOR` and `TERM=dumb`
+honoured. `--help` groups commands by task and `qlix completion SHELL` prints
+offline completion, so a command that exists is easy to find. `qlix init` writes a
+synthetic starter project, and `--version`/`--help` no longer load the broker
+runtime. Broker and Engine work hardened rather than widened: a backend whose
+optional extra is missing is refused before a broker starts, direct PEM writers
+are leased at the policy boundary, and readback verification and phase
+transitions are stricter. This roadmap tracks the current direction only, so no
+sections are recorded for 0.6.0 and 0.7.0; their user-facing changes are listed
+in [the backlog](BACKLOG.md).
+
 ## 0.5.3: Hub setup and remembered PEM apps (released)
 
 `qlix use APP_UUID --profile work`, or `qlix use APP_UUID` under a saved PEM

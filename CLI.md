@@ -2,14 +2,23 @@
 
 Run `qlix` with no arguments for the command overview and starting points. Use `qlix --version` and `qlix COMMAND --help` to check your installed build. The overview groups commands by task — Connect, Read app metadata, Start, author and deliver, Offline helpers — so a command that exists is never missing from `--help`; one without a declared section appears under "Other commands". This reference describes the source checkout. `qlix` is not Qlik's official `qlik` CLI.
 
-A close top-level typo such as `qlix scirpt` suggests a command without running
-it. Inventory reads, `init`, `app check`, `use`, `connections`, `sign-ins`,
-`disconnect`, `setup --show`, `cache`, `script lint`, `ref fn`, and
-`qvd schema` print human-readable output when stdout is a terminal and
-plain-language runtime errors when both stdout and stderr are terminals.
-Redirecting stdout or passing `--json` returns the stable JSON contract (and
-JSON errors). Interactive styling respects `NO_COLOR` and `TERM=dumb`, and exit
-codes are unchanged.
+A close typo suggests the command it probably meant, at any depth, without
+running it: `qlix scirpt` → `script`, `qlix app chek` → `check`. A name with no
+close match keeps argparse's full choice list instead of guessing.
+
+Runtime failures read as prose, not JSON, whenever both stdout and stderr are a
+terminal: this applies to every command, because the deciding question is where
+the output goes, not which command ran. A known next step is named — a missing
+`Qlikfile.toml` points at `qlix init`, a missing policy says where it must live
+and that `README.md` describes its contents, and a missing PEM credential says to
+export it outside the checkout. Redirecting either stream, or passing `--json` on
+a command that offers it, returns the stable JSON error contract instead.
+
+Successful reads are human-readable on a terminal for `apps`, `sheets`, `fields`,
+`init`, `app check`, `use`, `connections`, `sign-ins`, `disconnect`,
+`setup --show`, `cache`, `script lint`, `ref fn` and `qvd schema`; everything else
+prints JSON, with `--json` forcing it there too. Interactive styling respects
+`NO_COLOR` and `TERM=dumb`, and exit codes are unchanged.
 
 ## Exit codes
 
@@ -139,6 +148,12 @@ explicit `qlix direct` invocations are unaffected.
 | Save a reviewed change | Follow the [script](README.md#load-scripts) or [frontend](README.md#frontend-dsl) apply workflow. Direct PEM supports [guarded script save](README.md#plan-and-save-a-load-script-over-pem), [guarded reload](README.md#reload-a-saved-script-over-pem), and [guarded sheet apply](README.md#plan-and-apply-sheets-over-pem). |
 
 A profile and a broker can both be called `work`; they are separate. A broker marked `ready` reached the Hub; `qlix apps --connection work` checks Engine access. `qlix connections` is local status only.
+
+`--wait` polls quietly while you sign in, and after one second tells the terminal
+so it does not look hung: `[1.3s] waiting for 'work' to finish sign-in; complete it
+in the browser (up to 300s, Ctrl-C then `qlix connections` to check)`. That line is
+stderr-only and appears only when stderr is a terminal; `QLIX_PROGRESS=never`
+silences it.
 
 ## Find an app and read its metadata
 

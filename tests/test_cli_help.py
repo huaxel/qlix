@@ -7,7 +7,7 @@ import sys
 import pytest
 
 import qlix
-from qlix.cli import main
+from qlix.cli import _parser, main
 
 
 def test_bare_qlix_prints_the_same_help_as_explicit_help(capsys):
@@ -50,6 +50,40 @@ def test_top_level_typo_suggests_but_does_not_run_command(capsys):
     assert captured.out == ""
     assert "did you mean 'script'?" in captured.err
     assert "choose from" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("args", "code", "suggestion"),
+    [
+        (["app", "chek"], 1, "qlix app check --help"),
+        (["script", "chek"], 2, "qlix script check --help"),
+        (["cache", "stat"], 2, "qlix cache status --help"),
+        (["ref", "sycn"], 2, "qlix ref sync --help"),
+        (["dsl", "comile"], 2, "qlix dsl compile --help"),
+    ],
+)
+def test_nested_typo_suggests_the_subcommand(args, code, suggestion, capsys):
+    """The second level used to dump every choice instead of naming the close one."""
+    try:
+        result = main(args)
+    except SystemExit as exc:
+        # argparse exits 2 itself; `app` errors are translated to a return code.
+        result = exc.code
+    assert result == code
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "did you mean" in captured.err
+    assert suggestion in captured.err
+    assert "choose from" not in captured.err
+
+
+def test_nested_typo_without_a_close_match_keeps_argparse_message(capsys):
+    """A bad guess is worse than no guess, so an unrelated name stays honest."""
+    assert main(["app", "no-such-thing"]) == 1
+    captured = capsys.readouterr()
+    assert "invalid choice" in captured.err
+    assert "did you mean" not in captured.err
+    assert "choose from" in captured.err
 
 
 @pytest.mark.parametrize(
@@ -197,3 +231,52 @@ def test_help_uses_a_wide_terminal_when_one_is_available():
     wide = _help_at(120)
     narrow = _help_at(60)
     assert max(len(line) for line in wide) > max(len(line) for line in narrow)
+
+
+_TOP_LEVEL_COMMANDS = [
+    "app",
+    "apps",
+    "cache",
+    "completion",
+    "connect",
+    "connections",
+    "direct",
+    "disconnect",
+    "dsl",
+    "fields",
+    "init",
+    "inspect",
+    "inventory",
+    "masters",
+    "mcp",
+    "model",
+    "qvd",
+    "reconnect",
+    "ref",
+    "script",
+    "script-hash",
+    "setup",
+    "sheets",
+    "sign-ins",
+    "skill",
+    "use",
+]
+
+
+@pytest.mark.parametrize("command", _TOP_LEVEL_COMMANDS)
+def test_unknown_flag_exits_two_except_for_app(command, capsys):
+    """Pin CLI.md's exit contract for every command, so a new one cannot drift.
+
+    argparse owns exit 2 for a usage error; `app` is translated to 1 so a typo can
+    never pass for a check failure (2 means failed or drifted there).
+    """
+    assert set(_TOP_LEVEL_COMMANDS) == set(_parser().command_choices), (
+        "a command was added or renamed: cover it here and in CLI.md"
+    )
+    try:
+        code = main([command, "--definitely-not-a-flag"])
+    except SystemExit as exc:
+        code = exc.code
+    captured = capsys.readouterr()
+    assert code == (1 if command == "app" else 2)
+    assert captured.out == ""
