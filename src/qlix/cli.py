@@ -178,6 +178,7 @@ def _parser() -> _RootParser:
         metavar="DIR",
         help="project directory (default: current directory)",
     )
+    init.add_argument("--json", action="store_true", help="force JSON even in a terminal")
     broker_cli.add_commands(commands)
     setup = commands.add_parser(
         "setup",
@@ -492,6 +493,7 @@ def _parser() -> _RootParser:
     qvd_schema.add_argument(
         "-o", "--output", type=Path, help="write a new private schema JSON file"
     )
+    qvd_schema.add_argument("--json", action="store_true", help="force JSON even in a terminal")
 
     mcp = commands.add_parser(
         "mcp",
@@ -627,6 +629,7 @@ def _parser() -> _RootParser:
         metavar="TARGET=LIB_URI=QVD_OR_SCHEMA",
         help="bind a literal QVD source for one target's lint; repeat as needed",
     )
+    app_check.add_argument("--json", action="store_true", help="force JSON even in a terminal")
     app_scaffold_sheet = app_ops.add_parser(
         "scaffold-sheet",
         help="scaffold one live sheet from an export as an adoptable specification",
@@ -1799,6 +1802,31 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     format_connections(result, default_context=default_context, color=use_color())
                 )
+            elif args.op == "sign-ins" and not args.json and sys.stdout.isatty():
+                from .terminal import format_sign_ins, use_color
+
+                print(format_sign_ins(result, color=use_color()))
+            elif (
+                args.op == "qvd"
+                and args.qvd_op == "schema"
+                and not args.json
+                and sys.stdout.isatty()
+            ):
+                from .terminal import format_qvd_schema, use_color
+
+                print(format_qvd_schema(result, color=use_color()))
+            elif args.op == "init" and not args.json and sys.stdout.isatty():
+                from .terminal import format_init_project, use_color
+
+                print(format_init_project(result, color=use_color()))
+            elif args.op == "use" and not args.json and sys.stdout.isatty():
+                from .terminal import format_use, use_color
+
+                print(format_use(result, color=use_color()))
+            elif args.op == "disconnect" and not args.json and sys.stdout.isatty():
+                from .terminal import format_disconnect, use_color
+
+                print(format_disconnect(result, color=use_color()))
             else:
                 print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
         if args.op == "dsl" and args.dsl_op == "ui-run" and result["passed"] is not True:
@@ -1848,9 +1876,12 @@ def _use_terminal_diagnostics(args: argparse.Namespace) -> bool:
         return False
     return (
         args.op in INVENTORY_HELP
-        or args.op in {"direct", "connections", "setup", "cache"}
+        or args.op
+        in {"direct", "connections", "sign-ins", "disconnect", "use", "setup", "cache", "init"}
         or (args.op == "script" and args.script_op == "lint")
         or (args.op == "ref" and args.ref_op == "fn")
+        or (args.op == "qvd" and args.qvd_op == "schema")
+        or (args.op == "app" and args.app_op == "check")
     )
 
 

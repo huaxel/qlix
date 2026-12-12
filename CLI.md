@@ -3,12 +3,22 @@
 Run `qlix` with no arguments for the command overview and starting points. Use `qlix --version` and `qlix COMMAND --help` to check your installed build. The overview groups commands by task — Connect, Read app metadata, Start, author and deliver, Offline helpers — so a command that exists is never missing from `--help`; one without a declared section appears under "Other commands". This reference describes the source checkout. `qlix` is not Qlik's official `qlik` CLI.
 
 A close top-level typo such as `qlix scirpt` suggests a command without running
-it. Inventory reads, `connections`, `setup --show`, `cache`, `script lint`, and
-`ref fn` print human-readable output when stdout is a terminal and
+it. Inventory reads, `init`, `app check`, `use`, `connections`, `sign-ins`,
+`disconnect`, `setup --show`, `cache`, `script lint`, `ref fn`, and
+`qvd schema` print human-readable output when stdout is a terminal and
 plain-language runtime errors when both stdout and stderr are terminals.
 Redirecting stdout or passing `--json` returns the stable JSON contract (and
 JSON errors). Interactive styling respects `NO_COLOR` and `TERM=dumb`, and exit
 codes are unchanged.
+
+## Exit codes
+
+- `0` — command succeeded, check passed, or state was already up to date.
+- `1` — runtime, policy, configuration, or validation error (including `app`
+  CLI usage errors, so a typo cannot masquerade as a check failure).
+- `2` — check failed, drifted, or conflicted (`app check`, `script lint`,
+  `script plan` syntax rejection, `script lineage` issues, `dsl plan` conflicts),
+  or argparse usage error on non-`app` commands.
 
 ## Shell completion
 
@@ -90,7 +100,9 @@ assuming that broker attached to the same Chrome. Re-run without `--backend` to 
 disconnect it deliberately and connect the browser you want.
 
 Which extra to install for each of these backends is in the
-[install by backend](README.md#install) matrix.
+[install by backend](README.md#install) matrix. A backend whose extra is missing is
+refused before a broker starts, naming the extra and `--backend terminal-browser`; it is
+never left running in `sign-in-failed` waiting to be disconnected.
 
 Bare `qlix setup` prompts for the URL or an existing PEM profile. To save only a
 preference without connecting, use `qlix setup --profile work` or

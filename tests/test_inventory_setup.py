@@ -630,6 +630,30 @@ def test_setup_reports_the_selected_cdp_candidate(config, monkeypatch, capsys):
     assert json.loads(captured.out) == {"transport": "broker", "name": "default"}
 
 
+def test_setup_refuses_a_backend_whose_extra_is_missing_before_announcing(
+    config, monkeypatch, capsys
+):
+    """A 'Connecting with…' line would advertise a broker that is never started."""
+    from qlix import inventory_setup
+
+    monkeypatch.setattr(broker, "connections", lambda: [])
+    monkeypatch.setattr(inventory_setup, "_discover_terminal_browser", lambda _u: None)
+    monkeypatch.setattr(
+        inventory_setup,
+        "_discover_chrome_cdp",
+        lambda: ("ws://127.0.0.1:1/devtools/browser/x", "Chrome"),
+    )
+    monkeypatch.setattr(broker, "_module_available", lambda _m: False)
+    monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("started a broker"))
+    assert main(["setup", "https://example.invalid/azure/hub/"]) == 1
+    captured = capsys.readouterr()
+    assert "Connecting with" not in captured.err
+    error = json.loads(captured.err)["error"]
+    assert "needs the optional dependency websockets" in error
+    assert "--backend terminal-browser" in error
+    assert not (config / "inventory.json").exists()
+
+
 def test_setup_names_a_derived_connection_in_the_call_that_attaches_chrome(
     config, monkeypatch, capsys
 ):
@@ -777,6 +801,32 @@ def test_setup_reports_a_lone_failed_broker_instead_of_ambiguity(config, monkeyp
     assert "Install qlix[direct]" in error
     assert "qlix disconnect default" in error
     assert not (config / "inventory.json").exists()
+
+
+def test_setup_labels_a_backend_failure_as_a_report_not_a_remedy(config, monkeypatch, capsys):
+    """A stale chrome-cdp broker must not present a Chrome-only dependency as the fix."""
+    (config / "config.toml").unlink()
+    monkeypatch.setattr(
+        broker,
+        "connections",
+        lambda: [
+            {
+                "url": "https://example.invalid/azure",
+                "state": "sign-in-failed",
+                "name": "default",
+                "backend": "chrome-cdp",
+                "reason": "CdpUnavailableError: Install qlix[direct] (websockets).",
+            }
+        ],
+    )
+    monkeypatch.setattr(broker, "start", lambda *a, **k: pytest.fail("opened browser"))
+    assert main(["setup", "https://example.invalid/azure/hub/"]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "It reported: CdpUnavailableError" in error
+    assert "may not apply to another" in error
+    assert "came from the chrome-cdp backend" in error
+    assert "--backend terminal-browser" in error
+    assert "qlix disconnect default" in error
 
 
 def test_setup_names_the_brokers_that_make_reuse_ambiguous(config, monkeypatch, capsys):

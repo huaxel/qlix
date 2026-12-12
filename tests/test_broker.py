@@ -477,6 +477,41 @@ class ExistingNameSelection(unittest.TestCase):
                 self.assertEqual(launched, [])
 
 
+class BackendDependencyPreflight(unittest.TestCase):
+    """A missing optional extra must fail here, not as a broker stuck signing in."""
+
+    URL = "https://qlik.example.invalid/proxy"
+
+    def _start(self, backend, missing):
+        def available(name):
+            return name != missing
+
+        def fail_spawn(_cmd, **_kwargs):
+            raise AssertionError("spawned a broker child")
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"QLIX_RUNTIME_DIR": tmp}),
+            patch.object(broker, "_module_available", available),
+            patch.object(broker.subprocess, "Popen", fail_spawn),
+            self.assertRaises(ValueError) as raised,
+        ):
+            broker.start("default", self.URL, backend=backend)
+        return str(raised.exception)
+
+    def test_chrome_cdp_refuses_a_qlix_without_websockets(self):
+        message = self._start("chrome-cdp", "websockets")
+        self.assertIn("'chrome-cdp' needs the optional dependency websockets", message)
+        self.assertIn("qlix[direct]", message)
+        self.assertIn("--backend terminal-browser", message)
+
+    def test_playwright_refuses_a_qlix_without_playwright(self):
+        message = self._start("playwright", "playwright")
+        self.assertIn("'playwright' needs the optional dependency playwright", message)
+        self.assertIn("qlix[browser]", message)
+        self.assertIn("--backend terminal-browser", message)
+
+
 class Lifecycle(unittest.TestCase):
     def _call(self, env, *args, ok=True, timeout=30):
         r = subprocess.run(
