@@ -199,16 +199,25 @@ class CredentialFileMissing(PolicyError):
     """A PEM credential the resolution expected is absent or unreadable as a file."""
 
 
+class ProfileFileMissing(PolicyError):
+    """The direct-profile config the policy names is absent."""
+
+
 def assert_trusted_policy_location(
-    path: Path, manifest_path: Path, *, label: str = DEFAULT_POLICY_LABEL
+    path: Path,
+    manifest_path: Path,
+    *,
+    label: str = DEFAULT_POLICY_LABEL,
+    missing: type[PolicyError] = PolicyFileMissing,
 ) -> Path:
     """Refuse a policy a checkout could grant itself access with."""
     try:
         resolved = path.resolve(strict=True)
     except FileNotFoundError:
-        # Which file is missing decides the next step, so the type carries it:
-        # a policy has to be written, a credential has to be exported.
-        missing = PolicyFileMissing if label == DEFAULT_POLICY_LABEL else CredentialFileMissing
+        # Which file is missing decides the next step, so the caller names the
+        # type explicitly: a policy and a profile are written, a credential is
+        # exported. Inferring it from the label made a profile report as a
+        # credential, whose hint is the wrong next step.
         raise missing(f"No {label} file at {path}.") from None
     except OSError as exc:
         raise PolicyError(f"Could not read {label} file {path}: {exc.strerror or exc}.") from None
@@ -364,9 +373,16 @@ def _parse_target(name: str, raw: object, *, manifest_path: Path | None) -> Poli
             profile_path = direct_config_path()
             if manifest_path is not None:
                 profile_path = assert_trusted_policy_location(
-                    profile_path, manifest_path, label="qlix profile"
+                    profile_path,
+                    manifest_path,
+                    label="qlix profile",
+                    missing=ProfileFileMissing,
                 )
             direct = load_direct_profile(profile_name, path=profile_path)
+        except PolicyError:
+            # A location or missing-file refusal already names its own next step;
+            # re-wrapping it into PolicyError would drop the type the presenter needs.
+            raise
         except ValueError as exc:
             raise PolicyError(f"Policy target {name!r}: {exc}") from None
     else:
@@ -521,7 +537,10 @@ def resolve_creation_target(
         raise UnsupportedOperationError("Creation requires a dedicated direct create-only target.")
     for name in ("root.pem", "client.pem", "client_key.pem"):
         assert_trusted_policy_location(
-            target.direct.cert_dir / name, manifest_path, label="PEM credential"
+            target.direct.cert_dir / name,
+            manifest_path,
+            label="PEM credential",
+            missing=CredentialFileMissing,
         )
     return path, target
 
@@ -579,7 +598,10 @@ def resolve_target(
         # the same rule as writes: a checkout cannot name its own PEM files.
         for name in ("root.pem", "client.pem", "client_key.pem"):
             assert_trusted_policy_location(
-                resolved.direct.cert_dir / name, manifest_path, label="PEM credential"
+                resolved.direct.cert_dir / name,
+                manifest_path,
+                label="PEM credential",
+                missing=CredentialFileMissing,
             )
     return resolved
 

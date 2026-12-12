@@ -38,7 +38,7 @@ def _style(text: str, code: str, *, color: bool) -> str:
 
 def diagnostic(exc: ValueError | OSError) -> str:
     from .manifest import ManifestMissing
-    from .policy import CredentialFileMissing, PolicyFileMissing
+    from .policy import CredentialFileMissing, PolicyFileMissing, ProfileFileMissing
 
     if isinstance(exc, ManifestMissing):
         # The first command in the "Start here" list, run before `qlix init`,
@@ -55,6 +55,20 @@ def diagnostic(exc: ValueError | OSError) -> str:
             "and the operations you grant, then keep it outside the checkout "
             "($XDG_CONFIG_HOME/qlix/policy.toml, or QLIX_POLICY_FILE for CI). "
             "See `Targets, policy, and read-only preflight` in README.md."
+        )
+    if isinstance(exc, ProfileFileMissing):
+        # The next step is writing a profile, not exporting a certificate: the
+        # credential hint sent the operator to the QMC for a missing config. The
+        # path follows the same XDG rule qlix reads, and the second route edits the
+        # policy, because a policy-bound target cannot take --engine-url spellings.
+        # Both routes name every required key: an inline target needs four, and a
+        # partial list sends the operator into a second error before the first clears.
+        return (
+            f"error: {terminal_text(str(exc))}\n"
+            "hint: Add a `[direct.NAME]` table with engine_url, cert_dir, user_directory "
+            "and user_id to $XDG_CONFIG_HOME/qlix/config.toml (default ~/.config), or drop "
+            "`profile` from the policy target and give it those same four keys inline. "
+            "See `Read Engine metadata directly with a client certificate` in README.md."
         )
     if isinstance(exc, CredentialFileMissing):
         return (

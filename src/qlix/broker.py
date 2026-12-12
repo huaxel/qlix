@@ -440,13 +440,20 @@ def wait_for_ready(name: str, status: dict[str, Any], timeout: float) -> dict[st
     # hung. Announce it once after a second; Progress stays quiet unless stderr is
     # a terminal, and QLIX_PROGRESS=never turns it off. No threads: the loop below
     # already wakes every 250 ms.
+    #
+    # Built on demand and allowed to fail soft: this runs after the broker child is
+    # spawned, so raising on a malformed QLIX_PROGRESS would report a failed connect
+    # for a connection that exists and is left running. Silence is the honest
+    # degradation; commands that read the setting before doing work still refuse it.
     from .progress import Progress
 
-    notice = Progress(None)
+    notice = Progress("never")
     started = time.monotonic()
     announced = False
     while status.get("state") == "signing-in":
         if not announced and time.monotonic() - started >= SIGN_IN_NOTICE_AFTER:
+            with suppress(ValueError):
+                notice = Progress(None)
             notice(
                 f"waiting for {name!r} to finish sign-in; complete it in the browser "
                 f"(up to {timeout:g}s, Ctrl-C then `qlix connections` to check)"
@@ -538,6 +545,14 @@ def start(
         _terminal_browser_executable()
     else:
         require_backend_dependency(backend_name)
+    # The child validates these too, but here the refusal is in the foreground with
+    # the setting named, instead of "broker exited during startup; see the log"
+    # after a lock and an endpoint lease have already been taken.
+    for knob, default in (
+        ("QLIX_SHUTDOWN_DEADLINE", DEFAULT_SHUTDOWN_DEADLINE),
+        ("QLIX_SHUTDOWN_GRACE", DEFAULT_SHUTDOWN_GRACE),
+    ):
+        _env_seconds(knob, default, upper=20.0)
     lock_path = path / (name + ".lock")
     fd = None
     deadline = time.monotonic() + 45
@@ -1448,6 +1463,15 @@ def run_command(args: argparse.Namespace) -> Any:
 
 if __name__ == "__main__":
     os.umask(0o077)
+    # Refuse a malformed shutdown knob before doing any work, and as one line in the
+    # private log rather than a traceback. Reading it later, inside the shutdown
+    # path, would raise there and skip the graded cleanup it guards; the client
+    # already reports a child that exits during startup, naming this log.
+    try:
+        _env_seconds("QLIX_SHUTDOWN_DEADLINE", DEFAULT_SHUTDOWN_DEADLINE, upper=20.0)
+        _env_seconds("QLIX_SHUTDOWN_GRACE", DEFAULT_SHUTDOWN_GRACE, upper=20.0)
+    except ValueError as exc:
+        raise SystemExit(f"qlix broker: {exc}") from None
     write_scopes: dict[str, UUID] = {}
     digest = None
     while len(sys.argv) >= 6 and sys.argv[-2] in {

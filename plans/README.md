@@ -55,13 +55,70 @@ TTY output, diagnostics, progress, the exit contract — rather than adding surf
 | Error presentation made structural: prose whenever both streams are terminals, for every command, instead of the per-command allowlist | `src/qlix/cli.py` | `qlix app plan` printed `{"error": …}` on the same terminal `qlix app check` explained; a `scaffold-sheet` branch that printed JSON itself now routes through the single handler |
 | `PolicyFileMissing` / `CredentialFileMissing` types so each dead end names its own next step | `src/qlix/policy.py`, `src/qlix/terminal.py` | policy: write it at `$XDG_CONFIG_HOME/qlix/policy.toml` (or `QLIX_POLICY_FILE`) and what it must bind; credential: export the three PEM files outside the checkout. The first attempt typed only `load_policy` and did not fire — `assert_trusted_policy_location` fails first, which is why the type is raised there |
 | A silent `qlix connect --wait` explained itself after one second, reusing `Progress` | `src/qlix/broker.py` | was up to 300 s with no output while the operator signs in; now `[1.3s] waiting for 'work' to finish sign-in; complete it in the browser (up to 300s, Ctrl-C then `qlix connections` to check)` on a pty, silent when stderr is redirected or `QLIX_PROGRESS=never`. Removing the notice fails the new positive test |
+| `ProfileFileMissing` for a policy target that names a direct profile whose config is absent | `src/qlix/policy.py`, `src/qlix/terminal.py` | Review of `406dae8` found the missing-file type was inferred from the `label` string, so a missing `~/.config/qlix/config.toml` raised `CredentialFileMissing` and the hint told the operator to export PEM files from the QMC. Worse, the profile lookup sat inside `except ValueError`, which re-wrapped the typed error into a plain `PolicyError` and dropped the hint entirely. The type is now a parameter, and the location refusal re-raises before that wrap. Falsified both halves: reverting the classification yields `CredentialFileMissing: No qlix profile file …`, reverting the re-raise yields `PolicyError: Policy target 'smoke': No qlix profile file …` |
+
+## Independent review of `16fc0a1..406dae8` plus the working tree
+
+A child agent with fresh context reviewed both source diffs against the four contracts (TTY/JSON
+output split, exit codes, PEM/policy/profile trust on reads, no server data in an Engine error's first
+line). It found no contract violation and three real defects, all of the same family — a setting or
+hint that is wrong only in a state I never exercised:
+
+| Finding | Symptom | Fix |
+|---|---|---|
+| `wait_for_ready` built `Progress(None)` at entry | A malformed `QLIX_PROGRESS` raised *after* the broker child was spawned, so `connect --wait` reported failure, exited 1, and left the live connection running for the idle timeout. Falsified: reverting raises `ValueError: QLIX_PROGRESS must be one of …` inside the wait | Built on demand inside `suppress(ValueError)`; a setting that cannot be honoured silences the notice instead of failing a connect that already happened |
+| `_env_seconds` read inside the shutdown path | `QLIX_SHUTDOWN_GRACE=0` raised in `_hold_ready_session`, which `return_exceptions=True` collects, so `close_engine()` was skipped and the child then exited **0** without doing its job; `QLIX_SHUTDOWN_DEADLINE=abc` left a traceback in the private log the client points at | Both knobs validated once in `__main__` before any work, exiting 1 with `qlix broker: …` on one line and creating no lock or socket. Falsified: without it the grace case exits 0 and the deadline case traces |
+| The profile hint added one turn earlier | It named `~/.config/qlix/config.toml` while qlix reads `$XDG_CONFIG_HOME`, offered "an inline direct endpoint" that a policy-bound target cannot take, and cited a `Save a profile` heading that does not exist | Names the XDG rule, offers the one route that works (inline `engine_url`/`cert_dir` in the policy target), cites the real heading — and the test now asserts the cited README heading exists |
+
+The reviewer also noted that every positive assertion in `tests/test_cli_command_walk.py` is
+conditional by design, so the file would pass against `return None`; it now has one unconditional
+detection assertion.
+
+### Second pass: verifying the fixes, and the class behind them
+
+Asked to confirm the three fixes and to hunt the same class elsewhere, the same reviewer confirmed
+all three closed (including instrumenting F1 to show the suppressed `Progress(None)` is reached, so
+the guard is not dead code) and traced every environment read in `src/` for a value that raises after
+a child, lock, lease, socket or file exists. Result: no further defect of that kind — every other
+setting is parsed in the foreground before anything is created, and the three that are read in the
+child (`QLIX_SSO_TIMEOUT_MS`, `QLIX_CHROME_CDP_URL`, `QLIK_HEADLESS`) are caught by `login()`, land in
+`sign-in-failed` with a first-line message naming the setting, and leak no browser or lease.
+
+It did find a residue in my own F3 rewrite: the hint's second route said "inline `engine_url` and
+`cert_dir`", but an inline direct target requires four keys, so following it literally produced
+`Policy target 'sandbox' requires a profile or the inline keys: user_directory, user_id`. Fixed by
+referring to the four keys the first route enumerates, with the test now asserting all four appear.
+
+Two follow-throughs from its notes:
+
+- **Foreground refusal.** The child validated the shutdown knobs, but the parent still took the lock
+  and the endpoint lease first and reported `broker exited during startup; see private log …` — a
+  file name instead of the typo. `start()` now validates both knobs beside the backend preflight, so
+  the message is the setting's own; the child check stays as a backstop. Falsified: removing it
+  restores the "see private log" message.
+- **Test hygiene.** `ShutdownKnobValidation._child()` now strips both knobs from the inherited
+  environment before applying the one under test, so an ambient value in a developer's shell cannot
+  decide the outcome.
 
 Tests: `tests/test_cli_help.py` (five nested-typo cases, the no-close-match case, and a
 per-command matrix pinning every top-level command to argparse's exit 2 — `app` to 1 — that also
 fails if a command is added or renamed without updating it), `tests/test_cli_diagnostics.py` (both
 hints, TTY versus piped, `--json`), `tests/test_policy.py` (each missing file raises its own type),
-`tests/test_broker.py::SignInWaitNotice` (announcement once, silence when redirected or disabled).
-Gate after all of it: exit 0, 1 546 passed, 32 subtests.
+`tests/test_broker.py::SignInWaitNotice` (announcement once, silence when redirected or disabled),
+and `tests/test_cli_command_walk.py` (the typo walker's soundness, below).
+
+`tests/test_cli_command_walk.py` exists because `_unknown_command` runs before `parse_args` on every
+invocation and reads private argparse internals, so a false positive would reject a valid command —
+a worse failure than the choice-list dump it replaced. It derives inputs from the real parser tree
+rather than a copied list: every command path and every path followed by each of its own options
+must return `None`; no parser with subcommands may gain a required positional (that is what keeps a
+value from landing where the walk expects a command name); and over 400 generated token streams any
+report must satisfy `bad in raw`, a resolvable `prefix`, the right parser for that prefix, and a
+suggestion drawn from that parser's choices. The ambiguous `frontend-plan` / `frontend-apply` pair is
+pinned as "no guess". Falsified three ways: skipping valid-token consumption fails the path test,
+reporting the root parser with an empty prefix fails 38 of them, and adding a required positional to
+`qvd` fails the structural one. Startup is unchanged (`--version` 70 ms, `--help` 87 ms).
+Gate after all of it: exit 0, 1 600 passed, 32 subtests.
 
 ## Dependency and ordering notes
 
