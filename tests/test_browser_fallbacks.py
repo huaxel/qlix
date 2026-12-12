@@ -17,6 +17,7 @@ from qlix.engine.chrome_cdp import (
     CdpUnavailableError,
     discover_chrome_cdp_url,
 )
+from qlix.engine.client import BrowserEngineTransport, QlikEngineError
 from qlix.engine.terminal_page import discover_terminal_browser_target, match_qlik_tab_url
 
 TARGET_A = "A" * 32
@@ -586,3 +587,45 @@ async def test_cdp_attach_failure_says_what_to_do_next(monkeypatch, failure, exp
     assert hint in message
     assert "stale" not in message
     assert excinfo.value.__cause__ is failure
+
+
+class _ClosedPage:
+    """A page whose evaluation fails because the CDP socket is gone."""
+
+    async def evaluate(self, *_args, **_kwargs):
+        raise CdpPageUnavailableError("Chrome CDP connection closed.")
+
+
+async def test_browser_transport_reraises_a_lost_cdp_connection_on_open_when_shim_loaded():
+    transport = BrowserEngineTransport(_ClosedPage())
+    # A real transport is reused; only its first call installs the shim.
+    transport._installed = True
+    with pytest.raises(CdpPageUnavailableError):
+        await transport.open("wss://hub.invalid/app/")
+
+
+async def test_browser_transport_reraises_a_lost_cdp_connection_on_rpc():
+    transport = BrowserEngineTransport(_ClosedPage())
+    transport._installed = True
+    with pytest.raises(CdpPageUnavailableError):
+        await transport.rpc(1, "GetDocList")
+
+
+async def test_browser_transport_keeps_the_class_on_the_first_open():
+    # This passes today only because _ensure_shim runs outside the try; pin it so a
+    # refactor cannot silently lose it.
+    transport = BrowserEngineTransport(_ClosedPage())
+    with pytest.raises(CdpPageUnavailableError):
+        await transport.open("wss://hub.invalid/app/")
+
+
+async def test_browser_transport_still_translates_engine_errors():
+    class _FailingPage:
+        async def evaluate(self, *_args, **_kwargs):
+            raise RuntimeError("Qlik Engine RPC error (code 27): Object not found")
+
+    transport = BrowserEngineTransport(_FailingPage())
+    transport._installed = True
+    with pytest.raises(QlikEngineError) as raised:
+        await transport.rpc(1, "GetDocList")
+    assert not isinstance(raised.value, CdpPageUnavailableError)

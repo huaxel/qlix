@@ -12,7 +12,7 @@ import pytest
 from qlix import broker
 from qlix.cli import main
 from qlix.engine.certificate import _user_header, canonical_engine_endpoint, certificate_session
-from qlix.engine.client import QlikEngineError, QlikSessionLimitError
+from qlix.engine.client import QlikEngineError, QlikSessionLimitError, is_not_found_error
 from qlix.engine.inspection import list_fields
 
 APP = UUID("00000000-0000-4000-8000-000000000010")
@@ -40,16 +40,17 @@ def test_reject_ambiguous_user_assertions(user):
         _user_header("corp", user)
 
 
-@pytest.fixture
-def tls_export(tmp_path, monkeypatch):
-    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
+@pytest.fixture(scope="session")
+def tls_material(tmp_path_factory):
+    """Mint the CA and both key pairs once; keygen is the expensive part."""
+    directory = tmp_path_factory.mktemp("tls")
     pytest.importorskip("websockets.asyncio.server")
     openssl = shutil.which("openssl")
     if openssl is None:
         pytest.skip("openssl is required for the local mutual TLS test")
 
     def run(*args):
-        subprocess.run([openssl, *args], cwd=tmp_path, check=True, capture_output=True)
+        subprocess.run([openssl, *args], cwd=directory, check=True, capture_output=True)
 
     run(
         "req",
@@ -83,7 +84,7 @@ def tls_export(tmp_path, monkeypatch):
         extensions = "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n"
         if name == "client":
             extensions = "extendedKeyUsage=clientAuth\n"
-        (tmp_path / "extensions").write_text(extensions)
+        (directory / "extensions").write_text(extensions)
         run(
             "x509",
             "-req",
@@ -101,11 +102,19 @@ def tls_export(tmp_path, monkeypatch):
             "-out",
             f"{name}.pem",
         )
+    return directory
+
+
+@pytest.fixture
+def tls_export(tls_material, tmp_path, monkeypatch):
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
+    directory = tmp_path / "tls"
+    shutil.copytree(tls_material, directory)
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    server.load_cert_chain(tmp_path / "server.pem", tmp_path / "server_key.pem")
-    server.load_verify_locations(tmp_path / "root.pem")
+    server.load_cert_chain(directory / "server.pem", directory / "server_key.pem")
+    server.load_verify_locations(directory / "root.pem")
     server.verify_mode = ssl.CERT_REQUIRED
-    return tmp_path, server
+    return directory, server
 
 
 @pytest.mark.parametrize("mode", ["dns", "explicit-ip", "profile"])
@@ -1227,3 +1236,75 @@ async def test_new_app_cli_deploys_from_blank_to_noop_and_private_export_over_tl
         ("CreateVariableEx", 7),
         ("DoSave", 7),
     ]
+
+
+async def test_direct_transport_accepts_a_reply_larger_than_one_mib(tls_export):
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+    payload = "x" * (2 * 1024 * 1024)  # 2 MiB, twice websockets' default ceiling
+
+    async def engine(ws):
+        await ws.send(json.dumps({"method": "OnConnected"}))
+        request = json.loads(await ws.recv())
+        assert request["method"] == "GetScript"
+        await ws.send(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {"qReturn": {"qScript": payload}},
+                }
+            )
+        )
+
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        endpoint = f"wss://localhost:{server.sockets[0].getsockname()[1]}"
+        async with certificate_session(
+            endpoint, directory, user_directory="corp", user_id="job"
+        ) as session:
+            from qlix.engine.load_script import get_script
+
+            script = await get_script(session, -1)
+    assert len(script) == len(payload)
+
+
+async def test_direct_transport_preserves_the_engine_error_message(tls_export):
+    serve = pytest.importorskip("websockets.asyncio.server").serve
+    directory, tls = tls_export
+
+    async def engine(ws):
+        await ws.send(json.dumps({"method": "OnConnected"}))
+        request = json.loads(await ws.recv())
+        await ws.send(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {
+                        "code": 27,
+                        "message": "LOCERR_GENERIC_OBJECT_NOT_FOUND",
+                        "parameters": ["secret-live-field"],
+                    },
+                }
+            )
+        )
+
+    async with serve(engine, "127.0.0.1", 0, ssl=tls) as server:
+        endpoint = f"wss://localhost:{server.sockets[0].getsockname()[1]}"
+        async with certificate_session(
+            endpoint, directory, user_directory="corp", user_id="job"
+        ) as session:
+            from qlix.engine.load_script import get_script
+
+            with pytest.raises(QlikEngineError) as raised:
+                await get_script(session, 7)
+
+    message = str(raised.value)
+    assert message == (
+        "GetScript failed: Qlik Engine RPC error (code 27): LOCERR_GENERIC_OBJECT_NOT_FOUND"
+    )
+    # Server-supplied parameters never reach the printable message.
+    assert "secret-live-field" not in message
+    assert "secret-live-field" in (raised.value.detail or "")
+    # The diagnostic is now recognisable, which is the point of the change.
+    assert is_not_found_error(raised.value, method="GetScript") is True

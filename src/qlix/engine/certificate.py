@@ -146,6 +146,9 @@ class _CertificateTransport:
                     additional_headers={"X-Qlik-User": self._identity},
                     proxy=None,
                     close_timeout=3,
+                    # Same ceiling as the browser transport: a wide GetScript,
+                    # GetLayout or GetTablesAndKeys reply exceeds websockets' 1 MiB default.
+                    max_size=32 * 1024 * 1024,
                 )
                 while (await self._receive()).get("method") != "OnConnected":
                     pass
@@ -236,8 +239,21 @@ class _CertificateTransport:
         error = message.get("error")
         if error is not None:
             code = error.get("code") if isinstance(error, dict) else None
-            diagnostic = f" (code {code})" if type(code) is int else ""
-            raise QlikEngineError(f"Engine rejected the RPC{diagnostic}.")
+            text = error.get("message") if isinstance(error, dict) else None
+            # Same shape as the browser shim: the printable first line carries the code
+            # and the fixed Engine message; server-supplied parameters stay private in
+            # `detail` so a name or value never reaches a log or a terminal.
+            if not isinstance(text, str) or not text.strip():
+                text = "no engine message"
+            prefix = (
+                f"Qlik Engine RPC error (code {code})"
+                if type(code) is int
+                else "Qlik Engine RPC error"
+            )
+            failure = QlikEngineError(f"{prefix}: {text}")
+            if isinstance(error, dict):
+                failure.detail = json.dumps(error, ensure_ascii=False, sort_keys=True)
+            raise failure
         result = message.get("result")
         if not isinstance(result, dict):
             raise QlikEngineError("The Engine returned an unexpected RPC result.")

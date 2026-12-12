@@ -37,6 +37,31 @@ def _style(text: str, code: str, *, color: bool) -> str:
 
 
 def diagnostic(exc: ValueError | OSError) -> str:
+    from .manifest import ManifestMissing
+    from .policy import CredentialFileMissing, PolicyFileMissing
+
+    if isinstance(exc, ManifestMissing):
+        # The first command in the "Start here" list, run before `qlix init`,
+        # used to be a dead end; name the step that creates the file.
+        return (
+            f"error: {terminal_text(str(exc))}\n"
+            "hint: Run `qlix init` in this directory to create Qlikfile.toml, "
+            "or pass the path to an existing one."
+        )
+    if isinstance(exc, PolicyFileMissing):
+        return (
+            f"error: {terminal_text(str(exc))}\n"
+            "hint: Write a policy that binds the target to one connection, endpoint, app UUID "
+            "and the operations you grant, then keep it outside the checkout "
+            "($XDG_CONFIG_HOME/qlix/policy.toml, or QLIX_POLICY_FILE for CI). "
+            "See `Targets, policy, and read-only preflight` in README.md."
+        )
+    if isinstance(exc, CredentialFileMissing):
+        return (
+            f"error: {terminal_text(str(exc))}\n"
+            "hint: Export root.pem, client.pem and client_key.pem from the QMC into a directory "
+            "outside this checkout, readable only by you, and point the profile's cert_dir there."
+        )
     if isinstance(exc, OSError) and exc.filename is not None and exc.filename2 is None:
         path = terminal_text(str(exc.filename))
         if isinstance(exc, FileNotFoundError):

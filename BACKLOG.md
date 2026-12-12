@@ -4,6 +4,16 @@ The goal is to create or update a native Qlik app from Git-tracked **QVS load sc
 
 The pitch has prior art. [Prior art](docs/prior-art.md) records what Git-driven Qlik deployment already does, which claims would be false, and why ownership beats snapshotting.
 
+## Released in [0.8.0](https://pypi.org/project/qlix/0.8.0/)
+
+- **Terminal-first CLI.** Inventory reads, `init`, `app check`, `use`, `connections`, `sign-ins`, `disconnect`, `setup --show`, `cache`, `script lint`, `ref fn` and `qvd schema` print human-readable output on a terminal and keep the stable JSON contract when stdout is piped or `--json` is passed. Styling honours `NO_COLOR` and `TERM=dumb`, and a close command typo suggests the intended command without running it.
+- **Discoverable commands.** `qlix --help` groups every command by task, a command without a declared section still appears under "Other commands", and `qlix completion SHELL` prints offline completion for Bash, Zsh and Nushell from the same parser.
+- **Faster startup.** `qlix --version` and `--help` no longer load the broker runtime, and an import-budget test keeps early commands from regressing.
+- **Opt-in local metadata cache.** Read-only inventory results can be reused with `--cache-ttl SECONDS` or `QLIX_CACHE_TTL`; the cache is off by default, stores hashed keys with owner-only permissions, and is inspected or wiped with `qlix cache status|clean|prune`.
+- **`qlix init`.** Writes a synthetic `Qlikfile.toml`, `load.qvs` and `sheets.yaml` starter offline, refuses to overwrite existing files, and contacts no Engine.
+- **Broker and Engine hardening.** A browser backend whose optional dependency is missing is refused before a broker starts, instead of failing later as a broker stuck in `sign-in-failed`; direct PEM writers are leased at the policy boundary; and readback verification, protocol gating and deployment phase transitions are stricter.
+- **Adoption fidelity.** Scaffolding and adoption preserve existing Engine object IDs, keep unowned fields when array settings are retired, and encode calculated remainder labels as `qv`; missing document variables can be created from a pinned payload.
+
 ## Released in [0.7.0](https://pypi.org/project/qlix/0.7.0/)
 
 - **Catch malformed sheet formulas earlier.** Offline compile and plan detect definite structure errors, including unbalanced delimiters, open quotes and dangling operators, and identify the authored property. Full Qlik syntax and model checks still require the Engine.

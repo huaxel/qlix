@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote, urlparse
 
+from .chrome_cdp import CdpPageUnavailableError
 from .session_objects import read_session_layout
 from .terminal_page import TerminalPageUnavailableError
 
@@ -474,6 +475,10 @@ class BrowserEngineTransport:
             )
         except TerminalPageUnavailableError:
             raise
+        except CdpPageUnavailableError:
+            # A lost CDP socket is a connection state, not an Engine error; the
+            # broker disconnects the connection when it sees this type.
+            raise
         except Exception as error:
             raise _translate_error(str(error)) from error
 
@@ -492,6 +497,8 @@ class BrowserEngineTransport:
                 payload,
             )
         except TerminalPageUnavailableError:
+            raise
+        except CdpPageUnavailableError:
             raise
         except Exception as error:
             raise _translate_error(str(error)) from error

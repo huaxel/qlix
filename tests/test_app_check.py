@@ -556,7 +556,12 @@ class FakeDocumentSession:
         return {"qReturn": {"qScript": self.script}}
 
 
-def direct_policy(tmp_path, cert_dir):
+def direct_policy(tmp_path, cert_dir, *, credentials=True):
+    if credentials:
+        # Policy resolution now proves the PEM files exist for reads too.
+        cert_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("root.pem", "client.pem", "client_key.pem"):
+            (cert_dir / name).touch()
     directory = tmp_path / "trusted"
     directory.mkdir(exist_ok=True)
     path = directory / "policy.toml"
@@ -581,7 +586,6 @@ capabilities = ["read"]
 def test_live_direct_preflight_uses_only_read_rpcs(project, capsys, monkeypatch, tmp_path):
     root, manifest = project
     cert_dir = tmp_path / "certs"
-    cert_dir.mkdir()
     enable_policy(monkeypatch, direct_policy(tmp_path, cert_dir))
     session = FakeDocumentSession(FakeDocument(), QVS)
 
@@ -609,7 +613,6 @@ def test_live_direct_preflight_reports_missing_field_as_unverified(
 ):
     root, manifest = project
     cert_dir = tmp_path / "certs"
-    cert_dir.mkdir()
     enable_policy(monkeypatch, direct_policy(tmp_path, cert_dir))
     session = FakeDocumentSession(FakeDocument(fields=()), QVS)
 
@@ -628,7 +631,6 @@ def test_live_direct_preflight_reports_missing_field_as_unverified(
 def test_live_direct_preflight_reports_drift_as_failure(project, capsys, monkeypatch, tmp_path):
     root, manifest = project
     cert_dir = tmp_path / "certs"
-    cert_dir.mkdir()
     enable_policy(monkeypatch, direct_policy(tmp_path, cert_dir))
     session = FakeDocumentSession(FakeDocument(), QVS + "// changed\n")
 
@@ -647,10 +649,12 @@ def test_live_direct_requires_an_existing_certificate_directory(
     project, capsys, monkeypatch, tmp_path
 ):
     root, manifest = project
-    enable_policy(monkeypatch, direct_policy(tmp_path, tmp_path / "absent"))
+    enable_policy(monkeypatch, direct_policy(tmp_path, tmp_path / "absent", credentials=False))
     code, _, err = run_cli(capsys, ["app", "check", str(manifest), "--target", "smoke"])
     assert code == 1
-    assert "Certificate directory is missing" in json.loads(err)["error"]
+    # A direct read now proves the credential exists before opening a session.
+    assert "No PEM credential file at" in json.loads(err)["error"]
+    assert "absent/root.pem" in json.loads(err)["error"]
 
 
 def test_checked_in_example_manifest_passes_offline(capsys):
@@ -1080,9 +1084,6 @@ def test_app_check_syntax_is_transient_and_uses_exact_candidate(
     candidate = QVS.replace("\n", "\r\n").encode("utf-8")
     (root / "examples/load.qvs").write_bytes(candidate)
     cert_dir = tmp_path / "certs"
-    cert_dir.mkdir()
-    for name in ("root.pem", "client.pem", "client_key.pem"):
-        (cert_dir / name).touch()
     policy = direct_policy(tmp_path, cert_dir)
     policy.write_text(policy.read_text().replace('["read"]', '["read", "script_syntax"]'))
     enable_policy(monkeypatch, policy)

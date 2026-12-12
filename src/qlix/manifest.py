@@ -34,6 +34,15 @@ class ManifestError(ValueError):
     """The tracked Qlikfile is malformed or references an invalid path."""
 
 
+class ManifestMissing(FileNotFoundError):
+    """No Qlikfile at the expected path: the project is probably not initialised here.
+
+    A distinct type so the terminal presenter can offer the next step without
+    matching on message text. It stays a ``FileNotFoundError`` so existing
+    ``except OSError`` handlers and the JSON error contract are unchanged.
+    """
+
+
 @dataclass(frozen=True)
 class ManifestTarget:
     """One tracked target: a logical connection plus its tracked sources."""
@@ -77,7 +86,7 @@ def load_manifest(path: Path) -> Manifest:
     """Read and validate a Qlikfile; resolve its target paths next to it."""
     manifest_path = Path(path)
     if not manifest_path.exists():
-        raise FileNotFoundError(f"No Qlikfile at {manifest_path}.")
+        raise ManifestMissing(f"No Qlikfile at {manifest_path}.")
     if not manifest_path.is_file():
         raise ManifestError(f"Qlikfile path is not a regular file: {manifest_path}.")
     try:

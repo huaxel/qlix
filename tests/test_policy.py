@@ -15,7 +15,9 @@ from qlix.direct_config import DirectProfile
 from qlix.engine import certificate
 from qlix.policy import (
     POLICY_FILE_ENV,
+    CredentialFileMissing,
     PolicyError,
+    PolicyFileMissing,
     ResolvedTarget,
     TargetRequest,
     UnsupportedOperationError,
@@ -267,6 +269,10 @@ user_id = "job"
 
 
 def test_direct_profile_policy_resolves(trusted, project, direct_config, tmp_path):
+    cert_dir = tmp_path / "home/private/qlix"
+    cert_dir.mkdir(parents=True)
+    for name in ("root.pem", "client.pem", "client_key.pem"):
+        (cert_dir / name).touch()
     resolved = resolve(write_policy(trusted, DIRECT_PROFILE), project)
     assert resolved.transport == "direct"
     assert isinstance(resolved.direct, DirectProfile)
@@ -310,9 +316,14 @@ capabilities = ["read"]
 
 def test_inline_direct_policy_resolves(trusted, project, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(project.parent / "no-config"))
-    resolved = resolve(write_policy(trusted, INLINE_DIRECT), project)
+    cert_dir = trusted.parent / "certs"
+    cert_dir.mkdir()
+    for name in ("root.pem", "client.pem", "client_key.pem"):
+        (cert_dir / name).touch()
+    body = INLINE_DIRECT.replace("/srv/qlix/certs", str(cert_dir))
+    resolved = resolve(write_policy(trusted, body), project)
     assert resolved.direct is not None
-    assert resolved.direct.cert_dir.as_posix() == "/srv/qlix/certs"
+    assert resolved.direct.cert_dir == cert_dir
 
 
 @pytest.mark.parametrize(
@@ -587,3 +598,66 @@ def test_resolution_is_synchronous(trusted, project):
     # Guard the contract: resolution must not open a transport or an event loop.
     resolved = resolve(write_policy(trusted, SSO_POLICY), project)
     assert asyncio.iscoroutine(resolved) is False
+
+
+def _pem_set(directory, *, mode=0o600):
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in ("root.pem", "client.pem", "client_key.pem"):
+        path = directory / name
+        path.touch()
+        path.chmod(mode)
+    return directory
+
+
+def test_read_refuses_a_credential_directory_inside_the_checkout(trusted, project):
+    cert_dir = _pem_set(project.parent / "certs")
+    body = INLINE_DIRECT.replace("/srv/qlix/certs", str(cert_dir))
+    with pytest.raises(PolicyError, match="PEM credential"):
+        resolve(write_policy(trusted, body), project)
+
+
+def test_read_refuses_a_credential_inside_the_same_git_worktree(tmp_path):
+    root = tmp_path / "repo"
+    work = root / "work"
+    work.mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / ".git").chmod(0o600)
+    manifest = work / "Qlikfile.toml"
+    manifest.write_text("version = 1\n", encoding="utf-8")
+    cert_dir = _pem_set(root / "certs")
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    body = INLINE_DIRECT.replace("/srv/qlix/certs", str(cert_dir))
+    policy = write_policy(trusted / "policy.toml", body)
+    with pytest.raises(PolicyError, match="PEM credential"):
+        resolve(policy, manifest)
+
+
+def test_read_refuses_a_group_writable_credential_file(trusted, project, tmp_path):
+    cert_dir = _pem_set(tmp_path / "private").resolve()
+    (cert_dir / "client_key.pem").chmod(0o666)
+    body = INLINE_DIRECT.replace("/srv/qlix/certs", str(cert_dir))
+    with pytest.raises(PolicyError, match="(?i)PEM credential"):
+        resolve(write_policy(trusted, body), project)
+
+
+def test_read_accepts_trusted_owner_only_credentials(trusted, project, tmp_path):
+    cert_dir = _pem_set(tmp_path / "private").resolve()
+    body = INLINE_DIRECT.replace("/srv/qlix/certs", str(cert_dir))
+    resolved = resolve(write_policy(trusted, body), project)
+    assert resolved.direct is not None
+    assert resolved.direct.cert_dir == cert_dir
+
+
+def test_a_missing_credential_is_raised_as_its_own_type(trusted, project, tmp_path):
+    """The type carries the next step: a policy is written, a credential is exported."""
+    empty = tmp_path / "private"
+    empty.mkdir()
+    body = INLINE_DIRECT.replace("/srv/qlix/certs", str(empty))
+    with pytest.raises(CredentialFileMissing, match="No PEM credential file"):
+        resolve(write_policy(trusted, body), project)
+
+
+def test_a_missing_policy_is_raised_as_its_own_type(project, tmp_path):
+    with pytest.raises(PolicyFileMissing, match="No qlix policy file"):
+        resolve(tmp_path / "absent-policy.toml", project)
