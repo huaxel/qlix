@@ -7,6 +7,7 @@ import asyncio
 import errno
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -67,6 +68,36 @@ def _terminal_browser_executable() -> Path:
     if not path.is_absolute():
         raise RuntimeError("terminal-browser executable must be an absolute path")
     return path
+
+
+def _module_available(module: str) -> bool:
+    """Whether this interpreter can import `module`, without importing it."""
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def require_backend_dependency(backend: str) -> None:
+    """Refuse a backend whose optional dependency this install lacks.
+
+    The browser backends import their dependency inside the broker child, so a
+    missing extra used to surface as a broker stuck in `sign-in-failed` after a
+    spawn. Checking here fails in the foreground, before any process or lock is
+    created, and points at the extra and at a backend that needs no install.
+    """
+    module, extra = {
+        "playwright": ("playwright", "browser"),
+        "chrome-cdp": ("websockets", "direct"),
+    }.get(backend, ("", ""))
+    if not module or _module_available(module):
+        return
+    raise ValueError(
+        f"backend {backend!r} needs the optional dependency {module}, which this qlix "
+        f"install lacks; install it with pip install 'qlix[{extra}]' "
+        f"(uv tool: uv tool install --force 'qlix[{extra}]'), or pass "
+        "--backend terminal-browser to reuse a browser that is already open"
+    )
 
 
 def _parse_backend(
@@ -466,6 +497,8 @@ def start(
         raise ValueError("a Chrome Hub URL requires a selected Chrome endpoint")
     if backend_name == "terminal-browser":
         _terminal_browser_executable()
+    else:
+        require_backend_dependency(backend_name)
     lock_path = path / (name + ".lock")
     fd = None
     deadline = time.monotonic() + 45

@@ -191,15 +191,27 @@ def _refuse_unless_ready(endpoint: str, matches: list[dict[str, Any]]) -> str:
     if state == "ready":
         return name
     reason = row.get("reason")
-    detail = f" ({reason})" if reason else ""
+    backend = row.get("backend")
+    # A backend's own failure reason (for example a missing optional dependency for
+    # chrome-cdp) is not the user's remedy: it describes one path that may not even
+    # exist on this host. Label it as a report and name a path that does work.
+    reported = f" It reported: {str(reason).rstrip('.')}." if reason else ""
     if state == "signing-in":
-        hint = "Finish sign-in or approve browser attachment if prompted, then retry."
+        hint = " Finish sign-in or approve browser attachment if prompted, then retry."
     elif state == "sign-in-failed":
-        hint = f"Address the failure, then run qlix disconnect {name} and retry."
+        source = (
+            f"That failure came from the {backend} backend and may not apply to another"
+            if backend
+            else "That reason may not apply to another backend"
+        )
+        hint = (
+            f" Run qlix disconnect {name} to release it, then retry. {source}."
+            " To reuse a browser that is already open, pass --backend terminal-browser."
+        )
     else:
-        hint = "Inspect qlix connections before retrying."
+        hint = " Inspect qlix connections before retrying."
     raise ValueError(
-        f"No ready qlix connection for {endpoint}: {name!r} is {state}{detail}. {hint}"
+        f"No ready qlix connection for {endpoint}: {name!r} is {state}.{reported}{hint}"
     )
 
 
@@ -231,6 +243,10 @@ def _reuse_session(url: str, *, backend: str | None = None) -> tuple[Transport, 
                 "No ready qlix connection or matching browser available. Open the Hub in terminal-browser or enable remote debugging in Chrome."
             )
         backend = "chrome-cdp"
+    # Refuse a backend whose extra is missing before announcing a connection that
+    # `start` would immediately decline to create.
+    if backend is not None:
+        broker.require_backend_dependency(backend)
     # A label names the candidate picked for the attachment about to happen; it is
     # not proof of which browser holds the Qlik session.
     candidate = f" (selected candidate: {chrome_cdp[1]})" if chrome_cdp is not None else ""

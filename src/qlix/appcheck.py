@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import json
 import re
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from hashlib import sha256
@@ -715,7 +716,12 @@ async def _run(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
 
 def run(args: argparse.Namespace) -> int:
-    """Run the check, print one JSON report, and return its exit code."""
+    """Run the check, print one report (human summary in a TTY, JSON otherwise), and return its exit code."""
     report, code = asyncio.run(_run(args))
-    print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+    if not getattr(args, "json", False) and sys.stdout.isatty():
+        from .terminal import format_app_check, use_color
+
+        print(format_app_check(report, color=use_color()))
+    else:
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
     return code

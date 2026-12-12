@@ -125,7 +125,7 @@ The Unix broker owns the browser and serializes Engine calls.
 - Engine handshakes do not retry automatically. A suspected session-limit refusal leaves `session-limit` visible on the broker and blocks a fresh sign-in to that endpoint in the same local runtime for five minutes — even after disconnect or under another connection name. That cooldown is not confirmation that Qlik freed an upstream slot.
 - All qlix processes of one OS user on a host share the lease, sockets, cooldown, and sign-in log in `~/.local/state/qlix/run`. `TMPDIR`, `XDG_RUNTIME_DIR`, and `HOME` do not change it, so agents with sandboxed environments still coordinate. Set `QLIX_RUNTIME_DIR` only to move it, and then for every qlix process on that host.
 - Manual browsers and other hosts do not share the lease; each host should hold at most one qlix sign-in against Qlik's per-user session limit.
-- `qlix sign-ins [--minutes N]` lists recent sign-ins from this host's log and flags any without a confirmed logout, which may still hold a Qlik slot until the virtual-proxy inactivity timeout.
+- `qlix sign-ins [--minutes N]` lists recent sign-ins from this host's log and flags any without a confirmed logout, which may still hold a Qlik slot until the virtual-proxy inactivity timeout. It prints a table when stdout is a terminal and JSON when piped or with `--json`.
 
 ### Upgrade or move the runtime directory
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
+import time
 from typing import Any, TextIO
 
 _RED_BOLD = "31;1"
@@ -280,3 +282,271 @@ def format_cache_report(op: str, result: dict[str, Any], *, color: bool = False)
         f"{verb}: removed {_plural(removed, 'entry', 'entries')} ({removed_bytes}), "
         f"{_plural(remaining, 'entry', 'entries')} remaining in {path}"
     )
+
+
+def _window_label(seconds: Any) -> str:
+    try:
+        window = float(seconds)
+    except (TypeError, ValueError):
+        return "the last window"
+    if not math.isfinite(window) or window <= 0:
+        return "the last window"
+    if window >= 120:
+        return f"the last {window / 60:.0f} minutes"
+    return f"the last {window:.0f} seconds"
+
+
+def _local_clock(stamp: Any) -> str:
+    try:
+        value = float(stamp)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(value):
+        return ""
+    return time.strftime("%H:%M", time.localtime(value))
+
+
+def format_sign_ins(result: dict[str, Any], *, color: bool = False) -> str:
+    """Render `qlix sign-ins` as recent sessions and whether each released its slot."""
+    window = _window_label(result.get("since_seconds"))
+    rows = result.get("sign_ins") or []
+    held = int(result.get("may_hold_slots", 0))
+    lines: list[str]
+    if not rows:
+        lines = [f"No sign-ins in {window}."]
+    else:
+        raw_rows: list[tuple[str, str, str, str, str]] = []
+        for row in rows:
+            raw_status = str(row.get("status") or "")
+            raw_rows.append(
+                (
+                    _local_clock(row.get("time")),
+                    terminal_text(raw_status),
+                    terminal_text(str(row.get("backend") or "")),
+                    terminal_text(str(row.get("endpoint") or "")),
+                    raw_status,
+                )
+            )
+
+        when_w = max(len("TIME"), *(len(r[0]) for r in raw_rows))
+        status_w = max(len("STATUS"), *(len(r[1]) for r in raw_rows))
+        backend_w = max(len("BACKEND"), *(len(r[2]) for r in raw_rows))
+
+        summary = f"{_plural(len(raw_rows), 'sign-in')} in {window}"
+        summary += (
+            f"; {_plural(held, 'session')} may still hold a slot."
+            if held
+            else "; every slot was released."
+        )
+        lines = [summary, ""]
+        header = (
+            f"{'TIME':<{when_w}}  {'STATUS':<{status_w}}  {'BACKEND':<{backend_w}}  ENDPOINT"
+        ).rstrip()
+        lines.append(_style(header, _BOLD, color=color))
+        for when, status_cell, backend_cell, endpoint_cell, raw_status in raw_rows:
+            code = (
+                _GREEN_BOLD
+                if raw_status == "logged out"
+                else _BOLD
+                if raw_status == "open"
+                else _YELLOW_BOLD
+            )
+            styled_status = _style(status_cell, code, color=color)
+            status_pad = " " * (status_w - len(status_cell))
+            lines.append(
+                f"{when:<{when_w}}  {styled_status}{status_pad}  "
+                f"{backend_cell:<{backend_w}}  {endpoint_cell}".rstrip()
+            )
+
+    limits = result.get("session_limit_events") or []
+    terminal_logouts = result.get("terminal_browser_logouts") or []
+    if limits or terminal_logouts:
+        lines.append("")
+    if limits:
+        lines.append(
+            _style(
+                f"{_plural(len(limits), 'session-limit event')} in this window.",
+                _YELLOW_BOLD,
+                color=color,
+            )
+        )
+    if terminal_logouts:
+        lines.append(
+            _style(
+                f"{_plural(len(terminal_logouts), 'terminal-browser logout')} recorded; "
+                "qlix does not log those tabs out, so only their logouts appear here.",
+                _DIM,
+                color=color,
+            )
+        )
+    log = str(result.get("log") or "")
+    if log:
+        lines.append(_style(f"Log: {terminal_text(log)}", _DIM, color=color))
+    return "\n".join(lines)
+
+
+def format_qvd_schema(result: dict[str, Any], *, color: bool = False) -> str:
+    """Render `qlix qvd schema` as a field/type table or a write confirmation."""
+    if "output" in result:
+        count = int(result.get("fieldCount", 0))
+        verb = _style("wrote", _GREEN_BOLD, color=color)
+        return f"{verb} {_plural(count, 'field')} to {terminal_text(str(result['output']))}"
+
+    fields = result.get("fields") or []
+    if not fields:
+        return "0 fields"
+
+    raw_rows = [
+        (terminal_text(str(item.get("name") or "")), terminal_text(str(item.get("type") or "")))
+        for item in fields
+    ]
+    name_w = max(len("FIELD"), *(len(r[0]) for r in raw_rows))
+    lines = [_plural(len(raw_rows), "field"), ""]
+    lines.append(_style(f"{'FIELD':<{name_w}}  TYPE", _BOLD, color=color))
+    for name_cell, type_cell in raw_rows:
+        styled_type = _style(type_cell, _DIM, color=color) if type_cell else ""
+        lines.append(f"{name_cell:<{name_w}}  {styled_type}".rstrip())
+    return "\n".join(lines)
+
+
+def format_init_project(result: dict[str, Any], *, color: bool = False) -> str:
+    """Render `qlix init` as created starter files and the offline next step."""
+    directory = terminal_text(str(result.get("directory") or "."))
+    created = [terminal_text(str(name)) for name in (result.get("created") or [])]
+    verb = _style("Initialized", _GREEN_BOLD, color=color)
+    lines = [f"{verb} Qlik project in {directory}"]
+    plus = _style("+", _GREEN_BOLD, color=color)
+    for name in created:
+        lines.append(f"  {plus} {name}")
+    next_step = terminal_text(str(result.get("nextStep") or ""))
+    if next_step:
+        lines.append("")
+        lines.append(f"{_style('Next:', _BOLD, color=color)} {next_step}")
+    return "\n".join(lines)
+
+
+def format_app_check(report: dict[str, Any], *, color: bool = False) -> str:
+    """Render `qlix app check` as a human summary without softening `not_verified`."""
+    status = str(report.get("status") or "failed")
+    mode = terminal_text(str(report.get("mode") or "offline"))
+    manifest_info = report.get("manifest") or {}
+    manifest_path = terminal_text(str(manifest_info.get("path") or "Qlikfile.toml"))
+    target_info = report.get("target")
+    summary = report.get("summary") or {}
+    passed = report.get("passed") or []
+    failed = report.get("failed") or []
+    not_verified = report.get("not_verified") or []
+
+    badge_text, badge_code = {
+        "passed": ("PASSED", _GREEN_BOLD),
+        "failed": ("FAILED", _RED_BOLD),
+        "not_verified": ("NOT VERIFIED", _YELLOW_BOLD),
+    }.get(status, (terminal_text(status).upper(), _YELLOW_BOLD))
+    badge = _style(badge_text, badge_code, color=color)
+
+    scope = mode
+    if isinstance(target_info, dict) and target_info.get("name"):
+        tname = terminal_text(str(target_info["name"]))
+        transport = terminal_text(str(target_info.get("transport") or ""))
+        conn = terminal_text(str(target_info.get("connection") or ""))
+        via = f" via {transport}:{conn}" if transport and conn else ""
+        scope = f"{mode} target {tname!r}{via}"
+    elif manifest_info.get("target"):
+        scope = f"{mode} target {terminal_text(str(manifest_info['target']))!r}"
+
+    counts = (
+        f"{int(summary.get('passed', len(passed)))} passed, "
+        f"{int(summary.get('failed', len(failed)))} failed, "
+        f"{int(summary.get('not_verified', len(not_verified)))} not verified"
+    )
+    lines = [f"{badge} ({scope}): {manifest_path} — {counts}"]
+
+    entries: list[tuple[str, str, str, str, list[str]]] = []
+    for tag, code, bucket in (
+        ("FAIL", _RED_BOLD, failed),
+        ("UNVERIFIED", _YELLOW_BOLD, not_verified),
+        ("PASS", _GREEN_BOLD, passed),
+    ):
+        for item in bucket:
+            if not isinstance(item, dict):
+                continue
+            check_id = terminal_text(str(item.get("id") or ""))
+            detail = terminal_text(str(item.get("detail") or ""))
+            locs = [terminal_text(str(loc)) for loc in (item.get("locations") or [])]
+            entries.append((tag, code, check_id, detail, locs))
+
+    if entries:
+        lines.append("")
+        tag_w = max(len(e[0]) for e in entries)
+        id_w = max(len(e[2]) for e in entries)
+        for tag, code, check_id, detail, locs in entries:
+            styled_tag = _style(tag, code, color=color)
+            tag_pad = " " * (tag_w - len(tag))
+            lines.append(f"{styled_tag}{tag_pad}  {check_id:<{id_w}}  {detail}".rstrip())
+            if locs:
+                indent = " " * (tag_w + 2)
+                loc_text = f"locations: {', '.join(locs)}"
+                lines.append(f"{indent}{_style(loc_text, _DIM, color=color)}")
+
+    return "\n".join(lines)
+
+
+def format_use(result: dict[str, Any], *, color: bool = False) -> str:
+    """Render `qlix use` as a one-line confirmation for a context or PEM profile."""
+    app = terminal_text(str(result.get("app") or ""))
+    verb = _style("Remembered", _GREEN_BOLD, color=color)
+    if "context" in result:
+        ctx = _style(terminal_text(str(result["context"])), _BOLD, color=color)
+        return f"{verb} app {app} for context {ctx}."
+    name = _style(terminal_text(str(result.get("name") or "")), _BOLD, color=color)
+    return f"{verb} app {app} for PEM profile {name}."
+
+
+def format_disconnect(result: dict[str, Any], *, color: bool = False) -> str:
+    """Render `qlix disconnect` (single connection or `--all`) for interactive reading."""
+    if "disconnected" in result:
+        disconnected = result.get("disconnected") or []
+        cleaned = [terminal_text(str(name)) for name in (result.get("cleaned") or [])]
+        busy = [terminal_text(str(name)) for name in (result.get("busy") or [])]
+        if not disconnected and not cleaned and not busy:
+            return "No local browser SSO connections to disconnect."
+        lines: list[str] = []
+        if disconnected:
+            names: list[str] = []
+            for item in disconnected:
+                if not isinstance(item, dict):
+                    continue
+                label = terminal_text(str(item.get("disconnecting") or ""))
+                if not item.get("stopped", False):
+                    label += " (still stopping)"
+                names.append(label)
+            verb = _style("Disconnected", _GREEN_BOLD, color=color)
+            lines.append(f"{verb} {_plural(len(disconnected), 'connection')}: {', '.join(names)}")
+        if cleaned:
+            lines.append(f"Cleaned {_plural(len(cleaned), 'stale socket')}: {', '.join(cleaned)}")
+        if busy:
+            lines.append(
+                _style(
+                    f"Skipped {_plural(len(busy), 'busy connection')}: {', '.join(busy)}",
+                    _YELLOW_BOLD,
+                    color=color,
+                )
+            )
+        return "\n".join(lines)
+
+    name = terminal_text(str(result.get("disconnecting") or ""))
+    stopped = bool(result.get("stopped", False))
+    verb = (
+        _style("Disconnected", _GREEN_BOLD, color=color)
+        if stopped
+        else _style("Disconnecting", _YELLOW_BOLD, color=color)
+    )
+    suffix = "" if stopped else " (still stopping)"
+    logout_note = ""
+    if "proxy_logout_acknowledged" in result:
+        logout_note = (
+            "; proxy logout acknowledged"
+            if result["proxy_logout_acknowledged"]
+            else "; proxy logout unconfirmed"
+        )
+    return f"{verb} {name}{suffix}{logout_note}."

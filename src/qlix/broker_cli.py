@@ -95,6 +95,7 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         default=60,
         help="look-back window (default: 60, about one Qlik inactivity timeout)",
     )
+    signins.add_argument("--json", action="store_true", help="force JSON even in a terminal")
     d = sub.add_parser("disconnect", help="stop a local browser SSO connection")
     d.add_argument("name", nargs="?")
     d.add_argument(
@@ -107,6 +108,7 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         action="store_true",
         help="disconnect all active connections and clean up stale sockets",
     )
+    d.add_argument("--json", action="store_true", help="force JSON even in a terminal")
     for op in ("apps", "use", "sheets", "fields"):
         summary = INVENTORY_HELP.get(op, "Remember an app for a broker context or a PEM profile")
         a = sub.add_parser(op, help=summary, description=summary)
@@ -121,6 +123,7 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
                 default=os.getenv("QLIK_CONTEXT"),
                 help="broker context to remember the app in (browser SSO only)",
             )
+            a.add_argument("--json", action="store_true", help="force JSON even in a terminal")
             continue
         a.add_argument(
             "--connection",
