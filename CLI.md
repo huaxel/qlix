@@ -1,6 +1,6 @@
 # CLI quick reference
 
-Run `qlix` with no arguments for the command overview and starting points. Use `qlix --version` and `qlix COMMAND --help` to check your installed build. This reference describes the source checkout. `qlix` is not Qlik's official `qlik` CLI.
+Run `qlix` with no arguments for the command overview and starting points. Use `qlix --version` and `qlix COMMAND --help` to check your installed build. The overview groups commands by task — Connect, Read app metadata, Start, author and deliver, Offline helpers — so a command that exists is never missing from `--help`; one without a declared section appears under "Other commands". This reference describes the source checkout. `qlix` is not Qlik's official `qlik` CLI.
 
 A close top-level typo such as `qlix scirpt` suggests a command without running
 it. Inventory reads, `connections`, `setup --show`, `cache`, `script lint`, and

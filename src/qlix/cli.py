@@ -40,8 +40,103 @@ class _VersionAction(argparse.Action):
         raise SystemExit(0)
 
 
+COMMAND_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Connect",
+        ("connect", "reconnect", "connections", "sign-ins", "disconnect", "setup", "direct"),
+    ),
+    (
+        "Read app metadata",
+        (
+            "apps",
+            "sheets",
+            "fields",
+            "use",
+            "model",
+            "inventory",
+            "inspect",
+            "script-hash",
+            "masters",
+        ),
+    ),
+    ("Start, author and deliver", ("init", "app", "dsl", "script")),
+    ("Offline helpers", ("ref", "qvd", "mcp", "skill", "completion", "cache")),
+)
+
+_FALLBACK_HELP_WIDTH = 80
+
+
+def _help_width() -> int:
+    """Match argparse: terminal width minus two.
+
+    The import is local and costs nothing at runtime because argparse has already
+    loaded shutil; keeping it out of the module header keeps --version unchanged.
+    """
+    from shutil import get_terminal_size
+
+    columns = get_terminal_size((_FALLBACK_HELP_WIDTH, 24)).columns
+    return max(columns - 2, 1)
+
+
+def _wrap_words(text: str, width: int) -> list[str]:
+    """Greedy wrap. Hand-rolled because importing textwrap costs ~18ms on the --help path."""
+    words = text.split()
+    if not words:
+        return [""]
+    lines: list[str] = []
+    current = words[0]
+    for word in words[1:]:
+        if len(current) + 1 + len(word) <= width:
+            current = f"{current} {word}"
+        else:
+            lines.append(current)
+            current = word
+    lines.append(current)
+    return lines
+
+
+def _grouped_help(text: str, short: dict[str, str]) -> str:
+    """Replace argparse's flat COMMAND list with task sections; keep everything else."""
+    start = text.find("positional arguments:\n")
+    if start == -1:
+        return text
+    end = text.find("\noptions:\n", start)
+    if end == -1:
+        return text
+    limit = _help_width()
+    listed = {name for _, members in COMMAND_SECTIONS for name in members}
+    sections = (*COMMAND_SECTIONS, ("Other commands", tuple(n for n in short if n not in listed)))
+    width = max((len(name) for name in short), default=0)
+    blocks: list[str] = []
+    for title, members in sections:
+        present = [name for name in members if name in short]
+        if not present:
+            continue
+        lines = [f"{title}:"]
+        for name in present:
+            prefix = f"  {name:<{width}}  "
+            chunks = _wrap_words(short[name], max(limit - len(prefix), 1))
+            lines.append(prefix + chunks[0])
+            lines.extend(" " * len(prefix) + chunk for chunk in chunks[1:])
+        blocks.append("\n".join(lines))
+    return text[:start] + "\n\n".join(blocks) + "\n" + text[end:]
+
+
 class _RootParser(argparse.ArgumentParser):
     command_choices: dict[str, argparse.ArgumentParser]
+
+    def format_help(self) -> str:
+        text = super().format_help()
+        subparsers = next(
+            (action for action in self._actions if isinstance(action, argparse._SubParsersAction)),
+            None,
+        )
+        if subparsers is None:
+            return text
+        short = {
+            action.dest: action.help or "" for action in getattr(subparsers, "_choices_actions", ())
+        }
+        return _grouped_help(text, short)
 
 
 def _parser() -> _RootParser:

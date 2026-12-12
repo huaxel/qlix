@@ -1,4 +1,6 @@
 import importlib.metadata
+import os
+import re
 import subprocess
 import sys
 
@@ -117,3 +119,81 @@ for mod in {forbidden!r}:
     assert mod not in sys.modules, f'unexpected startup import: {{mod}}'
 """
     subprocess.run([sys.executable, "-I", "-c", script], check=True, capture_output=True)
+
+
+def test_help_groups_every_command_exactly_once(capsys):
+    from qlix.cli import COMMAND_SECTIONS, _help_width, _parser
+
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    output = capsys.readouterr().out
+    commands = list(_parser().command_choices)
+
+    for name in commands:
+        occurrences = [line for line in output.splitlines() if line.strip().startswith(f"{name} ")]
+        assert len(occurrences) == 1, f"{name} listed {len(occurrences)} times: {occurrences}"
+
+    declared = [name for _, members in COMMAND_SECTIONS for name in members]
+    assert sorted(declared) == sorted(commands), "every command needs one declared section"
+    headers = [title for title, _ in COMMAND_SECTIONS]
+    positions = [output.index(f"\n{title}:\n") for title in headers]
+    assert positions == sorted(positions), "help sections must keep their declared order"
+    assert "positional arguments:" not in output
+    anchored = re.compile(r"^  (" + "|".join(map(re.escape, commands)) + r")  ")
+    limit = _help_width()
+    for line in output.splitlines():
+        if anchored.match(line):
+            assert len(line) <= limit, f"overflowing at {limit} columns: {line!r}"
+
+
+def test_grouped_help_keeps_undeclared_commands_visible():
+    from qlix.cli import _grouped_help
+
+    text = "usage: qlix\n\npositional arguments:\n  COMMAND\n    init  x\n\noptions:\n  -h  help\n"
+    grouped = _grouped_help(text, {"init": "start a project", "mystery": "added later"})
+    assert "Start, author and deliver:\n  init" in grouped
+    assert "Other commands:\n  mystery  added later" in grouped
+    assert grouped.startswith("usage: qlix\n")
+    assert grouped.endswith("options:\n  -h  help\n")
+
+
+def _help_at(columns: int) -> list[str]:
+    script = (
+        "import sys\n"
+        "from qlix.cli import main\n"
+        "try:\n"
+        "    main(['--help'])\n"
+        "except SystemExit:\n"
+        "    pass\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        env={**os.environ, "COLUMNS": str(columns)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return done.stdout.splitlines()
+
+
+@pytest.mark.parametrize("columns", [50, 60])
+def test_help_wraps_command_entries_to_the_terminal_width(columns):
+    from qlix.cli import _parser
+
+    commands = list(_parser().command_choices)
+    anchored = re.compile(r"^  (" + "|".join(map(re.escape, commands)) + r")  ")
+
+    lines = _help_at(columns)
+    entries = [line for line in lines if anchored.match(line)]
+    assert entries, "no command entries rendered"
+    over = [line for line in lines if anchored.match(line) and len(line) > columns]
+    assert over == [], f"command entries exceed {columns} columns: {over}"
+    # The longest entries must be broken onto continuation lines, not truncated.
+    assert any(line.startswith(" " * 15) and line.strip() for line in lines)
+    assert "whether each logged out" in "\n".join(lines)
+
+
+def test_help_uses_a_wide_terminal_when_one_is_available():
+    wide = _help_at(120)
+    narrow = _help_at(60)
+    assert max(len(line) for line in wide) > max(len(line) for line in narrow)
