@@ -84,7 +84,8 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         help="seconds of inactivity before auto-logout (0 disables)",
     )
     _add_backend_args(r)
-    sub.add_parser("connections", help="list local browser SSO connections")
+    conns = sub.add_parser("connections", help="list local browser SSO connections")
+    conns.add_argument("--json", action="store_true", help="force JSON even in a terminal")
     signins = sub.add_parser(
         "sign-ins", help="recent qlix sign-ins on this host and whether each logged out"
     )

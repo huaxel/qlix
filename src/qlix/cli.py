@@ -34,9 +34,9 @@ class _VersionAction(argparse.Action):
         values: object,
         option_string: str | None = None,
     ) -> Never:
-        from importlib.metadata import version
+        from . import __version__
 
-        print(version("qlix"))
+        print(__version__)
         raise SystemExit(0)
 
 
@@ -116,9 +116,28 @@ def _parser() -> _RootParser:
         default=None,
         help="explicit browser backend when setting up a URL",
     )
+    setup.add_argument("--json", action="store_true", help="force JSON even in a terminal")
     commands.add_parser("skill", help="print this build's bundled agent guide (offline)")
     completion = commands.add_parser("completion", help="print offline shell completion setup")
     completion.add_argument("shell", choices=SCRIPTS)
+    cache = commands.add_parser(
+        "cache",
+        help="inspect or clear the private local metadata cache (offline)",
+    )
+    cache_ops = cache.add_subparsers(dest="cache_op", required=True)
+    cache_status = cache_ops.add_parser("status", help="show cache location, size, and default TTL")
+    cache_status.add_argument("--json", action="store_true", help="force JSON even in a terminal")
+    cache_clean = cache_ops.add_parser("clean", help="delete all cached metadata entries")
+    cache_clean.add_argument("--json", action="store_true", help="force JSON even in a terminal")
+    cache_prune = cache_ops.add_parser("prune", help="delete expired or unreadable cache entries")
+    cache_prune.add_argument(
+        "--max-age",
+        type=float,
+        default=86400.0,
+        metavar="SECONDS",
+        help="remove entries older than SECONDS (default: 86400)",
+    )
+    cache_prune.add_argument("--json", action="store_true", help="force JSON even in a terminal")
     direct = commands.add_parser(
         "direct",
         help="read Engine metadata using a PEM client certificate",
@@ -312,6 +331,7 @@ def _parser() -> _RootParser:
         action="store_true",
         help="exit 2 when only warnings are found or no function reference was used",
     )
+    script_lint.add_argument("--json", action="store_true", help="force JSON even in a terminal")
     script_check = script_ops.add_parser("check", help="syntax check in a transient app")
     script_check.add_argument("file", type=Path)
     script_check.add_argument(
@@ -368,6 +388,7 @@ def _parser() -> _RootParser:
         type=Path,
         help="function reference file (default: $QLIX_FUNCTIONS or qlix-functions.json)",
     )
+    ref_fn.add_argument("--json", action="store_true", help="force JSON even in a terminal")
 
     qvd = commands.add_parser("qvd", help="inspect local QVD header metadata")
     qvd_ops = qvd.add_subparsers(dest="qvd_op", required=True)
@@ -855,20 +876,71 @@ async def _direct(args: argparse.Namespace) -> Any:
         connect_ip=target.connect_ip,
     )
     label = f"PEM profile {terminal_text(args.profile)}" if args.profile else "direct PEM"
+    cache_ttl = 0.0
+    if getattr(args, "cache_ttl", None) is not None or (
+        not getattr(args, "no_cache", False) and os.environ.get("QLIX_CACHE_TTL")
+    ):
+        from .metadata_cache import cache_key, effective_ttl, read_entry, write_entry
+
+        cache_ttl = effective_ttl(
+            getattr(args, "cache_ttl", None), no_cache=getattr(args, "no_cache", False)
+        )
+    direct_scope = {
+        "transport": "direct",
+        "engine_url": target.engine_url,
+        "user_directory": target.user_directory,
+        "user_id": target.user_id,
+        "connect_ip": target.connect_ip,
+    }
     try:
+        app_name = getattr(args, "app_name", None)
+        if cache_ttl > 0 and listing_apps:
+            apps_key = cache_key({**direct_scope, "op": "apps"})
+            hit, cached = read_entry(apps_key, ttl=cache_ttl)
+            if hit:
+                return filter_apps(cached, app, args.match)
+        if cache_ttl > 0 and not listing_apps and app_name is None and app is not None:
+            item_key = cache_key({**direct_scope, "op": args.direct_op, "app": str(app)})
+            hit, cached = read_entry(item_key, ttl=cache_ttl)
+            if hit:
+                return cached
         with _inventory_progress(args).waiting(f"Waiting for {args.direct_op} via {label}…"):
-            app_name = getattr(args, "app_name", None)
             if app_name is not None:
-                async with open_session() as lookup:
-                    app = exact_app_id(await list_apps(lookup), app_name)
+                rows_for_name = None
+                if cache_ttl > 0:
+                    apps_key = cache_key({**direct_scope, "op": "apps"})
+                    hit, cached = read_entry(apps_key, ttl=cache_ttl)
+                    if hit:
+                        rows_for_name = cached
+                if rows_for_name is None:
+                    async with open_session() as lookup:
+                        rows_for_name = await list_apps(lookup)
+                    if cache_ttl > 0:
+                        write_entry(cache_key({**direct_scope, "op": "apps"}), rows_for_name)
+                app = exact_app_id(rows_for_name, app_name)
+                if cache_ttl > 0:
+                    item_key = cache_key({**direct_scope, "op": args.direct_op, "app": str(app)})
+                    hit, cached = read_entry(item_key, ttl=cache_ttl)
+                    if hit:
+                        return cached
             async with open_session(app=None if listing_apps else app) as session:
                 if listing_apps:
-                    return filter_apps(await list_apps(session), app, args.match)
+                    rows = await list_apps(session)
+                    if cache_ttl > 0:
+                        write_entry(cache_key({**direct_scope, "op": "apps"}), rows)
+                    return filter_apps(rows, app, args.match)
                 assert app is not None  # The parser requires an app for direct sheets and fields.
                 doc = await session.open_doc(str(app))
                 if args.direct_op == "fields":
-                    return await list_fields(session, doc)
-                return await list_sheets(session, doc)
+                    result_rows: Any = await list_fields(session, doc)
+                else:
+                    result_rows = await list_sheets(session, doc)
+                if cache_ttl > 0:
+                    write_entry(
+                        cache_key({**direct_scope, "op": args.direct_op, "app": str(app)}),
+                        result_rows,
+                    )
+                return result_rows
     except QlikEngineError as exc:
         raise ValueError(str(exc)) from exc
 
@@ -1027,6 +1099,51 @@ def _inventory(args: argparse.Namespace) -> Any:
                 )
             args.connection = preference.name
     label = terminal_text(args.connection)
+    cache_ttl = 0.0
+    if getattr(args, "cache_ttl", None) is not None or (
+        not getattr(args, "no_cache", False) and os.environ.get("QLIX_CACHE_TTL")
+    ):
+        from .metadata_cache import cache_key, effective_ttl, read_entry, write_entry
+
+        cache_ttl = effective_ttl(
+            getattr(args, "cache_ttl", None), no_cache=getattr(args, "no_cache", False)
+        )
+    if cache_ttl > 0:
+        app_id = selected_app(args)
+        # Only cache deterministic targets: `apps`, or `sheets`/`fields` with an explicit UUID.
+        # Mutable remembered-app contexts (`qlix use`) and unresolved `--app-name` bypass cache.
+        cacheable = args.op == "apps" or (
+            app_id is not None and getattr(args, "app_name", None) is None
+        )
+        if cacheable:
+            # Bind the cache key to the live broker's URL and session PID via local IPC so
+            # reconnecting the same alias to another server/identity never serves stale metadata.
+            status = broker.ask(args.connection, timeout=5, op="status")
+            if isinstance(status, dict) and status.get("url") and status.get("pid") is not None:
+                key = cache_key(
+                    {
+                        "transport": "broker",
+                        "connection": args.connection,
+                        "url": status["url"],
+                        "pid": status["pid"],
+                        "backend": status.get("backend"),
+                        "browser": status.get("browser"),
+                        "target": status.get("target"),
+                        "op": args.op,
+                        "source": getattr(args, "source", None),
+                        "app": str(app_id) if app_id is not None else None,
+                        "match": getattr(args, "match", None),
+                    }
+                )
+                hit, cached = read_entry(key, ttl=cache_ttl)
+                if hit:
+                    return cached
+                with _inventory_progress(args).waiting(
+                    f"Waiting for {args.op} via SSO connection {label}…"
+                ):
+                    result = broker.run_command(args)
+                write_entry(key, result)
+                return result
     with _inventory_progress(args).waiting(f"Waiting for {args.op} via SSO connection {label}…"):
         return broker.run_command(args)
 
@@ -1218,6 +1335,14 @@ def _script_lint(args: argparse.Namespace) -> dict[str, object]:
 
 
 def _run(args: argparse.Namespace) -> Any:
+    if args.op == "cache":
+        from . import metadata_cache
+
+        if args.cache_op == "status":
+            return metadata_cache.status()
+        if args.cache_op == "clean":
+            return metadata_cache.clean()
+        return metadata_cache.prune(args.max_age)
     if args.op == "init":
         from .project_init import init_project
 
@@ -1449,6 +1574,11 @@ def _run(args: argparse.Namespace) -> Any:
 
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
+    if raw == ["--version"]:
+        from . import __version__
+
+        print(__version__)
+        raise SystemExit(0)
     parser = _parser()
     commands = parser.command_choices
     if raw[:3] == ["completion", "--candidates", "--"]:
@@ -1542,6 +1672,38 @@ def main(argv: list[str] | None = None) -> int:
                 args.table or (not args.json and sys.stdout.isatty())
             ):
                 print(inventory_table(command, result))
+            elif (
+                args.op == "script"
+                and args.script_op == "lint"
+                and not args.json
+                and sys.stdout.isatty()
+            ):
+                from .terminal import format_script_lint, use_color
+
+                print(format_script_lint(result, color=use_color()))
+            elif args.op == "ref" and args.ref_op == "fn" and not args.json and sys.stdout.isatty():
+                from .terminal import format_ref_fn, use_color
+
+                print(format_ref_fn(result, color=use_color()))
+            elif args.op == "cache" and not args.json and sys.stdout.isatty():
+                from .terminal import format_cache_report, use_color
+
+                print(format_cache_report(args.cache_op, result, color=use_color()))
+            elif args.op == "setup" and args.show and not args.json and sys.stdout.isatty():
+                from .terminal import format_setup_status, use_color
+
+                print(format_setup_status(result, color=use_color()))
+            elif args.op == "connections" and not args.json and sys.stdout.isatty():
+                from .inventory_setup import describe
+                from .terminal import format_connections, use_color
+
+                try:
+                    default_context: dict[str, str] | None = describe()
+                except ValueError:
+                    default_context = None
+                print(
+                    format_connections(result, default_context=default_context, color=use_color())
+                )
             else:
                 print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
         if args.op == "dsl" and args.dsl_op == "ui-run" and result["passed"] is not True:
@@ -1591,7 +1753,7 @@ def _use_terminal_diagnostics(args: argparse.Namespace) -> bool:
         return False
     return (
         args.op in INVENTORY_HELP
-        or args.op == "direct"
+        or args.op in {"direct", "connections", "setup", "cache"}
         or (args.op == "script" and args.script_op == "lint")
         or (args.op == "ref" and args.ref_op == "fn")
     )

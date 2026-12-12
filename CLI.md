@@ -3,10 +3,12 @@
 Run `qlix` with no arguments for the command overview and starting points. Use `qlix --version` and `qlix COMMAND --help` to check your installed build. This reference describes the source checkout. `qlix` is not Qlik's official `qlik` CLI.
 
 A close top-level typo such as `qlix scirpt` suggests a command without running
-it. Inventory reads, `script lint`, and `ref fn` print plain-language runtime
-errors when both stdout and stderr are terminals. Redirect either stream to
-keep JSON errors; inventory `--json` also forces JSON errors. Exit codes and
-lint/lookup report formats are unchanged by this diagnostic mode.
+it. Inventory reads, `connections`, `setup --show`, `cache`, `script lint`, and
+`ref fn` print human-readable output when stdout is a terminal and
+plain-language runtime errors when both stdout and stderr are terminals.
+Redirecting stdout or passing `--json` returns the stable JSON contract (and
+JSON errors). Interactive styling respects `NO_COLOR` and `TERM=dumb`, and exit
+codes are unchanged.
 
 ## Shell completion
 
@@ -143,6 +145,12 @@ qlix direct --profile work fields "$APP_ID"
   default (`--progress auto`) requires both streams to be terminals and is silent
   with `--json`. Use `--progress plain` for logs or `--progress never` to disable;
   the flag overrides `QLIX_PROGRESS`. Fast reads have no progress line.
+- Metadata caching is **off by default** (`0` seconds) so no app, sheet, or field
+  names are written to disk unless you opt in with `--cache-ttl SECONDS` or
+  `QLIX_CACHE_TTL`. Pass `--no-cache` to bypass the cache for one command. Cached
+  entries are stored in user-only files (`0600`) under `$XDG_CACHE_HOME/qlix/metadata`
+  with hashed filenames. Inspect or wipe them anytime with `qlix cache status`,
+  `qlix cache prune [--max-age SECONDS]`, or `qlix cache clean`.
 
 | Command | Default stdout |
 | --- | --- |
@@ -598,12 +606,13 @@ qlix script lint load.qvs --ref qlix-functions.json
 `ref sync` calls the Global `EngineVersion` and `GetFunctions` methods, opens no
 app, and writes a deterministic JSON file recording the engine version, the sync
 date, and each function's name, group and signature. Commit the file if the
-project wants the check reproducible. `ref fn` and `script lint` read it without
-a connection: `--ref`, else `$QLIX_FUNCTIONS`, else `qlix-functions.json` in the
-working directory. The lint report's `referenceSource` records which one was
-used (`argument`, `environment`, `working_directory` or `none`). Without a
-reference the unknown-function and arity checks do not run, so a clean report is
-`not_verified`, never `ok`; `ref fn` refuses instead.
+project wants the check reproducible. `ref fn` and `script lint` read it without a connection: `--ref`, else
+`$QLIX_FUNCTIONS`, else `qlix-functions.json` in the working directory. Both
+print a readable summary when stdout is a terminal and JSON when piped,
+redirected, or invoked with `--json`. The lint report's `referenceSource`
+records which one was used (`argument`, `environment`, `working_directory` or
+`none`). Without a reference the unknown-function and arity checks do not run,
+so a clean report is `not_verified`, never `ok`; `ref fn` refuses instead.
 
 If another machine has already captured the native `GetFunctions` response,
 import the full successful JSON-RPC response or its `result` object offline:
