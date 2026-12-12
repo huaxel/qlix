@@ -1,5 +1,6 @@
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -106,12 +107,27 @@ def test_missing_policy_names_the_policy_step(tmp_path, monkeypatch, capsys, std
 
 
 def test_credential_and_policy_steps_get_different_hints(tmp_path):
-    from qlix.policy import CredentialFileMissing, PolicyFileMissing
+    from qlix.policy import CredentialFileMissing, PolicyFileMissing, ProfileFileMissing
     from qlix.terminal import diagnostic
 
     policy_hint = diagnostic(PolicyFileMissing("No qlix policy file at /x/policy.toml."))
     credential_hint = diagnostic(CredentialFileMissing("No PEM credential file at /x/root.pem."))
+    profile_hint = diagnostic(ProfileFileMissing("No qlix profile file at /x/config.toml."))
     assert "Write a policy" in policy_hint
     assert "Export root.pem, client.pem and client_key.pem" in credential_hint
-    assert policy_hint != credential_hint
-    assert "hint:" in policy_hint and "hint:" in credential_hint
+    # A missing profile is written, not exported; the credential hint was the wrong step.
+    assert "$XDG_CONFIG_HOME/qlix/config.toml" in profile_hint
+    assert "Export root.pem" not in profile_hint
+    # The cited README heading must exist, and the fallback must be one a
+    # policy-bound target can actually take.
+    readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
+    cited = profile_hint.split("See `", 1)[1].split("`", 1)[0]
+    assert cited in readme, f"hint cites a missing README heading: {cited!r}"
+    # Both routes must name every key an inline direct target requires, or following
+    # the hint literally lands in a second error before the first one clears. The
+    # second route refers back to the four the first one lists.
+    for key in ("engine_url", "cert_dir", "user_directory", "user_id"):
+        assert key in profile_hint, f"hint never names {key}"
+    assert "those same four keys inline" in profile_hint
+    assert "--engine-url" not in profile_hint
+    assert len({policy_hint, credential_hint, profile_hint}) == 3

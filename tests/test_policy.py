@@ -300,6 +300,25 @@ def test_unknown_direct_profile_is_refused(trusted, project, direct_config):
         resolve(write_policy(trusted, body), project)
 
 
+def test_missing_profile_config_is_typed_as_a_profile_not_a_credential(
+    trusted, project, direct_config
+):
+    """A missing config.toml needs a profile written, not a certificate exported.
+
+    The type used to be inferred from the `label` string, so a policy naming a
+    profile reported the PEM-credential hint, and the surrounding
+    `except ValueError` re-wrapped it into a plain PolicyError, which dropped the
+    hint altogether.
+    """
+    from qlix.policy import ProfileFileMissing
+
+    (direct_config / "qlix" / "config.toml").unlink()
+    with pytest.raises(ProfileFileMissing) as raised:
+        resolve(write_policy(trusted, DIRECT_PROFILE), project)
+    assert "No qlix profile file at" in str(raised.value)
+    assert not isinstance(raised.value, CredentialFileMissing)
+
+
 INLINE_DIRECT = f"""version = 1
 
 [targets.smoke]

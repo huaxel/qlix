@@ -10,7 +10,9 @@ Runtime failures read as prose, not JSON, whenever both stdout and stderr are a
 terminal: this applies to every command, because the deciding question is where
 the output goes, not which command ran. A known next step is named — a missing
 `Qlikfile.toml` points at `qlix init`, a missing policy says where it must live
-and that `README.md` describes its contents, and a missing PEM credential says to
+and that `README.md` describes its contents, a missing direct profile says to add
+the table to `$XDG_CONFIG_HOME/qlix/config.toml` (`~/.config` by default) or to
+inline its keys in the policy target, and a missing PEM credential says to
 export it outside the checkout. Redirecting either stream, or passing `--json` on
 a command that offers it, returns the stable JSON error contract instead.
 

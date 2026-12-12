@@ -513,6 +513,85 @@ class BackendDependencyPreflight(unittest.TestCase):
         self.assertIn("--backend terminal-browser", message)
 
 
+class ShutdownKnobValidation(unittest.TestCase):
+    """A malformed shutdown knob must refuse before any work, as one clean line.
+
+    Reading it later, inside the shutdown path, raised there and skipped the graded
+    Engine cleanup the value guards; reading it as a Timer argument left a traceback
+    in the private log the client points at.
+    """
+
+    def _child(self, **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Start from a clean pair so an ambient knob in a developer's shell
+            # cannot decide the outcome of the test.
+            base = {
+                key: value
+                for key, value in os.environ.items()
+                if key not in {"QLIX_SHUTDOWN_DEADLINE", "QLIX_SHUTDOWN_GRACE"}
+            }
+            done = subprocess.run(
+                [sys.executable, "-m", "qlix.broker", "work", "https://x.invalid/proxy", "5"],
+                env={
+                    **base,
+                    "QLIX_RUNTIME_DIR": tmp,
+                    "PYTHONPATH": str(Path(__file__).parents[1] / "src"),
+                    **env,
+                },
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            # Nothing may have been created: the refusal precedes the lock and socket.
+            created = sorted(p.name for p in Path(tmp).iterdir())
+        return done, created
+
+    def test_a_malformed_deadline_is_one_line_not_a_traceback(self):
+        done, created = self._child(QLIX_SHUTDOWN_DEADLINE="abc")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("qlix broker: QLIX_SHUTDOWN_DEADLINE must be a positive number", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual(created, [])
+
+    def test_a_deadline_at_or_above_the_lease_wait_is_refused(self):
+        done, created = self._child(QLIX_SHUTDOWN_DEADLINE="25")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("must be greater than 0 and less than 20", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual(created, [])
+
+    def test_a_malformed_grace_is_refused_before_the_broker_starts(self):
+        done, created = self._child(QLIX_SHUTDOWN_GRACE="0")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("qlix broker: QLIX_SHUTDOWN_GRACE must be greater than 0", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual(created, [])
+
+    def test_the_client_refuses_a_bad_knob_before_taking_a_lock_or_lease(self):
+        """The child check is a backstop; the operator should read the setting's name.
+
+        Without this the parent takes the lock and the endpoint lease and reports
+        "broker exited during startup; see private log", which names a file rather
+        than the typo.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(
+                os.environ,
+                {
+                    "QLIX_RUNTIME_DIR": tmp,
+                    "QLIX_SHUTDOWN_DEADLINE": "25",
+                    "QLIX_SHUTDOWN_GRACE": "",
+                },
+            ):
+                with self.assertRaises(ValueError) as raised:
+                    broker.start("default", "https://qlik.example.invalid/proxy")
+            created = sorted(p.name for p in Path(tmp).iterdir())
+        self.assertIn(
+            "QLIX_SHUTDOWN_DEADLINE must be greater than 0 and less than 20", str(raised.exception)
+        )
+        self.assertEqual(created, [])
+
+
 class Lifecycle(unittest.TestCase):
     def _call(self, env, *args, ok=True, timeout=30):
         r = subprocess.run(
@@ -2068,4 +2147,14 @@ class SignInWaitNotice(unittest.TestCase):
             tty=True,
             env="never",
         )
+        self.assertEqual(err, "")
+
+    def test_a_malformed_qlix_progress_does_not_fail_a_running_sign_in(self):
+        """This runs after the child is spawned, so raising would strand a live broker."""
+        status, err = self._wait(
+            [{"pid": 7, "state": "signing-in"}, {"pid": 7, "state": "ready"}],
+            tty=True,
+            env="verbose",
+        )
+        self.assertEqual(status["state"], "ready")
         self.assertEqual(err, "")
