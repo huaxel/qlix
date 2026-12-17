@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -254,10 +255,11 @@ def ownership_baseline(
     """
     app_id = _identifier(app_id, "app_id")
     validated = parse_spec(spec.model_dump())
+    baseline_spec = validated.model_copy(update={"retire_sheets": []})
     result: dict[str, Any] = {
         "schemaVersion": 1,
         "appId": app_id,
-        "spec": validated.model_dump(),
+        "spec": baseline_spec.model_dump(),
         # Referenced library items are never owned, created, or written. Recording them
         # separately lets a later plan prove apply never touched them.
         "references": [
@@ -821,6 +823,8 @@ def _resolve_baseline(
             )
         _bind(baseline, app_id, "Baseline")
         old_spec = parse_spec(_mapping(baseline["spec"], "baseline.spec"))
+        if old_spec.retire_sheets:
+            raise PlanningError("Baseline spec cannot declare retire_sheets.")
         if old_spec.app != spec.app:
             raise PlanningError("Baseline logical app differs from desired specification.")
         previous = _target_index(compile_spec(old_spec))
@@ -1143,21 +1147,183 @@ def _unmanaged_closure(actual: dict[str, Any], roots: set[str]) -> set[str]:
     return closure
 
 
+def _sheet_subtree(index: dict[str, dict[str, Any]], sheet_id: str) -> set[str]:
+    """Return a sheet ID and every entity nested anywhere beneath it."""
+    return {
+        key for key, entity in index.items() if key == sheet_id or entity.get("sheetId") == sheet_id
+    }
+
+
+def _mentions_retired_id(text: str, target: str) -> bool:
+    """Whether an Engine property string names a retiring ID as a token."""
+    if text == target:
+        return True
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(target)}(?![A-Za-z0-9_-])", text) is not None
+
+
+def _retire_reference_paths(value: Any, targets: set[str], path: str = "") -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found.extend(_retire_reference_paths(item, targets, _pointer(path, str(key))))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found.extend(_retire_reference_paths(item, targets, _pointer(path, str(index))))
+    elif isinstance(value, str):
+        for target in sorted(targets):
+            if _mentions_retired_id(value, target):
+                found.append((path, target))
+    return found
+
+
+def _retire_inbound_references(
+    actual: dict[str, dict[str, Any]],
+    retired_subtree: set[str],
+    retiring_subtrees: set[str],
+) -> list[dict[str, Any]]:
+    """Report live objects outside the retiring set that name a retiring ID."""
+    targets = {key for key in retired_subtree}
+    references: list[dict[str, Any]] = []
+    for key in sorted(actual):
+        if key in retiring_subtrees:
+            continue
+        entity = actual[key]
+        seen: set[tuple[str, str]] = set()
+        for path, target in _retire_reference_paths(entity["properties"], targets):
+            if (path, target) in seen:
+                continue
+            seen.add((path, target))
+            references.append(
+                {
+                    "id": key,
+                    "kind": entity["kind"],
+                    "sheetId": entity.get("sheetId"),
+                    "path": path,
+                    "target": target,
+                }
+            )
+    return references
+
+
 def _plan_entities(
     desired: dict[str, dict[str, Any]],
     previous: dict[str, dict[str, Any]],
     actual: dict[str, Any],
     complete_library: bool,
     unmanaged: dict[str, set[str]] | None = None,
+    retire_sheets: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Plan one entry per desired or previously-owned entity, with its reasons."""
+    """Plan one entry per desired, previously-owned, or explicitly retired entity."""
+    retire_ids = set(retire_sheets or ())
+    retired_previous_subtrees: dict[str, set[str]] = {}
+    retired_previous_ids: set[str] = set()
+    for sheet_id in sorted(retire_ids):
+        old = previous.get(sheet_id)
+        if old is not None and old["kind"] == "sheet":
+            subtree = _sheet_subtree(previous, sheet_id)
+            retired_previous_subtrees[sheet_id] = subtree
+            retired_previous_ids |= subtree
+    normal_previous = {
+        key: entity for key, entity in previous.items() if key not in retired_previous_ids
+    }
     entities: list[dict[str, Any]] = []
-    for key in sorted(desired.keys() | previous.keys()):
+    for key in sorted(desired.keys() | normal_previous.keys() | retire_ids):
+        if key in retire_ids:
+            old = previous.get(key)
+            live = actual.get(key)
+            if old is None and live is None:
+                continue
+            item: dict[str, Any] = {
+                "id": key,
+                "kind": "sheet",
+                "sheetId": None,
+                "action": "conflict",
+                "changes": [],
+                "reasons": [],
+            }
+            if old is None:
+                item["reasons"].append("retired sheet is not owned by the explicit baseline")
+            elif old["kind"] != "sheet":
+                item["kind"] = old["kind"]
+                item["reasons"].append("retire_sheets target is not a sheet in the baseline")
+            elif live is None:
+                item["reasons"].append(
+                    "previously-owned retired sheet is missing from snapshot (drift)"
+                )
+            elif live["kind"] != "sheet" or live.get("sheetId") is not None:
+                item["reasons"].append("live retirement target is not a top-level sheet")
+            else:
+                drift = _owned_differences(old["properties"], live["properties"])
+                if drift:
+                    item["reasons"].append("baseline-owned properties changed in snapshot (drift)")
+                    item["drift"] = drift
+                else:
+                    old_children = retired_previous_subtrees[key] - {key}
+                    live_subtree = _sheet_subtree(actual, key)
+                    live_children = live_subtree - {key}
+                    missing = sorted(old_children - live_children)
+                    extra = sorted(live_children - old_children)
+                    changed = sorted(
+                        child
+                        for child in old_children & live_children
+                        if previous[child]["kind"] != actual[child]["kind"]
+                        or _parent(previous[child]) != _parent(actual[child])
+                    )
+                    child_drift = {
+                        child: drift
+                        for child in sorted(old_children & live_children)
+                        if (
+                            drift := _owned_differences(
+                                previous[child]["properties"], actual[child]["properties"]
+                            )
+                        )
+                    }
+                    if missing:
+                        item["reasons"].append("retired sheet baseline children are missing")
+                        item["missingChildren"] = missing
+                    if extra:
+                        item["reasons"].append(
+                            "retired sheet contains children not declared by the baseline"
+                        )
+                        item["unmanagedChildren"] = extra
+                    if changed:
+                        item["reasons"].append(
+                            "retired sheet child kinds or parents differ from the baseline"
+                        )
+                        item["changedChildren"] = changed
+                    if child_drift:
+                        item["reasons"].append(
+                            "baseline-owned descendant properties changed in snapshot (drift)"
+                        )
+                        item["descendantDrift"] = child_drift
+                    if not (missing or extra or changed or child_drift):
+                        retiring_subtrees: set[str] = set()
+                        for other_id in retire_ids:
+                            other = actual.get(other_id)
+                            if (
+                                other is not None
+                                and other["kind"] == "sheet"
+                                and other.get("sheetId") is None
+                            ):
+                                retiring_subtrees |= _sheet_subtree(actual, other_id)
+                        references = _retire_inbound_references(
+                            actual, live_subtree, retiring_subtrees
+                        )
+                        if references:
+                            item["reasons"].append(
+                                "retired sheet is referenced by other live objects"
+                            )
+                            item["references"] = references
+                        else:
+                            item["action"] = "retire"
+                            item["descendants"] = sorted(live_children)
+            entities.append(item)
+            continue
         want, old, live = desired.get(key), previous.get(key), actual.get(key)
         identity = want or old
         if identity is None:
             raise PlanningError(f"Missing target/baseline entity for {key}.")
-        item: dict[str, Any] = {k: identity[k] for k in ("id", "kind", "sheetId")}
+        item = {k: identity[k] for k in ("id", "kind", "sheetId")}
         if "parentId" in identity:
             item["parentId"] = identity["parentId"]
         item.update(action="conflict", changes=[], reasons=[])
@@ -1295,9 +1461,10 @@ def _block_unresolved_conflicts(
         # The app-wide mutation preflight relies on a complete, unambiguous ownership
         # graph. Preserve the inventory for review, but do not permit partial writes.
         for item in entities:
-            if item["action"] in {"create", "update"}:
+            if item["action"] in {"create", "update", "retire"}:
                 item["action"] = "conflict"
                 item.pop("properties", None)
+                item.pop("descendants", None)
                 item["reasons"].append(
                     "unresolved Engine/sheet ownership conflict blocks app-wide changes"
                 )
@@ -1311,11 +1478,13 @@ def plan_frontend(
     baseline: dict[str, Any] | None = None,
     library_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return a deterministic offline review plan. No live safety claim or deletion.
+    """Return a deterministic offline review plan. No live safety claim or implicit deletion.
 
     A baseline is explicitly bound to the physical app and previous YAML spec.
-    IDs/prefixes alone NEVER establish ownership. A conflict-free plan still
-    requires complete live enumeration and guards before any future write.
+    IDs/prefixes alone NEVER establish ownership. Only IDs listed in ``retire_sheets``
+    can produce an explicit retire action; omitting a previously owned sheet still
+    conflicts. A conflict-free plan still requires complete live enumeration and
+    guards before any future write.
     """
     app_id = _identifier(app_id, "app_id")
     snapshot = _mapping(snapshot, "snapshot")
@@ -1337,7 +1506,12 @@ def plan_frontend(
     reference_issues = reference_conflicts(spec, library_snapshot)
     _apply_unmanaged_cells(desired, actual, unmanaged_sheet_ids(spec))
     entities = _plan_entities(
-        desired, previous, actual, complete_library, unmanaged_sheet_ids(spec)
+        desired,
+        previous,
+        actual,
+        complete_library,
+        unmanaged_sheet_ids(spec),
+        retire_sheets=set(spec.retire_sheets),
     )
     _apply_ancestor_blocks(entities)
     _block_unresolved_conflicts(entities, normalized_inspection_conflicts)
@@ -1356,7 +1530,7 @@ def plan_frontend(
         "entities": entities,
         "summary": {
             action: sum(item["action"] == action for item in entities)
-            for action in ("create", "update", "noop", "conflict")
+            for action in ("create", "update", "retire", "noop", "conflict")
         },
         "unmanaged": [
             {k: actual[key][k] for k in ("id", "kind", "sheetId", "parentId") if k in actual[key]}
@@ -1377,6 +1551,7 @@ def plan_frontend(
             "inspect_app enumerates cells, not hidden/non-cell children or every generic object ID.",
             "Future apply must enumerate live global IDs/children/masters and recheck all preconditions.",
             "Only ordered arrays with unique stable member identities are recursively merged; structural or unidentified arrays remain atomic.",
+            "Retirement is limited to explicitly listed, previously owned sheets with no unowned children or live inbound references.",
         ],
     }
     plan["planHash"] = _hash(plan)

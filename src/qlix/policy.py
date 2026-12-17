@@ -41,9 +41,19 @@ SCRIPT_SAVE = "script_save"
 SCRIPT_SYNTAX = "script_syntax"
 RELOAD = "reload"
 FRONTEND_APPLY = "frontend_apply"
+FRONTEND_RETIRE = "frontend_retire"
 VARIABLE_CREATE = "variable_create"
 KNOWN_CAPABILITIES = frozenset(
-    {READ, SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY, CREATE, VARIABLE_CREATE}
+    {
+        READ,
+        SCRIPT_SAVE,
+        SCRIPT_SYNTAX,
+        RELOAD,
+        FRONTEND_APPLY,
+        FRONTEND_RETIRE,
+        CREATE,
+        VARIABLE_CREATE,
+    }
 )
 PREFLIGHT_OPERATIONS = frozenset({READ})
 TRANSPORTS = ("sso", "direct")
@@ -52,7 +62,7 @@ TRANSPORTS = ("sso", "direct")
 ADAPTER_OPERATIONS: dict[str, frozenset[str]] = {
     "sso": PREFLIGHT_OPERATIONS | {SCRIPT_SYNTAX},
     "direct": PREFLIGHT_OPERATIONS
-    | {SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY, VARIABLE_CREATE},
+    | {SCRIPT_SAVE, SCRIPT_SYNTAX, RELOAD, FRONTEND_APPLY, FRONTEND_RETIRE, VARIABLE_CREATE},
 }
 
 _CONNECTION_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
@@ -158,6 +168,33 @@ class ResolvedTarget:
         """Check authorization and adapter support before dispatch."""
         self.require_grant(operation)
         self.require_supported(operation)
+
+
+def frontend_plan_capabilities(plan: Mapping[str, Any]) -> frozenset[str]:
+    """Return the policy capabilities a reviewed frontend plan needs to apply."""
+    if not isinstance(plan, Mapping):
+        plan = {}
+    entities = plan.get("entities")
+    actions: set[str] = set()
+    if isinstance(entities, list):
+        for item in entities:
+            if isinstance(item, Mapping):
+                action = item.get("action")
+                if isinstance(action, str):
+                    actions.add(action)
+    else:
+        summary = plan.get("summary")
+        if isinstance(summary, Mapping):
+            if summary.get("retire"):
+                actions.add("retire")
+            if summary.get("create") or summary.get("update"):
+                actions |= {"create", "update"}
+    if "retire" in actions:
+        capabilities = {FRONTEND_RETIRE}
+        if actions & {"create", "update"}:
+            capabilities.add(FRONTEND_APPLY)
+        return frozenset(capabilities)
+    return frozenset({FRONTEND_APPLY})
 
 
 class ReadOnlyApp(Protocol):

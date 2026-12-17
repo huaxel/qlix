@@ -55,6 +55,11 @@ def add_commands(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> No
         "--frontend-write-app", type=UUID, help="allow reviewed frontend applies to this app only"
     )
     a.add_argument(
+        "--frontend-retire-app",
+        type=UUID,
+        help="allow reviewed explicit sheet retirements on this app only",
+    )
+    a.add_argument(
         "--script-write-app", type=UUID, help="allow reviewed script saves to this app only"
     )
     a.add_argument(

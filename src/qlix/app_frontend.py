@@ -32,11 +32,13 @@ from .frontend_apply import RecoveryJournal
 from .manifest import load_manifest
 from .policy import (
     FRONTEND_APPLY,
+    FRONTEND_RETIRE,
     READ,
     ResolvedTarget,
     TargetRequest,
     direct_endpoint,
     direct_sessions,
+    frontend_plan_capabilities,
     open_direct_session,
     resolve_target,
 )
@@ -148,6 +150,12 @@ def _verify(
         raise ReviewError("Apply requires the exact conflict-free frontend review and hash.")
 
 
+def _apply_operation(review: object) -> str:
+    plan = review.get("plan") if isinstance(review, dict) else None
+    capabilities = frontend_plan_capabilities(plan if isinstance(plan, dict) else {})
+    return FRONTEND_RETIRE if capabilities == frozenset({FRONTEND_RETIRE}) else FRONTEND_APPLY
+
+
 async def _apply(
     target: ResolvedTarget,
     spec: FrontendSpec,
@@ -157,6 +165,12 @@ async def _apply(
     progress: Callable[[str], None] = lambda _: None,
     on_prepared: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
+    capabilities = frontend_plan_capabilities(review["plan"])
+    for operation in sorted(capabilities):
+        target.require_operation(operation)
+    lease_operation = (
+        FRONTEND_RETIRE if capabilities == frozenset({FRONTEND_RETIRE}) else FRONTEND_APPLY
+    )
     binding = _binding(target)
     journal = RecoveryJournal(directory, binding["endpoint"])
 
@@ -171,16 +185,17 @@ async def _apply(
         journal.checkpoint(record)
         if record["status"] == "prepared":
             counts = review["plan"]["summary"]
-            progress(
-                f"Recovery backup ready; planned entities: {counts['create']} to create, {counts['update']} to update"
-            )
+            planned = f"{counts['create']} to create, {counts['update']} to update"
+            if counts.get("retire", 0):
+                planned += f", {counts['retire']} to retire"
+            progress(f"Recovery backup ready; planned entities: {planned}")
         elif record["status"] == "mutating":
             attempts = record["attempts"]
             last = attempts[-1]
             if last["status"] == "verified":
                 progress(f"Write {len(attempts)} passed readback ({last['action']} {last['kind']})")
 
-    with direct_sessions(target, FRONTEND_APPLY) as connect:
+    with direct_sessions(target, lease_operation) as connect:
         progress("Checking live frontend against the reviewed plan")
         async with connect() as session:
             doc = await session.open_doc(binding["appId"])
@@ -246,10 +261,11 @@ def run(args: argparse.Namespace) -> int:
         if declared is None:
             raise ValueError(f"Qlikfile has no target {args.target!r}.")
         planning = args.app_op == "frontend-plan"
+        review = None if planning else load_plan_json(args.review_plan)
         target = resolve_target(
             TargetRequest(declared.name, declared.connection, declared.app),
             manifest_path=args.manifest,
-            operation=READ if planning else FRONTEND_APPLY,
+            operation=READ if planning else _apply_operation(review),
         )
         spec = parse_spec(declared.sheets)
         require_live_supported(spec)
@@ -275,8 +291,10 @@ def run(args: argparse.Namespace) -> int:
                 )
             )
             return EXIT_OK if plan["status"] == "reviewable" else EXIT_CHECK_FAILED
-        review = load_plan_json(args.review_plan)
+        assert isinstance(review, dict)
         _verify(spec, target, digest, review, args.confirm_plan)
+        for operation in sorted(frontend_plan_capabilities(review["plan"])):
+            target.require_operation(operation)
         parent = args.artifacts_dir.resolve(strict=True)
         path = parent / uuid.uuid4().hex
         path.mkdir(mode=0o700)

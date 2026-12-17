@@ -161,6 +161,7 @@ class EngineDocument(Protocol):
     async def create_object(self, properties: Mapping[str, Any]) -> Handle: ...
     async def create_library_dimension(self, properties: Mapping[str, Any]) -> str: ...
     async def create_library_measure(self, properties: Mapping[str, Any]) -> str: ...
+    async def destroy_object(self, object_id: str) -> Any: ...
     async def do_save(self) -> None: ...
 
 
@@ -616,6 +617,19 @@ def _require_managed_references(
             raise ApplyError(f"Master change would affect an unmanaged reference: {key}.")
 
 
+def _object_subtree(state: dict[str, Any], root: str) -> set[str]:
+    """Return a root object and every descendant currently reported beneath it."""
+    seen = {root}
+    pending = [root]
+    while pending:
+        parent = pending.pop()
+        for child in state["children"].get(parent, []):
+            if child not in seen:
+                seen.add(child)
+                pending.append(child)
+    return seen
+
+
 def _require_plan_applies(
     state: dict[str, Any], plan: dict[str, Any], live: dict[str, Any], owned: dict[str, Any]
 ) -> None:
@@ -626,6 +640,17 @@ def _require_plan_applies(
             raise ApplyError(f"Created ID already exists in live global inventory: {key}.")
         if action != "create" and key not in live:
             raise ApplyError(f"Managed live object is missing: {key}.")
+        if action == "retire":
+            descendants = entity.get("descendants")
+            if (
+                kind != "sheet"
+                or entity.get("sheetId") is not None
+                or not isinstance(descendants, list)
+                or any(not isinstance(item, str) or not item for item in descendants)
+            ):
+                raise ApplyError(f"Retirement plan entity is malformed: {key}.")
+            if _object_subtree(state, key) != {key, *descendants}:
+                raise ApplyError(f"Retired sheet subtree differs from reviewed plan: {key}.")
         if kind == "sheet" and key in live:
             direct = state["children"][key]
             cells = [cell["name"] for cell in live[key]["cells"]]
@@ -865,6 +890,97 @@ async def _apply_scheduled_entity(
     return new_state
 
 
+def _check_retire_transition(
+    before: dict[str, Any], after: dict[str, Any], sheet_id: str, retired: set[str]
+) -> None:
+    """Require an exact retire transition: only the reviewed subtree disappeared."""
+    if after["modelFields"] != before["modelFields"]:
+        raise ApplyError("Model field inventory changed during retirement.")
+    expected_objects = set(before["objects"]) - retired
+    if set(after["objects"]) != expected_objects:
+        raise ApplyError(f"Retired sheet inventory differs from reviewed plan: {sheet_id}.")
+    if canonical_json(before["masters"]) != canonical_json(after["masters"]):
+        raise ApplyError(f"Unrelated master inventory changed during retirement: {sheet_id}.")
+    for key in expected_objects:
+        if canonical_json(before["objects"][key]) != canonical_json(after["objects"][key]):
+            raise ApplyError(f"Unrelated live properties changed during retirement: {key}.")
+    remaining = expected_objects
+    if set(after["parents"]) - remaining or set(after["children"]) - remaining:
+        raise ApplyError(f"Live graph retains retired objects unexpectedly: {sheet_id}.")
+    before_parents = {k: v for k, v in before["parents"].items() if k in remaining}
+    if after["parents"] != before_parents:
+        raise ApplyError(f"Live parent graph changed unexpectedly during retirement: {sheet_id}.")
+    before_children = {
+        key: sorted(child for child in before["children"].get(key, []) if child in remaining)
+        for key in remaining
+    }
+    after_children = {key: sorted(after["children"].get(key, [])) for key in remaining}
+    if after_children != before_children:
+        raise ApplyError(f"Live child graph changed unexpectedly during retirement: {sheet_id}.")
+    if retired & (set(after["objects"]) | set(after["masters"])):
+        raise ApplyError(f"Engine did not remove every retired object: {sheet_id}.")
+
+
+def _depth_under(parents: dict[str, str], key: str, sheet_id: str) -> int:
+    depth = 0
+    node = key
+    while node != sheet_id:
+        parent = parents.get(node)
+        if parent is None:
+            raise ApplyError(f"Retired object is not beneath its sheet: {key}.")
+        node = parent
+        depth += 1
+    return depth
+
+
+async def _apply_retire_entity(
+    doc: EngineDocument,
+    entity: dict[str, Any],
+    state: dict[str, Any],
+    record: dict[str, Any],
+    checkpoint: Callable[[dict[str, Any]], None],
+    verify_target: Callable[[], Awaitable[None]] | None,
+) -> dict[str, Any]:
+    """Destroy one reviewed sheet and its reviewed descendants, verifying removal."""
+    key = entity["id"]
+    descendants = list(entity.get("descendants", []))
+    retired = {key, *descendants}
+    if _object_subtree(state, key) != retired:
+        raise ApplyError(f"Retired sheet subtree differs from reviewed plan: {key}.")
+    ordered = sorted(
+        descendants, key=lambda item: (-_depth_under(state["parents"], item, key), item)
+    ) + [key]
+    fresh = await capture_live(doc)
+    if canonical_json(fresh) != canonical_json(state):
+        _raise_state_drift("Live state changed between reviewed mutations.", state, fresh)
+    attempt = {
+        "id": key,
+        "kind": "sheet",
+        "action": "retire",
+        "status": "attempted",
+        "targets": [],
+    }
+    record["attempts"].append(attempt)
+    record["status"] = "mutating"
+    try:
+        checkpoint(copy.deepcopy(record))
+        for target in ordered:
+            attempt["targets"].append(target)
+            checkpoint(copy.deepcopy(record))
+            if verify_target is not None:
+                await verify_target()
+            await doc.destroy_object(target)
+    except BaseException:
+        if not attempt["targets"]:
+            attempt["status"] = "not-sent"
+        raise
+    after = await capture_live(doc)
+    _check_retire_transition(state, after, key, retired)
+    attempt["status"] = "verified"
+    checkpoint(copy.deepcopy(record))
+    return after
+
+
 def _unmanaged_descendants(state: dict[str, Any], roots: set[str]) -> set[str]:
     """Extend declared-unmanaged IDs with their live descendants.
 
@@ -897,6 +1013,9 @@ async def _require_final_target(
     """
     live = {**state["objects"], **state["masters"]}
     unmanaged = unmanaged_sheet_ids(spec)
+    retired = {entity["id"] for entity in entities if entity["action"] == "retire"}
+    if retired & set(live):
+        raise ApplyError("Retired sheet objects are still present in the final target.")
     for key, entity in declared.items():
         if entity["kind"] in {"sheet", "object"}:
             expected_children = {
@@ -920,6 +1039,8 @@ async def _require_final_target(
                     declared[key]["properties"], live[key], unmanaged.get(key, set())
                 )
     for entity in entities:
+        if entity["action"] == "retire":
+            continue
         if not matches_declared(declared[entity["id"]]["properties"], live[entity["id"]]):
             raise ApplyError(f"Final target properties differ: {entity['id']}.")
         await _verify_layout(doc, entity, declared[entity["id"]]["properties"]["qInfo"]["qType"])
@@ -982,7 +1103,7 @@ async def apply_frontend(
         legacy_baseline
         and baseline is not None
         and canonical_json(parse_spec(baseline["spec"]).model_dump())
-        == canonical_json(spec.model_dump())
+        == canonical_json({**spec.model_dump(), "retire_sheets": []})
     )
     if preserve_legacy and any(e["action"] != "noop" for e in computed["entities"]):
         raise ApplyError(
@@ -1049,6 +1170,12 @@ async def apply_frontend(
             state = await _apply_scheduled_entity(
                 doc, entity, final_sheet, state, indexed, record, checkpoint, verify_target
             )
+        for entity in sorted(
+            (row for row in entities if row["action"] == "retire"), key=lambda row: row["id"]
+        ):
+            state = await _apply_retire_entity(
+                doc, entity, state, record, checkpoint, verify_target
+            )
         declared = _target_index(compile_spec(spec))
         if preserve_legacy:
             _resolve_baseline(baseline, app_id, spec, declared)
@@ -1075,6 +1202,8 @@ async def apply_frontend(
         if canonical_json(post) != canonical_json(state):
             _raise_state_drift("Properties/inventory changed across DoSave.", state, post)
         for entity in entities:
+            if entity["action"] == "retire":
+                continue
             await _verify_layout(
                 doc, entity, declared[entity["id"]]["properties"]["qInfo"]["qType"]
             )

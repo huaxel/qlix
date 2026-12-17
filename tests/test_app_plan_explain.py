@@ -45,7 +45,7 @@ def test_explain_plan_cli_stays_additive(
         "target": {"appId": str(APP), "endpoint": ENDPOINT},
         "planHash": HASH,
         "frontendReview": {
-            "plan": {"summary": {"create": 1, "update": 0, "noop": 0, "conflict": 0}}
+            "plan": {"summary": {"create": 1, "update": 0, "retire": 0, "noop": 0, "conflict": 0}}
         }
         if phases[2] == "reviewable"
         else None,

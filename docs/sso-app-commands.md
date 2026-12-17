@@ -65,7 +65,9 @@ Community-sheet visibility was not tested.
 ## Later: frontend-only SSO writes
 
 Require both a trusted policy `frontend_apply` grant for that endpoint/UUID
-and the broker's existing app-scoped write permission. Preserve exact reviewed
+and the broker's existing app-scoped write permission; a plan containing an
+explicit `retire` action instead requires the separate `frontend_retire` grant
+(and both grants when a plan also creates or updates). Preserve exact reviewed
 hashes, stale-plan refusal, journaling and explicit phase approval; keep script
 save/reload unsupported on this target-aware adapter. Do not ship write parity
 without a separate disposable apply-and-restore and a test for unknown outcomes.
