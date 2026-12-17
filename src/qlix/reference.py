@@ -285,9 +285,14 @@ def write_reference(path: Path, payload: Mapping[str, Any]) -> None:
 # GetFunctions signatures are descriptive, not a grammar. Infer bounds only
 # from a single call with named slots, optional groups and a variadic tail.
 _SIGNATURE = re.compile(r"[\w#]+(?:\s+[\w#]+)*\s*\(([^()]*)\)\s*")
-_SIGNATURE_MODIFIER = re.compile(r"\[(?:TOTAL|DISTINCT|NODISTINCT)\]\s+(?=[A-Za-z_])")
+# Aggregations stack qualifiers, e.g. ``Sum ([DISTINCT][ALL][TOTAL] expr)``; none is an argument.
+_SIGNATURE_MODIFIER = re.compile(r"(?:\[(?:TOTAL|DISTINCT|NODISTINCT|ALL)\]\s*)+(?=[A-Za-z_])")
 _OPTIONAL_TAIL = re.compile(r"\s*,")
-_SIGNATURE_SLOT = re.compile(r"(?:[A-Za-z_]\w*(?:\s*=\s*(?:-?\d+(?:\.\d+)?|[A-Za-z_]\w*))?|\.\.\.)")
+# A slot may carry one leading return-type word, e.g. ``InMonths (int n_months, ...)``.
+_SIGNATURE_SLOT = re.compile(
+    r"(?:(?:(?:int|num|str|dual|bool|any|json)\s+)?[A-Za-z_]\w*"
+    r"(?:\s*=\s*(?:-?\d+(?:\.\d+)?|[A-Za-z_]\w*))?|\.\.\.)"
+)
 
 
 def _arguments(text: str) -> list[tuple[str, bool]] | None:
