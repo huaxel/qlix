@@ -97,6 +97,9 @@ T:
 LOAD Abs(Amount) AS A, QvdCreateTime('orders.qvd') AS Created
 FROM [orders.qvd] (qvd);
 """
+    # `Abs` stays unknown on purpose: Qlik documents `Fabs()` for script, the
+    # Engine catalogue lists only `fAbs`, and production scripts using `Abs`
+    # have no recorded reload (ComopTaxeM2's validation predates its use).
     qvd(tmp_path)
     report = lint_script(script, base_dir=tmp_path, reference=reference())
     assert report["status"] == "warnings"
