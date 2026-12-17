@@ -166,6 +166,17 @@ def run(args: argparse.Namespace) -> int:
                 "Live apply requires a conflict-free plan and its exact reviewed planHash."
             )
         require_live_supported(spec)
+        if not args.connection and any(
+            isinstance(entity, dict) and entity.get("action") == "retire"
+            for entity in computed.get("entities", [])
+        ):
+            # The in-process browser route has no policy or broker scope, so it
+            # cannot honour the separate retirement grant. Refuse before writing.
+            raise ValueError(
+                "Sheet retirement needs a separate grant. Use --connection NAME with a "
+                "broker started with --frontend-retire-app APP_UUID, or `qlix app apply` "
+                "with the frontend_retire policy capability."
+            )
         # Only now, after explicit confirmation, create private recovery artifacts.
         run_directory = args.artifacts_dir.resolve() / uuid.uuid4().hex
         run_directory.mkdir(parents=True, mode=0o700, exist_ok=False)

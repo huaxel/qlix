@@ -332,7 +332,10 @@ retiring sheet's full subtree still matches the reviewed plan before each
 that only those reviewed objects disappeared. A retirement failure is journaled
 like any other frontend attempt; there is no rollback. Only top-level sheets
 with no unowned children or live inbound references are retirable, and the plan
-requires the separate `frontend_retire` grant.
+requires the separate `frontend_retire` grant. The reference check covers generic
+objects and masters; bookmarks and variables are not scanned. Legacy `dsl apply`
+refuses a retirement unless `--connection` names a broker started with
+`--frontend-retire-app`.
 
 For all four writers (script, reload, frontend, and variable creation), only
 `DoSave`'s empty result (`{}`) acknowledges a save. If the reply is lost or

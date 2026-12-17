@@ -1551,7 +1551,7 @@ def plan_frontend(
             "inspect_app enumerates cells, not hidden/non-cell children or every generic object ID.",
             "Future apply must enumerate live global IDs/children/masters and recheck all preconditions.",
             "Only ordered arrays with unique stable member identities are recursively merged; structural or unidentified arrays remain atomic.",
-            "Retirement is limited to explicitly listed, previously owned sheets with no unowned children or live inbound references.",
+            "Retirement is limited to explicitly listed, previously owned sheets with no unowned children or inbound references from listed generic objects and masters; bookmarks and variables are not scanned.",
         ],
     }
     plan["planHash"] = _hash(plan)
