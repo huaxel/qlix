@@ -22,10 +22,12 @@ from .exit_codes import EXIT_CHECK_FAILED, EXIT_ERROR, EXIT_OK
 from .manifest import load_manifest
 from .policy import (
     FRONTEND_APPLY,
+    FRONTEND_RETIRE,
     RELOAD,
     SCRIPT_SAVE,
     TargetRequest,
     direct_endpoint,
+    frontend_plan_capabilities,
     resolve_target,
 )
 from .progress import Progress
@@ -119,13 +121,25 @@ def run(args: argparse.Namespace) -> int:
         if declared is None:
             raise ValueError(f"Qlikfile has no target {args.target!r}.")
         phase = args.phase
+        report = load_plan_json(args.review_plan)
+        operation = _OPERATION[phase]
+        if phase == "frontend":
+            reviewed_frontend = report.get("frontendReview")
+            reviewed_plan = (
+                reviewed_frontend.get("plan") if isinstance(reviewed_frontend, dict) else None
+            )
+            capabilities = frontend_plan_capabilities(
+                reviewed_plan if isinstance(reviewed_plan, dict) else {}
+            )
+            operation = (
+                FRONTEND_RETIRE if capabilities == frozenset({FRONTEND_RETIRE}) else FRONTEND_APPLY
+            )
         target = resolve_target(
             TargetRequest(declared.name, declared.connection, declared.app),
             manifest_path=args.manifest,
-            operation=_OPERATION[phase],
+            operation=operation,
         )
         script, sheet = declared.script.read_bytes(), declared.sheets.read_bytes()
-        report = load_plan_json(args.review_plan)
         binding = {"appId": str(target.app_id), "endpoint": direct_endpoint(target)}
         script_plan, stamp = _review(report, args.confirm_plan, binding, script, sheet)
         first_reload = "firstReload" in report
@@ -160,6 +174,8 @@ def run(args: argparse.Namespace) -> int:
                 frontend,
                 frontend_hash,
             )
+            for capability in sorted(frontend_plan_capabilities(frontend["plan"])):
+                target.require_operation(capability)
         directory = args.run_dir.absolute()
         if not directory.is_dir():
             raise ValueError("Create an empty private --run-dir before applying.")

@@ -27,7 +27,6 @@ from .engine.load_script import get_script
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_OK
 from .manifest import load_manifest
 from .policy import (
-    FRONTEND_APPLY,
     READ,
     RELOAD,
     SCRIPT_SAVE,
@@ -35,6 +34,7 @@ from .policy import (
     ResolvedTarget,
     TargetRequest,
     direct_endpoint,
+    frontend_plan_capabilities,
     open_direct_session,
     resolve_target,
 )
@@ -135,7 +135,7 @@ async def plan_app(
                 summary = frontend["plan"]["summary"]
                 if frontend["plan"]["status"] != "reviewable":
                     status, frontend_step = "blocked", "conflicts"
-                elif summary["create"] or summary["update"]:
+                elif summary["create"] or summary["update"] or summary.get("retire"):
                     status, frontend_step = "needs_review", "reviewable"
                 else:
                     status, frontend_step = "no_changes_observed", "noop"
@@ -183,7 +183,10 @@ def explain_plan(
         counts = report["frontendReview"]["plan"]["summary"]
         lines.append(
             "Frontend: "
-            + ", ".join(f"{counts[key]} {key}" for key in ("create", "update", "noop", "conflict"))
+            + ", ".join(
+                f"{counts.get(key, 0)} {key}"
+                for key in ("create", "update", "retire", "noop", "conflict")
+            )
         )
         if counts["update"] and phases["frontend"] == "reviewable":
             for key, cause in explain_update_causes(report["frontendReview"]).items():
@@ -230,9 +233,21 @@ def explain_plan(
             "If a script phase just ran, review reload separately using that run's verified state."
         )
     if phase is not None:
-        capability = {"script": SCRIPT_SAVE, "reload": RELOAD, "frontend": FRONTEND_APPLY}[phase]
-        if capability not in target.capabilities:
-            lines.append(f"No apply command suggested: trusted policy does not grant {capability}.")
+        required_capabilities = (
+            frontend_plan_capabilities(report["frontendReview"]["plan"])
+            if phase == "frontend"
+            else frozenset(({"script": SCRIPT_SAVE, "reload": RELOAD}[phase],))
+        )
+        missing_capabilities = sorted(
+            capability
+            for capability in required_capabilities
+            if capability not in target.capabilities
+        )
+        if missing_capabilities:
+            lines.append(
+                "No apply command suggested: trusted policy does not grant "
+                f"{missing_capabilities[0]}."
+            )
         else:
             flags = shlex.join(
                 [

@@ -527,6 +527,7 @@ def start(
     chrome_cdp_url: str | None = None,
     chrome_hub_url: str | None = None,
     frontend_write_app: UUID | None = None,
+    frontend_retire_app: UUID | None = None,
     script_write_app: UUID | None = None,
     transient_reload_anchor: UUID | None = None,
     transient_reload_sha256: str | None = None,
@@ -596,6 +597,7 @@ def start(
                 ) from None
             scopes = {
                 "frontend_write_app": frontend_write_app,
+                "frontend_retire_app": frontend_retire_app,
                 "script_write_app": script_write_app,
                 "transient_reload_anchor": transient_reload_anchor,
                 "transient_reload_sha256": transient_reload_sha256,
@@ -628,6 +630,8 @@ def start(
                 cmd.append(backend_name)
             if frontend_write_app is not None:
                 cmd.extend(["--frontend-write-app", str(frontend_write_app)])
+            if frontend_retire_app is not None:
+                cmd.extend(["--frontend-retire-app", str(frontend_retire_app)])
             if script_write_app is not None:
                 cmd.extend(["--script-write-app", str(script_write_app)])
             if transient_reload_anchor is not None:
@@ -817,6 +821,7 @@ async def serve(
     browser: str | None = None,
     target: str | None = None,
     frontend_write_app: UUID | None = None,
+    frontend_retire_app: UUID | None = None,
     script_write_app: UUID | None = None,
     transient_reload_anchor: UUID | None = None,
     transient_reload_sha256: str | None = None,
@@ -844,6 +849,8 @@ async def serve(
     }
     if frontend_write_app is not None:
         state["frontend_write_app"] = str(frontend_write_app)
+    if frontend_retire_app is not None:
+        state["frontend_retire_app"] = str(frontend_retire_app)
     if script_write_app is not None:
         state["script_write_app"] = str(script_write_app)
     if transient_reload_anchor is not None:
@@ -995,16 +1002,30 @@ async def serve(
             raise ValueError("no app selected in this context; use --app or qlix use")
         app = str(UUID(target)) if needs_app else ""
         if op in {"apply_frontend", "apply_script"}:
-            kind = "frontend" if op == "apply_frontend" else "script"
-            scope = frontend_write_app if kind == "frontend" else script_write_app
-            if scope is None or req.get("app") != str(scope):
-                raise ValueError(f"Broker is not enabled for {kind} writes to this app.")
             if op == "apply_frontend":
+                if req.get("app") not in {
+                    str(frontend_write_app),
+                    str(frontend_retire_app),
+                }:
+                    raise ValueError("Broker is not enabled for frontend writes to this app.")
                 from qlix.frontend_apply import brokered_apply, prepare_brokered_apply
+                from qlix.policy import (
+                    FRONTEND_APPLY,
+                    FRONTEND_RETIRE,
+                    frontend_plan_capabilities,
+                )
 
                 prepared = prepare_brokered_apply(req, url, app)
+                capabilities = frontend_plan_capabilities(prepared.reviewed)
+                if FRONTEND_APPLY in capabilities and req.get("app") != str(frontend_write_app):
+                    raise ValueError("Broker is not enabled for frontend writes to this app.")
+                if FRONTEND_RETIRE in capabilities and req.get("app") != str(frontend_retire_app):
+                    raise ValueError("Broker is not enabled for frontend retirement to this app.")
                 async with isolated_session(app) as session:
                     return await brokered_apply(await session.open_doc(app), prepared)
+            scope = script_write_app
+            if scope is None or req.get("app") != str(scope):
+                raise ValueError("Broker is not enabled for script writes to this app.")
             from qlix.script_apply import apply_with_sessions, prepare_brokered_script
 
             candidate, plan, directory = prepare_brokered_script(req, url, app)
@@ -1403,6 +1424,7 @@ def run_command(args: argparse.Namespace) -> Any:
             browser=args.browser,
             target=args.target,
             frontend_write_app=args.frontend_write_app,
+            frontend_retire_app=args.frontend_retire_app,
             script_write_app=args.script_write_app,
             transient_reload_anchor=args.transient_reload_anchor,
             transient_reload_sha256=args.transient_reload_sha256,
@@ -1476,6 +1498,7 @@ if __name__ == "__main__":
     digest = None
     while len(sys.argv) >= 6 and sys.argv[-2] in {
         "--frontend-write-app",
+        "--frontend-retire-app",
         "--script-write-app",
         "--transient-reload-anchor",
         "--transient-reload-sha256",
@@ -1514,6 +1537,7 @@ if __name__ == "__main__":
                     browser=browser_arg,
                     target=target_arg,
                     frontend_write_app=write_scopes.get("--frontend-write-app"),
+                    frontend_retire_app=write_scopes.get("--frontend-retire-app"),
                     script_write_app=write_scopes.get("--script-write-app"),
                     transient_reload_anchor=write_scopes.get("--transient-reload-anchor"),
                     transient_reload_sha256=digest,

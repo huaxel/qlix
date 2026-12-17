@@ -130,6 +130,8 @@ class FakeDocument:
         self.drop_value = False
         self.substitute = False
         self.change_after_save = False
+        self.destroyed = []
+        self.fail_destroy = False
         self.normalize = True
         self.drift_on_next_inventory_after_sheet = False
         self.child_parent_updates = []
@@ -141,8 +143,12 @@ class FakeDocument:
 
     def before_write(self, key):
         assert self.records and self.records[-1]["status"] == "mutating"
-        assert self.records[-1]["attempts"][-1]["id"] == key
-        assert self.records[-1]["attempts"][-1]["status"] == "attempted"
+        attempt = self.records[-1]["attempts"][-1]
+        assert attempt["status"] == "attempted"
+        if attempt["action"] == "retire":
+            assert attempt["targets"] and attempt["targets"][-1] == key
+        else:
+            assert attempt["id"] == key
         self.calls.append(key)
 
     def normalized(self, properties):
@@ -224,6 +230,21 @@ class FakeDocument:
 
     async def create_library_measure(self, properties):
         return self.create(properties)
+
+    async def destroy_object(self, object_id):
+        self.before_write(object_id)
+        if self.fail_destroy:
+            raise RuntimeError("Simulated retirement failure")
+        self.destroyed.append(object_id)
+        pending = [object_id]
+        while pending:
+            current = pending.pop()
+            if current not in self.props:
+                continue
+            pending.extend(key for key, parent in list(self.parents.items()) if parent == current)
+            self.props.pop(current, None)
+            self.parents.pop(current, None)
+        return {}
 
     async def do_save(self):
         assert self.records[-1]["status"] == "pending-save"
@@ -319,7 +340,7 @@ def test_browser_numeric_representation_preserves_title_only_review(inputs):
         if isinstance(value, float) and value.is_integer():
             bounds[key] = int(value)
     unchanged = saved_inputs(doc, inputs[0], baseline)[3]
-    assert unchanged["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+    assert unchanged["summary"] == {"create": 0, "update": 0, "retire": 0, "noop": 3, "conflict": 0}
 
     edited = inputs[0].model_dump()
     edited["sheets"]["overview"]["title"] = "Reviewed title"
@@ -985,6 +1006,7 @@ def test_apply_verifies_column_setting_removal(inline_table, monkeypatch, retain
         assert saved_inputs(doc, spec, applied["baseline"])[3]["summary"] == {
             "create": 0,
             "update": 0,
+            "retire": 0,
             "noop": 2,
             "conflict": 0,
         }
@@ -1301,7 +1323,7 @@ def test_verified_post_state_can_drive_offline_noop_replay(inputs):
     replay = plan_frontend(
         inputs[0], snapshot, app_id=APP, baseline=result["baseline"], library_snapshot=library
     )
-    assert replay["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+    assert replay["summary"] == {"create": 0, "update": 0, "retire": 0, "noop": 3, "conflict": 0}
     assert "NEVER_JOURNAL_THIS" not in json.dumps(result["post"])
 
 
@@ -1324,14 +1346,20 @@ def test_checked_in_dashboard_pilot_round_trips_and_protects_unmanaged_sheet():
         return spec, snapshot, library, plan
 
     initial = plan_from_current(spec)
-    assert initial[3]["summary"] == {"create": 3, "update": 0, "noop": 0, "conflict": 0}
+    assert initial[3]["summary"] == {
+        "create": 3,
+        "update": 0,
+        "retire": 0,
+        "noop": 0,
+        "conflict": 0,
+    }
     baseline = run_apply(doc, initial)["baseline"]
 
     edited = spec.model_dump(mode="json")
     edited["sheets"]["pilot"]["title"] = "Reviewed pilot title"
     next_spec = parse_spec(edited)
     update = plan_from_current(next_spec, baseline)
-    assert update[3]["summary"] == {"create": 0, "update": 1, "noop": 2, "conflict": 0}
+    assert update[3]["summary"] == {"create": 0, "update": 1, "retire": 0, "noop": 2, "conflict": 0}
     baseline = run_apply(doc, update, baseline=baseline)["baseline"]
     measure_entry = doc.props["bi_as_code_pilot__sheet__pilot__obj__total"]["qHyperCubeDef"][
         "qMeasures"
@@ -1339,7 +1367,7 @@ def test_checked_in_dashboard_pilot_round_trips_and_protects_unmanaged_sheet():
     assert measure_entry["engineDefault"] == {"auto": True}
 
     replay = plan_from_current(next_spec, baseline)
-    assert replay[3]["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+    assert replay[3]["summary"] == {"create": 0, "update": 0, "retire": 0, "noop": 3, "conflict": 0}
     assert not run_apply(doc, replay, baseline=baseline)["saved"]
     assert doc.saves == 2
     assert doc.props["other-sheet"] == unmanaged
@@ -1521,7 +1549,13 @@ async def test_pem_frontend_review_and_apply_reuses_runtime(tmp_path, monkeypatc
         assert journal["status"] == "verified" and journal["baseline"] == baseline
         assert doc.records[-2]["status"] == "reopen-unverified"
         replay = await app_frontend._plan(target, spec, digest, baseline)
-        assert replay["plan"]["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+        assert replay["plan"]["summary"] == {
+            "create": 0,
+            "update": 0,
+            "retire": 0,
+            "noop": 3,
+            "conflict": 0,
+        }
         unchanged = tmp_path / "unchanged"
         unchanged.mkdir()
         sent = list(doc.calls)
@@ -1998,7 +2032,7 @@ def test_apply_preserves_declared_unmanaged_objects_and_foreign_cell_ids():
     observed = {key: doc.props[key] for key in (sheet_id, kpi_id, "sample__meas__count")}
     baseline = ownership_baseline(spec, APP, observed)
     inputs = saved_inputs(doc, spec, baseline)
-    assert inputs[3]["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+    assert inputs[3]["summary"] == {"create": 0, "update": 0, "retire": 0, "noop": 3, "conflict": 0}
 
     result = run_apply(doc, inputs, baseline=baseline)
     assert result["status"] == "verified"

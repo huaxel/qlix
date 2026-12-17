@@ -706,7 +706,7 @@ def test_adopt_mode_pins_ids_mirrors_library_inlines_members_marks_unmanaged_and
         library_snapshot=library,
     )
     assert plan["status"] == "reviewable"
-    assert plan["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+    assert plan["summary"] == {"create": 0, "update": 0, "retire": 0, "noop": 3, "conflict": 0}
 
 
 def test_adopt_without_library_returns_cli_error(tmp_path, capsys):

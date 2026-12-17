@@ -4353,6 +4353,23 @@ class FrontendSpec(StrictBaseModel):
     selection_policy: PeriodSelectionPolicySpec | None = None
     measures: dict[str, MeasureSpec]
     sheets: dict[str, SheetSpec]
+    retire_sheets: list[str] = Field(
+        default_factory=list,
+        max_length=1000,
+        description=(
+            "Explicit previously-owned sheet IDs to destroy with the separate frontend_retire "
+            "capability. Absence from sheets still conflicts."
+        ),
+    )
+
+    @field_validator("retire_sheets")
+    @classmethod
+    def validate_retire_sheets(cls, values: list[str]) -> list[str]:
+        if len(values) != len(set(values)):
+            raise ValidationError("retire_sheets IDs must be unique.")
+        for value in values:
+            validate_library_id(value)
+        return values
 
     @field_validator("version", mode="before")
     @classmethod
@@ -4423,6 +4440,8 @@ class FrontendSpec(StrictBaseModel):
                         add(child_id or f"{obj_id}__field__{field_key}", f"{location}.{field_key}")
             for entry in sheet.unmanaged:
                 add(entry.id, f"{where}.unmanaged")
+        for index, sheet_id in enumerate(self.retire_sheets):
+            add(sheet_id, f"retire_sheets[{index}]")
 
     def _validate_selection_policy(self) -> None:
         """Check the selection policy against the declared dimensions and sheets."""

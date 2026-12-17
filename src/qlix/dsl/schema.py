@@ -10,6 +10,7 @@ from .spec import (
     _MAP_LINE_ENDPOINT_FIELDS,
     _OBJECT_TYPE_FIELDS,
     _REFERENCE_LINE_TYPES,
+    ENGINE_ID_RE,
     IDENTIFIER_RE,
     QLIK_VARIABLE_RE,
     TABLE_OBJECT_TYPES,
@@ -51,6 +52,16 @@ def frontend_json_schema() -> dict[str, Any]:
     props["app"].update(_identifier_schema())
     for name in ("dimensions", "measures", "sheets"):
         props[name]["propertyNames"] = _identifier_schema()
+    props["retire_sheets"].update(
+        {
+            "uniqueItems": True,
+            "items": {"type": "string", "pattern": "^" + ENGINE_ID_RE.pattern + "$"},
+            "description": (
+                "Explicit previously-owned sheet IDs to destroy. Requires the separate "
+                "frontend_retire capability; omitting a sheet from sheets still conflicts."
+            ),
+        }
+    )
 
     defs = schema["$defs"]
     defs["SheetNavigationSpec"]["properties"]["sheet"].update(_identifier_schema())

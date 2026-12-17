@@ -343,7 +343,7 @@ A busy broker rejects new apply requests without queuing them. If a reply is los
 
 For a Git-tracked app with both a load script and native sheet definitions, see the [BI-as-code pilot](examples/BI-AS-CODE.md).
 
-To reuse one broker sign-in for guarded frontend writes, start it with `qlix connect NAME --url URL --frontend-write-app APP_UUID` (plus browser backend options if needed). Pass `--connection NAME` to `qlix dsl apply` along with all normal live-apply arguments, including `--base-url`, `--confirm-plan`, and `--artifacts-dir`. The broker independently verifies the endpoint, app, and reviewed plan before opening a fresh Engine socket in the existing browser. It then uses the normal live drift check and recovery journal. Reconnect clears the write scope. This option does not authorize script saves or reloads.
+To reuse one broker sign-in for guarded frontend writes, start it with `qlix connect NAME --url URL --frontend-write-app APP_UUID` (plus browser backend options if needed). A reviewed plan that contains an explicit `retire` action also needs the separate `--frontend-retire-app APP_UUID` scope; a plan with both creates/updates and retirement needs both scopes on that app. Pass `--connection NAME` to `qlix dsl apply` along with all normal live-apply arguments, including `--base-url`, `--confirm-plan`, and `--artifacts-dir`. The broker independently verifies the endpoint, app, and reviewed plan before opening a fresh Engine socket in the existing browser. It then uses the normal live drift check and recovery journal. Reconnect clears the frontend write and retirement scopes. These options do not authorize script saves or reloads.
 
 ```sh
 qlix dsl schema > frontend.schema.json
@@ -376,6 +376,14 @@ indentation. `--check` cannot be combined with `--summary` or `--output`.
 Compilation, field auditing, UI manifest generation, planning, and apply preview are offline. `dsl plan` exits 2 when the plan has conflicts (the JSON is still printed); scripts should also check that the JSON status is `reviewable` before passing the plan to apply. `validate-expressions` uses the named broker for metadata-only checks of expressions, fields, variables, and bookmarks. Use `qlix dsl ui-schema` to export the acceptance suite schema. To run a compiled manifest, use `qlix dsl ui-run manifest.json --driver /path/to/trusted-driver.mjs --output report.json` (requires Node.js). See the [example driver for an already authenticated Chromium tab](docs/ui-driver-cdp.md).
 
 The driver is executable local code, not a downloaded manifest dependency. It exports `async withTab({baseUrl, appId}, run)`, supplies an authenticated tab on the intended disposable app's sheet, awaits `run(tab)` once, and owns cleanup. The tab must expose `playwright`, `goto`, `reload`, `getAXState`, and `dev.logs` as used by the packaged runner. Keep driver stdout clear. The CLI writes a new private report and exits nonzero on assertion failure. It does not open a browser, start SSO, or manage Qlik slots on the driver's behalf; use a driver that reuses the authorized browser session. The Chromium driver is a repository example, not built into qlix. CI tests the adapter offline; the example guide records a separate live rehearsal on a disposable app.
+
+### Retire a sheet explicitly
+
+Sheet retirement is never inferred from absence. Remove the sheet from `sheets:` and list its pinned live ID under top-level `retire_sheets:` in the YAML. If a previously owned sheet is omitted without that directive, planning still reports a conflict and no write path reaches it. A retirement target must otherwise be absent from the desired specification and must be owned by the reviewed baseline.
+
+The plan reports a `retire` action with the sheet's descendants to destroy, and blocks on owned-property drift in the sheet or any descendant, live children missing from or added outside the baseline, or live inbound references from objects outside the retiring subtree. Apply journals the full sheet and descendants, destroys them deepest-first with `DestroyObject`, verifies that only the reviewed subtree disappeared, saves, and writes a new baseline with `retire_sheets` cleared. It does not cascade to unowned objects or provide arbitrary object or master deletion.
+
+A retirement plan needs the separate `frontend_retire` policy capability. A plan that also creates or updates needs `frontend_apply` as well. A pure retirement plan does not require `frontend_apply`. The browser broker equivalent is `--frontend-retire-app APP_UUID`. A completed directive may remain in the YAML: once the sheet is absent and no longer owned, replanning is a no-op.
 
 `dsl apply` defaults to an offline rehearsal against the exact reviewed plan. Only `--apply --confirm-plan HASH --base-url URL --artifacts-dir DIR` enables persistent writes. The endpoint must be the one reviewed by the operator: the plan binds the app ID, not the server. Without `--connection`, live apply opens its own browser session and requires the endpoint lease to be free. With `--connection NAME`, it reuses a broker explicitly enabled for frontend writes to that app. Coordinate with other users before ending a shared connection; do not run duplicate sign-ins or concurrent writers. The runtime checks for live drift, journals before mutation, saves and verifies, and writes a new ownership baseline; it does not provide automatic rollback. Start on a disposable app.
 
@@ -451,7 +459,8 @@ Exit **0** when there are no findings, **2** when any finding is present, and
 `unknown` list is not a clean bill of health: the audit did not look at those
 objects, and it only sees what the exporting identity could read. This is an
 audit, not a repair or deletion workflow. Keep the report out of Git and do not
-treat a finding, or its absence, as permission to destroy an object — a
+treat a finding, or its absence, as permission to destroy an object; explicit
+sheet retirement is a separate reviewed action with its own capability, and a
 successful `Destroy*` call is not proof of zero inbound references.
 
 ## Targets, policy, and read-only preflight
@@ -503,7 +512,7 @@ combined with `--target`.
 - Policy lives in `$XDG_CONFIG_HOME/qlix/policy.toml`, or at the absolute path in `QLIX_POLICY_FILE` for CI. A policy inside the Qlikfile's directory or Git worktree is refused.
 - SSO targets name an existing broker connection and its exact endpoint. The receiving broker re-checks that endpoint before opening an Engine session, so a reconnect between requests cannot redirect the check.
 - Direct targets name a `[direct.NAME]` profile or carry inline `engine_url`/`cert_dir`/`user_directory`/`user_id`/`connect_ip` settings. Every direct operation — reads included — requires `root.pem`, `client.pem` and `client_key.pem` to exist outside the tracked directory and the checkout, and to be owner-writable only; a checkout cannot name its own credentials.
-- Target-aware adapters implement `read`; the direct adapter also implements the guarded `script_save`, `reload`, and `frontend_apply` workflows below. Grants are independent of adapter support. Start with `read` and grant additional operations only where intended. `app check` never saves, reloads, or otherwise mutates the app. Transport identifies how to connect, not what an identity may do: trusted policy limits `qlix`, and Qlik enforces its own permissions. The [backlog](BACKLOG.md#architectural-principles) describes how guarded writes will extend this boundary.
+- Target-aware adapters implement `read`; the direct adapter also implements the guarded `script_save`, `reload`, `frontend_apply`, and separate `frontend_retire` workflows below. Grants are independent of adapter support. Start with `read` and grant additional operations only where intended. `app check` never saves, reloads, or otherwise mutates the app. Transport identifies how to connect, not what an identity may do: trusted policy limits `qlix`, and Qlik enforces its own permissions. The [backlog](BACKLOG.md#architectural-principles) describes how guarded writes will extend this boundary.
 
 See [the example manifest](examples/Qlikfile.toml) and [example policy](examples/policy.example.toml).
 
@@ -546,7 +555,7 @@ Use `read` to capture a private frontend review after reload. It binds the app U
 qlix app frontend-plan examples/Qlikfile.toml --target smoke --output "$WORK/frontend-review.json"
 ```
 
-Inspect the `plan` and confirm only the intended actions. After approving that exact review, grant `frontend_apply` and run:
+Inspect the `plan` and confirm only the intended actions. After approving that exact review, grant `frontend_apply` (or `frontend_retire` for a pure retirement plan; see [Retire a sheet explicitly](#retire-a-sheet-explicitly)) and run:
 
 ```sh
 qlix app frontend-apply examples/Qlikfile.toml --target smoke \

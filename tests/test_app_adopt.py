@@ -84,7 +84,7 @@ def test_adopted_baseline_turns_conflicts_into_reviewed_updates():
     assert _plan(doc, edited_spec)["summary"]["conflict"] == 3
     snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), APP)
     plan = _plan(doc, edited_spec, adopted)
-    assert plan["summary"] == {"create": 0, "update": 1, "noop": 2, "conflict": 0}
+    assert plan["summary"] == {"create": 0, "update": 1, "retire": 0, "noop": 2, "conflict": 0}
     (changed,) = [row for row in plan["entities"] if row["action"] == "update"]
     assert [entry["path"] for entry in changed["changes"]] == ["/qMetaDef/title"]
     assert "other-sheet" not in {row["id"] for row in plan["entities"]}
@@ -256,7 +256,7 @@ def test_0_5_2_baseline_planning_preserves_ownership(scenario):
         plan = plan_frontend(
             spec, snapshot, app_id=APP, library_snapshot=library, baseline=baseline
         )
-        assert plan["summary"] == {"create": 0, "update": 1, "noop": 2, "conflict": 0}
+        assert plan["summary"] == {"create": 0, "update": 1, "retire": 0, "noop": 2, "conflict": 0}
         result = run_apply(doc, (spec, snapshot, library, plan), baseline=baseline)
         assert doc.saves == 1 and doc.props[obj]["title"] == "Reviewed title"
         snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), APP)
@@ -274,7 +274,13 @@ def test_0_5_2_baseline_planning_preserves_ownership(scenario):
         if scenario == "drift":
             assert plan["status"] != "reviewable"
         else:
-            assert plan["summary"] == {"create": 0, "update": 0, "noop": 3, "conflict": 0}
+            assert plan["summary"] == {
+                "create": 0,
+                "update": 0,
+                "retire": 0,
+                "noop": 3,
+                "conflict": 0,
+            }
             result = run_apply(doc, (spec, snapshot, library, plan), baseline=baseline)
             assert result["baseline"] == baseline
             assert not result["saved"]
@@ -317,7 +323,7 @@ def test_0_5_2_table_and_dimension_noop_and_post_review_drift():
     doc.model_fields = ["SmokeStep", "SmokeValue"]
     snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), APP)
     plan = plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library, baseline=baseline)
-    assert plan["summary"] == {"create": 0, "update": 0, "noop": 5, "conflict": 0}
+    assert plan["summary"] == {"create": 0, "update": 0, "retire": 0, "noop": 5, "conflict": 0}
     result = run_apply(doc, (spec, snapshot, library, plan), baseline=baseline)
     assert result["baseline"] == baseline and not result["saved"]
     doc.props["native_contract__dim__step"]["qDim"]["qFieldDefs"] = ["Altered"]

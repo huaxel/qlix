@@ -199,7 +199,8 @@ qlix direct --profile work fields "$APP_ID"
 | `script lineage FILE` | Offline JSON report of literal tables, inputs, `STORE` outputs, `INCLUDE`s and `SET`/`LET` variables. Exits **2** when an include is missing or cyclic; unresolved variables or `RESIDENT` tables exit **0** unless `--strict`. |
 | `script reload-transient FILE --connection NAME --endpoint URL --anchor-app UUID --sha256 HEX [--expect EXPR=VALUE]` | Reload an operator-pinned script in a disposable QA session app. No save or persistent document open. |
 | `dsl compile` | Compiled JSON by default; `--check` is silent. Since 0.3.4, `--summary` prints a validated inventory and `--output` writes JSON to a new private file. |
-| `dsl plan` / `dsl apply` without `--apply` | JSON plan |
+| `dsl plan` / `dsl apply` without `--apply` | JSON plan, including any explicit `retire` action and its descendants |
+| `retire_sheets` (sheet YAML) | Explicit pinned sheet IDs to retire. Requires the separate `frontend_retire` capability (plus `frontend_apply` when the same plan creates or updates), refuses drift, unowned children and live inbound references, and never treats an omitted sheet as deletion. See [Retire a sheet explicitly](README.md#retire-a-sheet-explicitly). |
 | Successful live `dsl apply` | Text summary by default; `--json` returns status, app ID, review hash, save result, recovery directory and baseline path. Errors remain on stderr. |
 
 ## Inventory what an app already declares
@@ -324,6 +325,14 @@ without readback is uncertain. If a final check prevented `DoSave`,
 For a direct frontend apply, `reopen-unverified` means same-session readback
 passed, not that the reopened app matched. Check `saved` to see whether a save
 was acknowledged. Legacy `dsl apply` verifies in the writing session only.
+
+Direct frontend apply with an explicit `retire` action also checks that the
+retiring sheet's full subtree still matches the reviewed plan before each
+`DestroyObject`, journals the intended targets, and verifies after destruction
+that only those reviewed objects disappeared. A retirement failure is journaled
+like any other frontend attempt; there is no rollback. Only top-level sheets
+with no unowned children or live inbound references are retirable, and the plan
+requires the separate `frontend_retire` grant.
 
 For all four writers (script, reload, frontend, and variable creation), only
 `DoSave`'s empty result (`{}`) acknowledges a save. If the reply is lost or
@@ -496,9 +505,10 @@ Within sheet and master expressions only simple bracketed field names are checke
 Expressions with set analysis, expansions, or comments are skipped. Bare
 identifiers are not interpreted. These limits are listed under `unknown`.
 
-Deletion is **out of scope**. Do not treat a finding, or the absence of one, as
-permission to destroy an object: a successful `Destroy*` call is not proof of
-zero inbound references, and the export cannot see what it was not allowed to
+The audit does not delete. Do not treat a finding, or the absence of one, as
+permission to destroy an object: explicit sheet retirement is a separate reviewed
+action with its own capability, and a successful `Destroy*` call is not proof of
+zero inbound references. The export also cannot see what it was not allowed to
 read. Repair the app through a reviewed plan, not from this report.
 
 The report goes to stdout only and may contain object titles. Redirect it with a
