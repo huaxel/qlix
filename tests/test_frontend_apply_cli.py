@@ -82,6 +82,51 @@ def test_lost_broker_reply_keeps_recovery_directory(
     assert kept.is_dir()
 
 
+def _retire_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = {
+        "status": "reviewable",
+        "planHash": "hash",
+        "entities": [{"id": "old", "kind": "sheet", "action": "retire"}],
+    }
+    monkeypatch.setattr(frontend_apply, "load_plan_json", lambda _: plan)
+    monkeypatch.setattr(frontend_apply, "plan_frontend", lambda *a, **k: plan)
+
+
+@pytest.mark.usefixtures("offline_plan")
+def test_retirement_without_a_broker_is_refused_before_any_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _retire_plan(monkeypatch)
+
+    def no_session(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("unscoped retirement must not open an Engine session")
+
+    monkeypatch.setattr(frontend_apply, "execute", no_session)
+    args = _args(tmp_path)
+    args.connection = None
+    assert frontend_apply.run(args) == 1
+    err = capsys.readouterr().err
+    assert "--frontend-retire-app" in err and "frontend_retire" in err
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.usefixtures("offline_plan")
+def test_retirement_through_a_broker_is_left_to_its_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _retire_plan(monkeypatch)
+    sent: list[str] = []
+
+    def reply(*args: Any, **kwargs: Any) -> Any:
+        sent.append(kwargs["op"])
+        (Path(kwargs["recovery_dir"]) / "baseline.json").write_text("{}")
+        return {"saved": True}
+
+    monkeypatch.setattr(frontend_apply.broker, "ask", reply)
+    assert frontend_apply.run(_args(tmp_path)) == 0
+    assert sent == ["apply_frontend"]
+
+
 @pytest.mark.parametrize("reply", [b"\xff", b"{", b"[]", b"{}", b'{"error":"x","result":null}'])
 def test_invalid_broker_reply_leaves_apply_outcome_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: bytes
