@@ -47,6 +47,21 @@ def engine_functions():
         ("str MatchingFields ([field_name[, containing_field_name[, ...]]])", (0, None)),
         ("any If (condition, then, else)", (3, 3)),
         ("dual Date (expr [, format_code])", (1, 2)),
+        # Verbatim from a live GetFunctions (Engine 12.2561.21): stacked and [ALL]
+        # aggregation modifiers, and slots prefixed with a type word.
+        ("num Sum ([DISTINCT][ALL][TOTAL] expr)", (1, 1)),
+        ("int Count ([DISTINCT][ALL][TOTAL] expr)", (1, 1)),
+        ("num Max ([ALL][TOTAL] expr [, rank])", (1, 2)),
+        ("num Fractile ([TOTAL][ALL][DISTINCT] expr, fraction)", (2, 2)),
+        ("str Concat ([DISTINCT][TOTAL] string [, delimiter [, sort_weight]])", (1, 3)),
+        ("dual FirstSortedValue ([DISTINCT][ALL][TOTAL] value, sort_weight [, rank])", (2, 3)),
+        ("dual Column (int ColumnNo)", (1, 1)),
+        (
+            "bool InMonths (int n_months, timestamp, base_date, period_no "
+            "[, first_month_of_year=1])",
+            (4, 5),
+        ),
+        ("dual MonthsEnd (int n_months, date [, period_no = 0 [, first_month_of_year=1]])", (2, 4)),
     ],
 )
 def test_parse_arity_optional_and_variadic_groups(signature, expected):
@@ -71,6 +86,9 @@ def test_parse_arity_optional_and_variadic_groups(signature, expected):
         "num Example (text, format='a,b')",
         "num Example (x | y)",
         "num Example (x, ..., last)",
+        "dual Aggr ([DISTINCT][NODISTINCT] expr, (dim_and_sort), ...)",
+        "num Example (int a b)",
+        "num Example (text format)",
     ],
 )
 def test_parse_arity_returns_none_when_unclear(signature):
