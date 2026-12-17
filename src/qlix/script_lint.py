@@ -34,6 +34,7 @@ LIMITATIONS = [
     "Static text analysis only: no Engine syntax check, reload, or data validation.",
     "Only explicit leading QVD path prefixes can be assumed; other dynamic paths are not resolved.",
     "Calls containing dollar-sign expansions are not checked for arity or argument types.",
+    "The variable name in $(name(args)) and TRACE text outside $(...) are not treated as function calls.",
     "RESIDENT type evidence is limited to direct field passthrough from a simple preceding LOAD.",
     "Field types come only from readable QVD headers; lib:// sources need explicit bindings.",
     "A function absent from both the reference and the script-function list is a warning.",
@@ -68,6 +69,23 @@ SCRIPT_ONLY_FUNCTIONS = frozenset(
         "RecNo",
         "RowNo",
         "NoOfRows",
+        # File, table, counter and evaluation functions absent from a live
+        # GetFunctions (Engine 12.2561.21) yet documented for the load script.
+        "FileBaseName",
+        "FileDir",
+        "FileExtension",
+        "FileName",
+        "FilePath",
+        "FileSize",
+        "FileTime",
+        "FileList",
+        "DirList",
+        "TableName",
+        "TableNumber",
+        "AutoNumber",
+        "AutoNumberHash128",
+        "AutoNumberHash256",
+        "Evaluate",
     )
 )
 
@@ -82,6 +100,7 @@ _KEYWORDS = frozenset(
         "WHERE",
         "RESIDENT",
         "INLINE",
+        "AUTOGENERATE",
         "GROUP",
         "ORDER",
         "BY",
@@ -213,6 +232,10 @@ def tokenize(text: str) -> list[Token]:
     line = 1
     line_start = 0
     length = len(text)
+    # TRACE text is unquoted prose up to `;`: an apostrophe in it is literal and
+    # must not open a string. Only its `$(...)` expansions are tokenized.
+    trace_text = False
+    expansion_depth = 0
     while index < length:
         char = text[index]
         if char == "\n":
@@ -223,6 +246,19 @@ def tokenize(text: str) -> list[Token]:
         if char in " \t\r\f\v":
             index += 1
             continue
+        if trace_text and expansion_depth == 0:
+            if char == ";":
+                trace_text = False
+            elif char == "$" and index + 1 < length and text[index + 1] == "(":
+                column = index - line_start + 1
+                tokens.append(Token("punct", "$", line, column, index, index + 1))
+                tokens.append(Token("punct", "(", line, column + 1, index + 1, index + 2))
+                expansion_depth = 1
+                index += 2
+                continue
+            else:
+                index += 1
+                continue
         if char == "/" and index + 1 < length and text[index + 1] == "/":
             while index < length and text[index] != "\n":
                 index += 1
@@ -280,11 +316,38 @@ def tokenize(text: str) -> list[Token]:
             index += 1
             while index < length and _IDENT_BODY.match(text[index]):
                 index += 1
-            tokens.append(Token("ident", text[start:index], line, column, start, index))
+            word = text[start:index]
+            if not trace_text and word.upper() == "TRACE" and _starts_statement(tokens, line):
+                trace_text = True
+            tokens.append(Token("ident", word, line, column, start, index))
             continue
+        if trace_text and char in "()":
+            expansion_depth += 1 if char == "(" else -1
+        elif trace_text and char == ";":
+            # A malformed, unclosed expansion must not keep later code in TRACE mode.
+            trace_text, expansion_depth = False, 0
         tokens.append(Token("punct", char, line, column, start, index + 1))
         index += 1
     return tokens
+
+
+def _starts_statement(tokens: Sequence[Token], line: int) -> bool:
+    """Whether a word on `line` begins a statement, given the tokens before it.
+
+    Control statements (END IF, LOOP, NEXT x, END SUB, END SWITCH) may end at a
+    newline instead of `;`. A word that merely begins a line is not enough: a
+    field list can put a field name there.
+    """
+    if not tokens:
+        return True
+    last = tokens[-1]
+    if last.value == ";" or last.value.upper() in {"THEN", "ELSE", "DO"}:
+        return True
+    if last.line == line:
+        return False
+    if last.value.upper() in {"IF", "SUB", "SWITCH", "LOOP", "NEXT"}:
+        return True
+    return len(tokens) >= 2 and tokens[-2].value.upper() == "NEXT" and tokens[-2].line == last.line
 
 
 def _statements(tokens: Sequence[Token]) -> Iterable[list[Token]]:
@@ -385,6 +448,11 @@ def find_calls(tokens: Sequence[Token]) -> list[Call]:
                 and tokens[index - 1].kind == "ident"
                 and tokens[index - 1].value.upper() in {"CALL", "SUB"}
             )
+            # `$(name(args))` expands a parameterized variable, never a function.
+            # Calls inside its arguments are still visited on later iterations.
+            and not _opens_expansion(tokens, index)
+            # No script function name contains a dot; `x.QVD (qvd)` is a path.
+            and "." not in token.value
             and index + 1 < len(tokens)
             and tokens[index + 1].kind == "punct"
             and tokens[index + 1].value == "("
@@ -421,6 +489,21 @@ def find_calls(tokens: Sequence[Token]) -> list[Call]:
             continue
         index += 1
     return calls
+
+
+def _opens_expansion(tokens: Sequence[Token], index: int) -> bool:
+    """Whether the identifier at index is the name directly after `$(`."""
+    if index < 2:
+        return False
+    dollar, paren = tokens[index - 2], tokens[index - 1]
+    return (
+        dollar.kind == "punct"
+        and dollar.value == "$"
+        and paren.kind == "punct"
+        and paren.value == "("
+        and paren.start == dollar.end
+        and tokens[index].start == paren.end
+    )
 
 
 def _matching_paren(tokens: Sequence[Token], opening: int) -> int | None:

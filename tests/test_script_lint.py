@@ -104,6 +104,122 @@ FROM [orders.qvd] (qvd);
     assert "fAbs" in report["findings"][0]["message"]
 
 
+def test_script_only_file_and_table_functions_are_known(tmp_path):
+    # The Engine catalogue (GetFunctions, Engine 12.2561.21) omits these script functions.
+    script = """\
+FOR EACH vFile IN FileList('lib://Data/*.qvd')
+  Files:
+  LOAD FileBaseName() AS Base, FileName() AS Name, FileDir() AS Dir,
+       FileExtension() AS Ext, FilePath() AS Path, FileSize('$(vFile)') AS Size,
+       FileTime('$(vFile)') AS Modified, AutoNumber(Key) AS Id,
+       AutoNumberHash128(A, B) AS H128, AutoNumberHash256(A, B) AS H256
+  FROM [orders.qvd] (qvd);
+NEXT vFile
+FOR EACH vDir IN DirList('lib://Data/*')
+NEXT vDir
+LET vTables = TableName(0) & TableNumber('Files') & Evaluate('1+1');
+"""
+    qvd(tmp_path)
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    assert "unknown_function" not in codes(report)
+
+
+def test_parameterized_variable_expansion_is_not_a_function_call(tmp_path):
+    # Verbatim shape from a production script: a SET macro called as $(name(args)).
+    script = """\
+SET fFHAmount=If(Len(Trim($1)&'')=0,0,Num#($1,'#,##0.##','.',','));
+T:
+LOAD $(fFHAmount(TCA_AMOUNT_TOTAL)) + $(fFHAmount(TCA_AMOUNT_AGGLO)) AS Amount,
+     $(fUndefinedHere(X)) AS FromInclude,
+     $(fWrap(fAbs(1, 2))) AS StillChecked,
+     $(=Bogus(1)) AS EvaluatedExpansion
+FROM [orders.qvd] (qvd);
+"""
+    qvd(tmp_path)
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    unknown = [f["message"] for f in report["findings"] if f["code"] == "unknown_function"]
+    assert not any(name in " ".join(unknown) for name in ("fFHAmount", "fUndefined", "fWrap"))
+    # The exemption covers only the variable name: calls in its arguments and
+    # functions inside a $(=...) expression are still checked.
+    assert any("Bogus" in message for message in unknown)
+    assert "arity_mismatch" in codes(report)
+
+
+def test_trace_text_is_prose_but_its_expansions_are_checked(tmp_path):
+    # Verbatim shapes from production scripts: TRACE text is unquoted free text.
+    script = """\
+TRACE [RC] per-year assessed totals (Annee:Recette=Montant): $(vTotals);
+Trace >>> END 02_Mappings (elapsed): $(Interval(Now(1) - vTimer, 'hh:mm:ss')) <<<;
+Trace   - Tax Calculations (z030c): $(=Bogus(1));
+TRACE nested $(fWrap(fAbs(1, 2)));
+"""
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    unknown = " ".join(f["message"] for f in report["findings"] if f["code"] == "unknown_function")
+    for prose in ("totals", "_Mappings", "Calculations"):
+        assert f"'{prose}'" not in unknown
+    assert "'Bogus'" in unknown and "'Now'" in unknown
+    assert "arity_mismatch" in codes(report)
+
+
+def test_apostrophe_in_trace_text_does_not_hide_later_calls(tmp_path):
+    # Verbatim shape from a production script: an apostrophe in unquoted TRACE text
+    # used to open a string, inverting quote state for the rest of the file.
+    script = """\
+IF vCount > 0 THEN
+    Trace [INFO] Détails des clés d'objet dupliquées ($(vCount) lignes).;
+END IF
+T:
+LOAD 'Ghost BP ID has invalid length (expected 10 digits)' AS Issue,
+     fAbs(1, 2) AS Broken
+FROM [orders.qvd] (qvd);
+"""
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    assert [f["code"] for f in report["findings"]] == ["arity_mismatch"]
+    assert report["findings"][0]["line"] == 6
+
+
+def test_trace_after_newline_terminated_control_statement(tmp_path):
+    script = """\
+IF 1 = 1 THEN
+    LET x = 1;
+End If
+Trace >>> END 05_Finalize (elapsed) can't stop;
+FOR EACH v IN 'a', 'b'
+NEXT v
+Trace done (all);
+T:
+LOAD Id,
+     Trace,
+     fAbs(1, 2) AS Broken
+FROM [orders.qvd] (qvd);
+"""
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    # Prose is skipped; a field named Trace inside a LOAD list is not TRACE text.
+    assert [(f["code"], f["line"]) for f in report["findings"]] == [("arity_mismatch", 11)]
+
+
+def test_unclosed_trace_expansion_does_not_swallow_later_code(tmp_path):
+    # Without the reset, the stray `)` would close the unclosed expansion and
+    # resume TRACE prose mode, hiding fAbs from the linter.
+    script = (
+        "TRACE broken $(vX;\nT:\nLOAD Id) AS A, fAbs(1, 2) AS Broken\nFROM [orders.qvd] (qvd);\n"
+    )
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    assert [(f["code"], f["line"]) for f in report["findings"]] == [("arity_mismatch", 3)]
+
+
+def test_unbracketed_file_after_expansion_is_not_a_call(tmp_path):
+    script = "T:\nLOAD * FROM $(vQvdRaw)DFMCA_FORMS.QVD (qvd);\n"
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    assert "unknown_function" not in codes(report)
+
+
+def test_autogenerate_is_a_keyword_not_a_function(tmp_path):
+    script = "T:\nLOAD 1 AS One\n    AUTOGENERATE(1);\nU:\nLOAD 2 AS Two AutoGenerate (5);\n"
+    report = lint_script(script, base_dir=tmp_path, reference=reference())
+    assert "unknown_function" not in codes(report)
+
+
 def test_arity_mismatch_is_an_error(tmp_path):
     script = "T:\nLOAD fAbs(1, 2) AS A FROM [orders.qvd] (qvd);\n"
     qvd(tmp_path)
