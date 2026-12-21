@@ -499,6 +499,36 @@ inventory` command reads app structure like `app scaffold-sheet` does, but they
 answer different questions — inventory reports masters/variables for a human,
 while the scaffold writes sheet YAML for adoption.
 
+## Decision C — the Engine's saved form is not part of the claim
+
+Adoption compares a declaration with the object the Engine saved. Those are not the
+same text: the Engine recomputes some properties from the object's geometry, adds
+per-member defaults, drops presentation values it considers unset, and drops the inline
+mirror that a library master already supplies. Requiring both texts to be equal made an
+app that qlix itself deployed unadoptable once the app was re-saved: on
+a second production app on 2026-12-21,
+read-only adoption reported 85 of 333 declared entities as `differs`, carrying 465 leaf
+differences of which 455 were Engine-owned and none behavioural — so `app adopt` could
+never write a baseline and the frontend layer could not be applied at all.
+
+Three rules, each measured on that app:
+
+| Rule | Properties | Claim |
+| --- | --- | --- |
+| Recomputed from geometry | `qInitialDataFetch`, `qInterColumnSortOrder` | none: not compared in either direction |
+| Engine default, or added per member | `qOtherLabel`, `qTotalLabel`, `othersLabel`, `qSortByAscii`, `autoSort`, `numFormatFromTemplate`, `quarantine`; inside `qMiniChartDef`: `qNullSuppression`, `qSuppressOther` | presence is free; a value stored on both sides must still agree, so a different one fails |
+| Library mirror | `qOtherTotalSpec`, `measureAxis`, `conditionalColoring`, `isCustomFormatted`, `qNumFormat`, `showTitles`, `showDetails`, `subtitle`, `footnote`, `disableNavMenu` | presence is free where the object declares `qLibraryId`, or a `qListObjectDef.qLibraryId`; the master stays owned and is compared in full as its own target |
+
+Everything else still requires exact dictionary keys inside arrays, so a declaration
+that adds, drops or reorders an owned property keeps the previous `differs`. The same
+names outside their Engine-owned home stay claims: `qNullSuppression` and
+`qSuppressOther` on a chart object or a counted dimension are author settings, and
+`showTitles` on an object with no library mirror is a claim.
+
+After the change the same app reads 330 matches, 2 missing and 1 differs, and the three
+outstanding differences are the ones the declaration actually asks for: a new measure, a
+new pivot, and one sheet whose cells were rearranged.
+
 ## Still open after this slice
 
 - **404 top-level cells remain unmanaged** in the current export. They include
@@ -508,7 +538,9 @@ while the scaffold writes sheet YAML for adoption.
 - **A live write rehearsal** on a disposable app, not this production app. All
   observed app checks so far are read-only adopt/plan operations.
 - **Array merge/write behavior still needs a live rehearsal.** Adoption and
-  scaffold generation require exact dictionary keys within arrays. At apply time,
+  scaffold generation require exact dictionary keys within arrays, apart from the
+  Engine-owned properties of [Decision C](#decision-c--the-engines-saved-form-is-not-part-of-the-claim).
+  At apply time,
   the planner recursively merges same-order arrays only when every member has a
   unique stable identity (`qLibraryId`, object ID, action identity, field list, or
   measure expression) and that identity agrees across desired/current/baseline;

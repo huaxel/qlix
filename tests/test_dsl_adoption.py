@@ -1870,3 +1870,132 @@ def test_0_5_2_reordered_desired_objects_refused_before_planning():
     spec = parse_spec(data)
     with pytest.raises(PlanningError, match="sheet cell order"):
         _resolve_baseline(baseline, baseline["appId"], spec, _target_index(compile_spec(spec)))
+
+
+def test_engine_layout_properties_are_never_claimed():
+    """Pagination and column ordering follow the object's geometry, not the spec."""
+    expected = {
+        "qHyperCubeDef": {
+            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 8, "qWidth": 2}],
+            "qInterColumnSortOrder": [0, 1],
+            "qMeasures": [],
+        }
+    }
+    actual = {
+        "qHyperCubeDef": {
+            "qInitialDataFetch": [{"qTop": 0, "qLeft": 0, "qHeight": 20, "qWidth": 1}],
+            "qInterColumnSortOrder": [],
+            "qMeasures": [],
+        }
+    }
+    assert matches_declared_preserving_atomic_lists(expected, actual)
+
+
+def test_engine_added_dimension_defaults_are_not_claimed():
+    expected = {
+        "qDimensions": [
+            {
+                "qLibraryId": "dim",
+                "qDef": {"qFieldDefs": ["Annee"], "qSortCriterias": [{"qSortByNumeric": 1}]},
+            }
+        ]
+    }
+    actual = {
+        "qDimensions": [
+            {
+                "qLibraryId": "dim",
+                "qOtherLabel": {},
+                "qTotalLabel": "",
+                "qOtherTotalSpec": {},
+                "qDef": {
+                    "qFieldDefs": ["Annee"],
+                    "othersLabel": "Autres",
+                    "qSortCriterias": [{"qSortByNumeric": 1, "qSortByAscii": 1}],
+                },
+            }
+        ]
+    }
+    assert matches_declared_preserving_atomic_lists(expected, actual)
+
+
+def test_engine_added_measure_defaults_are_not_claimed():
+    expected = {"qMeasures": [{"qLibraryId": "meas", "qDef": {"qDef": "Sum(Montant)"}}]}
+    actual = {
+        "qMeasures": [
+            {
+                "qLibraryId": "meas",
+                "qDef": {
+                    "qDef": "Sum(Montant)",
+                    "autoSort": True,
+                    "numFormatFromTemplate": True,
+                    "quarantine": {},
+                },
+            }
+        ]
+    }
+    assert matches_declared_preserving_atomic_lists(expected, actual)
+
+
+def test_mini_chart_suppression_defaults_are_not_claimed():
+    expected = {
+        "qMeasures": [
+            {
+                "qDef": {"qDef": "1"},
+                "qMiniChartDef": {
+                    "qMaxNumberPoints": -1,
+                    "qOtherTotalSpec": {"qSuppressOther": True},
+                    "qNullSuppression": True,
+                },
+            }
+        ]
+    }
+    actual = {
+        "qMeasures": [
+            {
+                "qDef": {"qDef": "1"},
+                "qMiniChartDef": {"qMaxNumberPoints": -1, "qOtherTotalSpec": {}},
+            }
+        ]
+    }
+    assert matches_declared_preserving_atomic_lists(expected, actual)
+    # The same name on a chart dimension is the author's setting, so it stays a claim.
+    chart = {"qHyperCubeDef": {"qDimensions": [{"qNullSuppression": True}]}}
+    pruned = {"qHyperCubeDef": {"qDimensions": [{}]}}
+    assert not matches_declared_preserving_atomic_lists(chart, pruned)
+
+
+def test_library_mirror_omissions_are_not_claimed_but_inline_ones_are():
+    declared = {
+        "qMeasures": [
+            {
+                "qLibraryId": "meas",
+                "qDef": {"qDef": "Sum(Montant)", "qNumFormat": {"qType": "M"}},
+            }
+        ]
+    }
+    pruned = {"qMeasures": [{"qLibraryId": "meas", "qDef": {"qDef": "Sum(Montant)"}}]}
+    assert matches_declared_preserving_atomic_lists(declared, pruned)
+    inline = {"qMeasures": [{"qDef": {"qDef": "Sum(Montant)", "qNumFormat": {"qType": "M"}}}]}
+    inline_pruned = {"qMeasures": [{"qDef": {"qDef": "Sum(Montant)"}}]}
+    assert not matches_declared_preserving_atomic_lists(inline, inline_pruned)
+
+
+def test_filter_child_presentation_defaults_are_not_claimed():
+    declared = {
+        "qListObjectDef": {"qLibraryId": "dim", "qOtherTotalSpec": {}},
+        "showTitles": True,
+        "showDetails": False,
+        "subtitle": "",
+        "footnote": "",
+        "disableNavMenu": False,
+    }
+    pruned = {"qListObjectDef": {"qLibraryId": "dim"}}
+    assert matches_declared_preserving_atomic_lists(declared, pruned)
+    # An object that declares its own properties keeps them as a claim.
+    assert not matches_declared_preserving_atomic_lists({"showTitles": True}, {})
+
+
+def test_a_stored_engine_default_value_must_still_agree():
+    declared = {"qDimensions": [{"qLibraryId": "dim", "qDef": {"othersLabel": "Autres"}}]}
+    differing = {"qDimensions": [{"qLibraryId": "dim", "qDef": {"othersLabel": "Others"}}]}
+    assert not matches_declared_preserving_atomic_lists(declared, differing)

@@ -123,6 +123,81 @@ def numbers_equivalent(left: Any, right: Any) -> bool:
     return left == right
 
 
+#: Properties the Engine recalculates when it saves an object. Pagination follows the
+#: object's pixel geometry and column ordering follows the rendered layout, so a
+#: declared value cannot survive a save and is never part of an ownership claim.
+#: Measured on a deployed app (2026-12-21): every cube and list object came back with a
+#: different ``qInitialDataFetch`` page size, and six pivots gained sort entries.
+ENGINE_LAYOUT_KEYS = frozenset({"qInitialDataFetch", "qInterColumnSortOrder"})
+
+#: Properties the Engine adds to list members on save, or omits when the value it would
+#: store is the documented default. Presence is therefore not a claim: a value the
+#: Engine did store is still compared, and a different one fails.
+#: Measured on a deployed app (2026-12-21): 86 cube dimensions returned ``qOtherLabel``,
+#: ``qTotalLabel``, ``qDef.othersLabel`` and ``qDef.qSortCriterias.qSortByAscii`` that
+#: were never declared; 180 table measures dropped ``qMiniChartDef.qNullSuppression``
+#: and ``qMiniChartDef.qOtherTotalSpec.qSuppressOther``; 10 filter-pane children dropped
+#: every presentation default.
+#: Mini-chart defaults belong here too, but only inside ``qMiniChartDef``: the same names
+#: on a chart object are an author's null-suppression setting, which stays a claim.
+ENGINE_DEFAULT_KEYS = frozenset(
+    {
+        "qOtherLabel",
+        "qTotalLabel",
+        "othersLabel",
+        "qSortByAscii",
+        "autoSort",
+        "numFormatFromTemplate",
+        "quarantine",
+    }
+)
+
+#: Properties a library master supplies, so the Engine drops the inline mirror when it
+#: saves the object. The mirror is compared for the keys both sides carry; the master is
+#: owned as its own target and compared in full.
+#: Measured on a deployed app (2026-12-21): five KPI measures lost the inline
+#: ``qNumFormat``, ``measureAxis``, ``conditionalColoring`` and ``isCustomFormatted``
+#: that duplicated their master, and ten filter-pane children lost their title settings.
+LIBRARY_MIRROR_KEYS = frozenset(
+    {
+        "qOtherTotalSpec",
+        "measureAxis",
+        "conditionalColoring",
+        "isCustomFormatted",
+        "qNumFormat",
+        "showTitles",
+        "showDetails",
+        "subtitle",
+        "footnote",
+        "disableNavMenu",
+    }
+)
+
+
+def _is_library_mirror(value: dict[str, Any]) -> bool:
+    """True when a property dict renders a master instead of declaring itself."""
+    if value.get("qLibraryId"):
+        return True
+    list_object = value.get("qListObjectDef")
+    return isinstance(list_object, dict) and bool(list_object.get("qLibraryId"))
+
+
+def _engine_default_keys(path: tuple[str, ...]) -> frozenset[str]:
+    """Properties the Engine may omit at this property path, on top of the shared set."""
+    if path[-1:] == ("qMiniChartDef",):
+        return _MINI_CHART_DEFAULTS
+    if path[-2:] == ("qMiniChartDef", "qOtherTotalSpec"):
+        return _MINI_CHART_TOTAL_DEFAULTS
+    return frozenset()
+
+
+#: The 180 table measures measured on 2026-12-21 returned ``qMiniChartDef`` without the
+#: suppression defaults the compiler writes, so the saved sparkline is not the declared
+#: one. The Engine keeps the author's ``qDef`` and drops only these two defaults.
+_MINI_CHART_DEFAULTS = frozenset({"qNullSuppression"})
+_MINI_CHART_TOTAL_DEFAULTS = frozenset({"qSuppressOther"})
+
+
 def _matches_declared(
     expected: Any,
     actual: Any,
@@ -130,11 +205,20 @@ def _matches_declared(
     strict_arrays: bool,
     in_list: bool = False,
     property_name: str | None = None,
+    library_mirror: bool = False,
+    path: tuple[str, ...] = (),
 ) -> bool:
     if isinstance(expected, dict):
         if not isinstance(actual, dict):
             return False
-        keys = expected.keys() - GENERATED_OBJECT_KEYS
+        mirror = library_mirror or _is_library_mirror(expected)
+        optional = (
+            ENGINE_DEFAULT_KEYS
+            | _engine_default_keys(path)
+            | (LIBRARY_MIRROR_KEYS if mirror else frozenset())
+        )
+        uncompared = GENERATED_OBJECT_KEYS | ENGINE_LAYOUT_KEYS | optional
+        keys = expected.keys() - uncompared
         # Qlik may omit the documented false default when returning a counted
         # dimension limit. A missing value is not equivalent to true or null.
         if (
@@ -143,10 +227,10 @@ def _matches_declared(
             and expected.get("qSuppressOther") is False
             and "qSuppressOther" not in actual
         ):
-            keys.remove("qSuppressOther")
-        if strict_arrays and in_list and keys != actual.keys() - GENERATED_OBJECT_KEYS:
+            keys.discard("qSuppressOther")
+        if strict_arrays and in_list and keys != actual.keys() - uncompared:
             return False
-        return all(
+        declared_values_hold = all(
             key in actual
             and _matches_declared(
                 expected[key],
@@ -154,15 +238,39 @@ def _matches_declared(
                 strict_arrays=strict_arrays,
                 in_list=in_list,
                 property_name=key,
+                library_mirror=mirror,
+                path=path + (key,),
             )
             for key in keys
+        )
+        # A property the Engine skipped, or one only the Engine stores, is not a claim;
+        # a value present on both sides still has to agree.
+        shared_optional = (expected.keys() & optional) & actual.keys()
+        return declared_values_hold and all(
+            _matches_declared(
+                expected[key],
+                actual[key],
+                strict_arrays=strict_arrays,
+                in_list=in_list,
+                property_name=key,
+                library_mirror=mirror,
+                path=path + (key,),
+            )
+            for key in shared_optional
         )
     if isinstance(expected, list):
         return (
             isinstance(actual, list)
             and len(expected) == len(actual)
             and all(
-                _matches_declared(left, right, strict_arrays=strict_arrays, in_list=True)
+                _matches_declared(
+                    left,
+                    right,
+                    strict_arrays=strict_arrays,
+                    in_list=True,
+                    library_mirror=library_mirror,
+                    path=path,
+                )
                 for left, right in zip(expected, actual, strict=True)
             )
         )
