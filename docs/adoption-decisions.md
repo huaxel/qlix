@@ -516,7 +516,7 @@ Three rules, each measured on that app:
 | Rule | Properties | Claim |
 | --- | --- | --- |
 | Recomputed from geometry | `qInitialDataFetch`, `qInterColumnSortOrder` | none: not compared in either direction |
-| Engine default, or added per member | `qOtherLabel`, `qTotalLabel`, `othersLabel`, `qSortByAscii`, `autoSort`, `numFormatFromTemplate`, `quarantine`; inside `qMiniChartDef`: `qNullSuppression`, `qSuppressOther` | presence is free; a value stored on both sides must still agree, so a different one fails |
+| Engine default, or added per member, **inside `qHyperCubeDef` or `qListObjectDef`** | `qOtherLabel`, `qTotalLabel`, `othersLabel`, `qSortByAscii`, `autoSort`, `numFormatFromTemplate`, `quarantine`; inside `qMiniChartDef`: `qNullSuppression`, `qSuppressOther` | presence is free; a value stored on both sides must still agree, so a different one fails |
 | Library mirror | `qOtherTotalSpec`, `measureAxis`, `conditionalColoring`, `isCustomFormatted`, `qNumFormat`, `showTitles`, `showDetails`, `subtitle`, `footnote`, `disableNavMenu` | presence is free where the object declares `qLibraryId`, or a `qListObjectDef.qLibraryId`; the master stays owned and is compared in full as its own target |
 
 Everything else still requires exact dictionary keys inside arrays, so a declaration
@@ -528,6 +528,16 @@ names outside their Engine-owned home stay claims: `qNullSuppression` and
 After the change the same app reads 330 matches, 2 missing and 1 differs, and the three
 outstanding differences are the ones the declaration actually asks for: a new measure, a
 new pivot, and one sheet whose cells were rearranged.
+
+The classes were then audited by mutation rather than by reading: every declared leaf of
+that app was changed and re-compared, 27 597 probes in all. The first run found a real
+over-reach — a name-only rule made `color.formatting.numFormatFromTemplate` uncomparable
+on 77 objects, because it shares a name with the measure default the Engine adds inside a
+cube — so the per-member defaults are now scoped to `qHyperCubeDef` and `qListObjectDef`.
+On the re-run, a changed value is caught everywhere the Engine stored a value; the only
+value changes tolerated are under pagination, column ordering and the mini-chart
+definition, and the 50 remaining tolerances are properties the Engine stored nothing for,
+where there is by definition nothing to compare against.
 
 ## Still open after this slice
 

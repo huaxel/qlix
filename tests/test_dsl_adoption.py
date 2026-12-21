@@ -1893,45 +1893,53 @@ def test_engine_layout_properties_are_never_claimed():
 
 def test_engine_added_dimension_defaults_are_not_claimed():
     expected = {
-        "qDimensions": [
-            {
-                "qLibraryId": "dim",
-                "qDef": {"qFieldDefs": ["Annee"], "qSortCriterias": [{"qSortByNumeric": 1}]},
-            }
-        ]
+        "qHyperCubeDef": {
+            "qDimensions": [
+                {
+                    "qLibraryId": "dim",
+                    "qDef": {"qFieldDefs": ["Annee"], "qSortCriterias": [{"qSortByNumeric": 1}]},
+                }
+            ]
+        }
     }
     actual = {
-        "qDimensions": [
-            {
-                "qLibraryId": "dim",
-                "qOtherLabel": {},
-                "qTotalLabel": "",
-                "qOtherTotalSpec": {},
-                "qDef": {
-                    "qFieldDefs": ["Annee"],
-                    "othersLabel": "Autres",
-                    "qSortCriterias": [{"qSortByNumeric": 1, "qSortByAscii": 1}],
-                },
-            }
-        ]
+        "qHyperCubeDef": {
+            "qDimensions": [
+                {
+                    "qLibraryId": "dim",
+                    "qOtherLabel": {},
+                    "qTotalLabel": "",
+                    "qOtherTotalSpec": {},
+                    "qDef": {
+                        "qFieldDefs": ["Annee"],
+                        "othersLabel": "Autres",
+                        "qSortCriterias": [{"qSortByNumeric": 1, "qSortByAscii": 1}],
+                    },
+                }
+            ]
+        }
     }
     assert matches_declared_preserving_atomic_lists(expected, actual)
 
 
 def test_engine_added_measure_defaults_are_not_claimed():
-    expected = {"qMeasures": [{"qLibraryId": "meas", "qDef": {"qDef": "Sum(Montant)"}}]}
+    expected = {
+        "qHyperCubeDef": {"qMeasures": [{"qLibraryId": "meas", "qDef": {"qDef": "Sum(Montant)"}}]}
+    }
     actual = {
-        "qMeasures": [
-            {
-                "qLibraryId": "meas",
-                "qDef": {
-                    "qDef": "Sum(Montant)",
-                    "autoSort": True,
-                    "numFormatFromTemplate": True,
-                    "quarantine": {},
-                },
-            }
-        ]
+        "qHyperCubeDef": {
+            "qMeasures": [
+                {
+                    "qLibraryId": "meas",
+                    "qDef": {
+                        "qDef": "Sum(Montant)",
+                        "autoSort": True,
+                        "numFormatFromTemplate": True,
+                        "quarantine": {},
+                    },
+                }
+            ]
+        }
     }
     assert matches_declared_preserving_atomic_lists(expected, actual)
 
@@ -1998,4 +2006,22 @@ def test_filter_child_presentation_defaults_are_not_claimed():
 def test_a_stored_engine_default_value_must_still_agree():
     declared = {"qDimensions": [{"qLibraryId": "dim", "qDef": {"othersLabel": "Autres"}}]}
     differing = {"qDimensions": [{"qLibraryId": "dim", "qDef": {"othersLabel": "Others"}}]}
+    assert not matches_declared_preserving_atomic_lists(declared, differing)
+
+
+def test_a_cube_member_default_is_not_a_general_dictionary_default():
+    """`numFormatFromTemplate` is the Engine's on a cube measure and the author's in colour settings.
+
+    A name-only rule made 77 object properties uncomparable on the evidencing app, because
+    `color.formatting.numFormatFromTemplate` shares a name with the measure default the
+    Engine adds inside `qHyperCubeDef`. The defaults belong to the cube container.
+    """
+    cube = {"qHyperCubeDef": {"qMeasures": [{"qDef": {"qDef": "1"}}]}}
+    decorated = {
+        "qHyperCubeDef": {"qMeasures": [{"qDef": {"qDef": "1", "numFormatFromTemplate": True}}]}
+    }
+    assert matches_declared_preserving_atomic_lists(cube, decorated)
+
+    declared = {"color": {"formatting": {"numFormatFromTemplate": True}}}
+    differing = {"color": {"formatting": {"numFormatFromTemplate": False}}}
     assert not matches_declared_preserving_atomic_lists(declared, differing)

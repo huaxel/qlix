@@ -183,12 +183,25 @@ def _is_library_mirror(value: dict[str, Any]) -> bool:
 
 
 def _engine_default_keys(path: tuple[str, ...]) -> frozenset[str]:
-    """Properties the Engine may omit at this property path, on top of the shared set."""
+    """Properties the Engine may omit at this property path, on top of the shared set.
+
+    The per-member defaults belong to the cube: the Engine adds ``othersLabel`` to a
+    cube dimension and ``numFormatFromTemplate`` to a cube measure, and the same names
+    elsewhere are the author's. ``color.formatting.numFormatFromTemplate`` measured on
+    2026-12-21 is exactly that case — an object-level setting that shares a name with a
+    measure default, so a name-only rule made 77 object properties uncomparable.
+    """
     if path[-1:] == ("qMiniChartDef",):
         return _MINI_CHART_DEFAULTS
     if path[-2:] == ("qMiniChartDef", "qOtherTotalSpec"):
         return _MINI_CHART_TOTAL_DEFAULTS
+    if _CUBE_CONTAINERS.intersection(path):
+        return ENGINE_DEFAULT_KEYS
     return frozenset()
+
+
+#: Containers whose members the Engine decorates with its own defaults at save time.
+_CUBE_CONTAINERS = frozenset({"qHyperCubeDef", "qListObjectDef"})
 
 
 #: The 180 table measures measured on 2026-12-21 returned ``qMiniChartDef`` without the
@@ -212,11 +225,7 @@ def _matches_declared(
         if not isinstance(actual, dict):
             return False
         mirror = library_mirror or _is_library_mirror(expected)
-        optional = (
-            ENGINE_DEFAULT_KEYS
-            | _engine_default_keys(path)
-            | (LIBRARY_MIRROR_KEYS if mirror else frozenset())
-        )
+        optional = _engine_default_keys(path) | (LIBRARY_MIRROR_KEYS if mirror else frozenset())
         uncompared = GENERATED_OBJECT_KEYS | ENGINE_LAYOUT_KEYS | optional
         keys = expected.keys() - uncompared
         # Qlik may omit the documented false default when returning a counted
