@@ -374,6 +374,16 @@ def test_listbox_carries_search_and_listbox_options():
     assert definition["qFrequencyMode"] == "V"
 
 
+@pytest.mark.parametrize("object_type", ["listbox", "filter"])
+def test_listbox_options_require_at_least_one_setting(object_type):
+    from qlix.dsl.spec import ValidationError, parse_spec
+
+    spec = _listbox_spec(listbox_options={"region": {}})
+    spec["sheets"]["main"]["objects"]["lb"]["type"] = object_type
+    with pytest.raises(ValidationError, match="at least one setting"):
+        parse_spec(spec)
+
+
 @pytest.mark.parametrize(
     "options",
     [
