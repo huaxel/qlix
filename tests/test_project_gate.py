@@ -264,3 +264,15 @@ def test_ci_and_publish_build_one_gate():
     ]
     assert len(downloads) == 1
     assert downloads[0]["with"]["name"] == "dist"
+
+
+def test_github_release_follows_pypi_and_reuses_the_verified_artifacts():
+    publish = yaml.safe_load((REPO / ".github/workflows/publish.yml").read_text(encoding="utf-8"))
+    release = publish["jobs"]["github-release"]
+    assert release["needs"] == "publish"
+    assert release["if"] == "startsWith(github.ref, 'refs/tags/v')"
+    assert release["permissions"] == {"contents": "write"}
+    assert publish["jobs"]["publish"]["permissions"] == {"id-token": "write"}
+    download, create = release["steps"]
+    assert download["with"]["name"] == "dist"
+    assert "--verify-tag" in create["run"]
