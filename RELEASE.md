@@ -1,6 +1,6 @@
 # Preparing a release
 
-`qlix` is MIT-licensed. Source provenance is documented in [README.md](README.md). Qlik is not the publisher of this package.
+`qlix` is MIT-licensed. Source provenance is documented in [docs/PROVENANCE.md](docs/PROVENANCE.md). Qlik is not the publisher of this package.
 
 1. Choose a new version if the same version was ever uploaded. Check PyPI name acceptance separately; a missing listing does not reserve the name.
 2. Verify, build and check the artifacts from the intended clean source revision with the one gate that CI and the publish workflow run. `mktemp -d` gives you a private output directory:

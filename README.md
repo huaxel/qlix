@@ -1,14 +1,19 @@
 # qlix
 
-Edit Qlik Sense load scripts and sheets in Git. Check what you can offline, review what will change, and apply only the approved plan. You can also use qlix to inspect apps without writing to them.
+Let an agent edit Qlik Sense dashboards as YAML in Git. You review what will change before it touches the app.
 
-**Try the example from this checkout. No Qlik sign-in required.**
+It's a pilot, and I'm the only regular user. [Why I built it](https://juanbenjumea.me/blog/business-intelligence-is-not-gone/).
+
+**Try it. No Qlik sign-in needed.**
 
 ```sh
-uv run --locked qlix app check examples/Qlikfile.toml
+uvx qlix init demo
+uvx qlix app check demo/Qlikfile.toml
 ```
 
-Expect three passed checks and three `not_verified`. The sheet YAML compiles, and qlix can read the script and report its inputs and outputs. No Qlik Engine checked script syntax, ran a reload, or rendered the sheet. See the [one-app pilot](examples/BI-AS-CODE.md) for those next steps.
+This creates a load script and a sheet with one KPI, then checks them offline. Expect three passed checks and three `not_verified`: no Qlik Engine checked the script syntax, ran a reload, or rendered the sheet. See the [one-app pilot](examples/BI-AS-CODE.md) for those next steps.
+
+qlix also edits load scripts, and can inspect apps without writing to them.
 
 Already connected? The [CLI reference](CLI.md) shows how to find and inspect apps. For agents, `qlix skill` prints the guide for the installed version.
 
@@ -587,13 +592,6 @@ qlix app apply examples/Qlikfile.toml --target smoke --phase script \
 
 Keep `run.json`, phase journals, and reviews private. Resume only from a **verified** phase; a run left `started` requires inspection and manual reconciliation, not a retry. There is no rollback or automatic continuation. The combined execution was also verified live on a disposable app: a comment-only script change, a separately approved reload, and a sheet title update. Replanning found no changes; the Engine still returned the synthetic KPI value `3`.
 
-## Consumer cutover
+## License
 
-`qlix` owns generic connection, Engine/QRS client, and frontend delivery code. Atom keeps deployment URLs and app bindings, QVS/DSL assets, and domain validation. Dotfiles keeps installation and shell/Rex wiring plus personal defaults, not a second broker. Dotfiles retired its implementation after a live two-terminal SSO and metadata smoke test; installation consumes a verified wheel. Atom installs a pinned qlix release and has retired its offline compiler, diff, inspection, schema and generic live-apply wrappers; its module-specific reload callers remain separate. Do not replace either with an absolute checkout path. See [the capability crosswalk](CAPABILITIES.md) for what has moved and how it compares with Qlik's tools, and [the cutover checklist](CUTOVER.md) for switching consumers.
-
-## Provenance and release gate
-
-- Connection broker and lifecycle test patterns: Dotfiles `bin/qlik` and `scripts/tests/qlik-cli.test.py` from the local worktree based on `8a15e10` (including uncommitted broker lifecycle changes).
-- Engine client, browser auth, frontend DSL and examples: Project Atom `qlik/tools/`, `python/libs/core/qlik_frontend/`, and `qlik/specs/` at `96805840f` (local extraction). Domain-specific operations and production fixtures are not part of this package.
-- License: [MIT](LICENSE), selected by the owner of the extracted code. `qlix` is an independent project, not an official Qlik product.
-- Before a PyPI upload: verify the exact release artifacts, confirm package-name acceptance and branding, and get explicit release approval. Browser SSO and read-only inventory were smoke-tested on one client-managed deployment. The guarded PEM script save, reload, and frontend apply were also smoke-tested on a disposable synthetic app. See [RELEASE.md](RELEASE.md).
+[MIT](LICENSE). `qlix` is an independent project, not an official Qlik product. See [where the code came from](docs/PROVENANCE.md) and [how it compares with Qlik's tools](CAPABILITIES.md).

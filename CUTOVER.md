@@ -2,6 +2,10 @@
 
 `qlix` owns generic connection, QIX/QRS and frontend delivery code. Atom owns deployment defaults and business behavior. Dotfiles owns installation, operator defaults and Rex wiring. Do not retain local import shims or vendor the package in either repository.
 
+## Who owns what
+
+`qlix` owns generic connection, Engine/QRS client, and frontend delivery code. Atom keeps deployment URLs and app bindings, QVS/DSL assets, and domain validation. Dotfiles keeps installation and shell/Rex wiring plus personal defaults, not a second broker. Dotfiles retired its implementation after a live two-terminal SSO and metadata smoke test; installation consumes a verified wheel. Atom installs a pinned qlix release and has retired its offline compiler, diff, inspection, schema and generic live-apply wrappers; its module-specific reload callers remain separate. Do not replace either with an absolute checkout path. See [the capability crosswalk](CAPABILITIES.md) for what has moved and how it compares with Qlik's tools, and the checklist below for switching consumers.
+
 ## Current Atom state
 
 Atom retired its offline compiler, diff, inspection, and schema wrappers, and
