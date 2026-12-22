@@ -4,7 +4,11 @@ The goal is to create or update a native Qlik app from Git-tracked **QVS load sc
 
 The pitch has prior art. [Prior art](docs/prior-art.md) records what Git-driven Qlik deployment already does, which claims would be false, and why ownership beats snapshotting.
 
-## 0.9.3
+## 0.9.4
+
+- **Empty `listbox_options` entries are rejected again.** `ListboxOptionsSpec.nonempty` compared booleans against `None` inside `all(...)`, so `listbox_options: {"region": {}}` passed despite the validator. It now compares the values directly; both filter and listbox objects fail with *"Listbox options must declare at least one setting."* Regression test covers both.
+
+## Released in [0.9.3](https://pypi.org/project/qlix/0.9.3/)
 
 - **Documentation and test fixtures use synthetic identifiers.** Runtime behavior, plan formats and `planHash` are unchanged from 0.9.2.
 
