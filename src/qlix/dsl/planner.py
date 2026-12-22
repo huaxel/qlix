@@ -692,6 +692,70 @@ def _same_ordered_members(first: list[Any], *others: list[Any]) -> bool:
     )
 
 
+def _member_sources(
+    desired: list[Any], current: list[Any], previous: list[Any], observed: list[Any]
+) -> list[int | None] | None:
+    """Map each desired member to the live member it continues, or None for a new one.
+
+    Adoption tolerates member settings the declaration does not state, so replacing the
+    list on an add, removal, or reorder would erase them unseen. Returns None when the
+    members cannot be identified safely and the list must stay atomic.
+    """
+    identities = [_list_member_identity(item) for item in desired]
+    if (
+        None in identities
+        or len(set(identities)) != len(identities)
+        or not _same_ordered_members(previous, current, observed)
+    ):
+        return None
+    old = [_list_member_identity(item) for item in previous]
+    positions = {identity: index for index, identity in enumerate(old)}
+    sources = [positions.get(identity) for identity in identities]
+    if len(desired) == len(previous):
+        # An inline measure is identified by its formula, so an edited formula looks like
+        # a new member. In an unchanged slot it is the same column. A different field or
+        # master in that slot is a different column and inherits nothing.
+        for index, (new, before) in enumerate(zip(identities, old, strict=True)):
+            if (
+                sources[index] is None
+                and before not in identities
+                and new is not None
+                and before is not None
+                and new[0] == before[0] == "measure"
+            ):
+                sources[index] = index
+    return sources
+
+
+def _client_ids(value: Any) -> set[str]:
+    if isinstance(value, dict):
+        own = {value["cId"]} if isinstance(value.get("cId"), str) else set()
+        return own.union(*(_client_ids(item) for item in value.values()))
+    if isinstance(value, list):
+        return set().union(*(_client_ids(item) for item in value))
+    return set()
+
+
+def _with_unused_client_ids(value: Any, used: set[str]) -> Any:
+    """Copy a new member, replacing any client ID a kept member already holds.
+
+    The compiler derives ``cId`` from the position, so a column inserted before a kept
+    one would otherwise share its ID.
+    """
+    if isinstance(value, list):
+        return [_with_unused_client_ids(item, used) for item in value]
+    if not isinstance(value, dict):
+        return copy.deepcopy(value)
+    result = {key: _with_unused_client_ids(item, used) for key, item in value.items()}
+    client_id = result.get("cId")
+    if isinstance(client_id, str):
+        while client_id in used:
+            client_id = hashlib.sha256(client_id.encode()).hexdigest()[:7]
+        used.add(client_id)
+        result["cId"] = client_id
+    return result
+
+
 def matches_reviewed_write(desired: Any, actual: Any, *, before: Any) -> bool:
     """Check intended values and removals, allowing genuinely additive Engine defaults."""
 
@@ -705,10 +769,14 @@ def matches_reviewed_write(desired: Any, actual: Any, *, before: Any) -> bool:
             isinstance(old, list)
             and isinstance(target, list)
             and isinstance(live, list)
-            and _same_ordered_members(target, old)
+            and (sources := _member_sources(target, old, old, old)) is not None
         ):
             # matches_declared already verified the length of every target array.
-            return any(retains_removed(a, b, c) for a, b, c in zip(old, target, live, strict=True))
+            return any(
+                retains_removed(old[source], want, got)
+                for source, want, got in zip(sources, target, live, strict=True)
+                if source is not None
+            )
         return False
 
     return matches_declared(desired, actual) and not retains_removed(before, desired, actual)
@@ -724,10 +792,12 @@ def _merge_target(
     *,
     previous_observed: Any | None = None,
     retire_missing: bool = False,
+    library_mirror: bool = False,
 ) -> tuple[Any, list[dict[str, Any]]]:
     """Preserve unmanaged siblings and refuse newly-owned incompatible existing values."""
     if previous_observed is None:
         previous_observed = previous
+    library_mirror = library_mirror or (isinstance(desired, dict) and _is_library_mirror(desired))
     if isinstance(desired, dict) and (not cp or isinstance(current, dict)):
         merged = copy.deepcopy(current) if cp else {}
         conflicts: list[dict[str, Any]] = []
@@ -775,30 +845,52 @@ def _merge_target(
                 _pointer(path, key),
                 previous_observed=observed.get(key),
                 retire_missing=retire_missing,
+                library_mirror=library_mirror,
             )
             conflicts.extend(issues)
         return merged, conflicts
+    if (
+        isinstance(current, list)
+        and isinstance(previous, list)
+        and _same_property_value(desired, previous)
+        and _same_property_value(current, previous_observed)
+        and _matches_declared(
+            desired,
+            current,
+            strict_arrays=False,
+            library_mirror=library_mirror,
+            path=tuple(part for part in path.split("/") if part and not part.isdigit()),
+        )
+    ):
+        # The edit is elsewhere in this object. Rewriting an untouched list would drop
+        # settings adoption accepted without a declaration, such as a sort tie-breaker.
+        # A list that no longer satisfies the declaration (an older compiler wrote it)
+        # still needs the write.
+        return copy.deepcopy(current), []
     if (
         isinstance(desired, list)
         and isinstance(current, list)
         and isinstance(previous, list)
         and isinstance(previous_observed, list)
-        and _same_ordered_members(desired, current, previous, previous_observed)
+        and (sources := _member_sources(desired, current, previous, previous_observed)) is not None
     ):
         merged_items = []
         conflicts = []
-        for index, (want_item, current_item, old_item, observed_item) in enumerate(
-            zip(desired, current, previous, previous_observed, strict=True)
-        ):
+        used = _client_ids([current[source] for source in sources if source is not None])
+        for index, (want_item, source) in enumerate(zip(desired, sources, strict=True)):
+            if source is None:
+                merged_items.append(_with_unused_client_ids(want_item, used))
+                continue
             merged_item, issues = _merge_target(
                 want_item,
-                current_item,
-                old_item,
+                current[source],
+                previous[source],
                 True,
                 True,
                 _pointer(path, str(index)),
-                previous_observed=observed_item,
+                previous_observed=previous_observed[source],
                 retire_missing=True,
+                library_mirror=library_mirror,
             )
             merged_items.append(merged_item)
             conflicts.extend(issues)

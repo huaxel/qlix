@@ -11,10 +11,12 @@ import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
 
+from qlix.app_adopt import compare
 from qlix.dsl.planner import (
     _list_member_identity,
     _merge_target,
     _same_property_value,
+    matches_reviewed_write,
     ownership_baseline,
     plan_frontend,
 )
@@ -711,7 +713,7 @@ def test_observed_baseline_cannot_widen_dictionary_ownership(inputs):
         saved_inputs(doc, inputs[0], baseline)
 
 
-def test_array_merge_preserves_defaults_only_for_stable_member_order():
+def test_array_merge_preserves_defaults_by_member_identity():
     previous = [
         {"qLibraryId": "dimension-a", "qDef": {"qFieldDefs": ["A"]}},
         {"qLibraryId": "dimension-b", "qDef": {"qFieldDefs": ["B"]}},
@@ -768,7 +770,137 @@ def test_array_merge_preserves_defaults_only_for_stable_member_order():
     reordered, conflicts = _merge_target(list(reversed(desired)), current, previous)
     assert conflicts == []
     assert [item["qLibraryId"] for item in reordered] == ["dimension-b", "dimension-a"]
-    assert all("engineDefault" not in item for item in reordered)
+    assert all(item["engineDefault"] == {"auto": True} for item in reordered)
+    assert reordered[1]["show"] is False
+
+
+@pytest.mark.parametrize(
+    ("edit", "kept"),
+    [
+        (lambda d, m, o: m["sales"].update(expression="Sum(Sales) * 2"), [True, True]),
+        (
+            lambda d, m, o: (
+                m.update(avg=m["sales"] | {"expression": "Avg(Sales)", "label": "Avg"}),
+                o.update(measures=["sales", "cost", "avg"]),
+            ),
+            [True, True, False],
+        ),
+        (
+            lambda d, m, o: (
+                m.update(avg=m["sales"] | {"expression": "Avg(Sales)", "label": "Avg"}),
+                o.update(measures=["avg", "sales", "cost"]),
+            ),
+            [False, True, True],
+        ),
+        (lambda d, m, o: o.update(measures=["cost", "sales"]), [True, True]),
+        (lambda d, m, o: o.update(measures=["cost"]), [True]),
+    ],
+    ids=["formula", "add", "insert-first", "reorder", "remove"],
+)
+def test_editing_adopted_columns_keeps_settings_adoption_did_not_declare(inline_table, edit, kept):
+    doc, spec, snapshot, library = inline_table
+    data = spec.model_dump(mode="json")
+    data["measures"]["cost"] = data["measures"]["sales"] | {
+        "expression": "Sum(Cost)",
+        "label": "Cost",
+    }
+    table = data["sheets"]["main"]["objects"]["sales_table"]
+    del table["measure"]
+    table["measures"] = ["sales", "cost"]
+    doc.model_fields = snapshot["modelFields"] = ["Cost", "Region", "Sales"]
+    doc.normalize = False
+    spec = parse_spec(data)
+    plan = plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library)
+    run_apply(doc, (spec, snapshot, library, plan))
+    table_id = next(key for key, value in doc.props.items() if "qHyperCubeDef" in value)
+    for index, measure in enumerate(doc.props[table_id]["qHyperCubeDef"]["qMeasures"]):
+        measure["qDef"]["quarantine"] = {"column": index}
+
+    live = asyncio.run(capture_live(doc))
+    rows, matched = compare(spec, live, APP)
+    assert {row["status"] for row in rows} == {"matches"}
+    baseline = ownership_baseline(spec, APP, matched, strict_arrays=True)
+    snapshot, library = inspection_documents(live, APP)
+    edit(data["dimensions"], data["measures"], table)
+    edited = parse_spec(data)
+    plan = plan_frontend(edited, snapshot, app_id=APP, library_snapshot=library, baseline=baseline)
+    assert plan["summary"]["conflict"] == 0
+    result = run_apply(doc, (edited, snapshot, library, plan), baseline=baseline)
+
+    measures = doc.props[table_id]["qHyperCubeDef"]["qMeasures"]
+    assert len({item["qDef"]["cId"] for item in measures}) == len(measures)
+    assert ["quarantine" in item["qDef"] for item in measures] == kept
+    for item in measures:
+        if "quarantine" in item["qDef"]:
+            original = 1 if item["qDef"]["qDef"] == "Sum(Cost)" else 0
+            assert item["qDef"]["quarantine"] == {"column": original}
+    snapshot, library = inspection_documents(asyncio.run(capture_live(doc)), APP)
+    replay = plan_frontend(
+        edited, snapshot, app_id=APP, library_snapshot=library, baseline=result["baseline"]
+    )
+    assert replay["summary"]["noop"] == len(replay["entities"])
+
+
+@given(
+    old=st.lists(st.sampled_from("abcdef"), unique=True, max_size=6),
+    new=st.lists(st.sampled_from("abcdefgh"), unique=True, max_size=8),
+    kind=st.sampled_from(["library", "dimension", "measure"]),
+)
+def test_column_edits_keep_each_columns_own_settings(old, new, kind):
+    def member(name, index):
+        # Position-derived client IDs, as the compiler emits them.
+        definition = {"cId": f"c{index}", "label": name}
+        if kind == "library":
+            return {"qLibraryId": name, "qDef": definition}
+        source = {"qFieldDefs": [name]} if kind == "dimension" else {"qDef": name}
+        return {"qDef": definition | source}
+
+    previous = [member(name, index) for index, name in enumerate(old)]
+    current = [item | {"undeclared": name} for item, name in zip(previous, old, strict=True)]
+    desired = [member(name, index) for index, name in enumerate(new)]
+    inputs = copy.deepcopy((desired, current, previous))
+
+    merged, conflicts = _merge_target(desired, current, previous, previous_observed=current)
+
+    assert conflicts == []
+    assert (desired, current, previous) == inputs
+    assert [item["qDef"]["label"] for item in merged] == new
+    assert len({item["qDef"]["cId"] for item in merged}) == len(new)
+    for index, (name, item) in enumerate(zip(new, merged, strict=True)):
+        if name in old:
+            assert item["undeclared"] == name
+        elif kind == "measure" and len(old) == len(new) and old[index] not in new:
+            assert item["undeclared"] == old[index]  # an edited formula in the same slot
+        else:
+            assert "undeclared" not in item
+    again, conflicts = _merge_target(desired, merged, desired, previous_observed=merged)
+    assert (again, conflicts) == (merged, [])
+
+
+def test_a_removed_setting_is_verified_when_columns_also_move():
+    before = [{"qLibraryId": "a", "show": True}, {"qLibraryId": "b"}]
+    for desired in (
+        [{"qLibraryId": "b"}, {"qLibraryId": "a"}],
+        [{"qLibraryId": "a"}],
+        [{"qLibraryId": "new"}, {"qLibraryId": "a"}, {"qLibraryId": "b"}],
+    ):
+        assert matches_reviewed_write(desired, desired, before=before)
+        retained = [
+            item | ({"show": True} if item["qLibraryId"] == "a" else {}) for item in desired
+        ]
+        assert not matches_reviewed_write(desired, retained, before=before)
+        # A default the Engine adds to a new or untouched column is still accepted.
+        added = [item | ({"auto": 1} if item["qLibraryId"] != "a" else {}) for item in desired]
+        assert matches_reviewed_write(desired, added, before=before)
+
+
+def test_a_replaced_field_or_master_inherits_no_settings():
+    for old, new in [
+        ({"qLibraryId": "a"}, {"qLibraryId": "b"}),
+        ({"qDef": {"qFieldDefs": ["A"]}}, {"qDef": {"qFieldDefs": ["B"]}}),
+    ]:
+        merged, conflicts = _merge_target([new], [old | {"qTotalLabel": "A total"}], [old])
+        assert (merged, conflicts) == ([new], [])
 
 
 def test_retiring_nested_array_member_setting_preserves_unowned_leaves():
@@ -815,19 +947,46 @@ def test_array_merge_recognizes_supported_member_identities(member):
     assert merged[0]["reviewed"] is True
 
 
-def test_array_merge_falls_back_for_duplicate_or_missing_member_identities():
+def test_unidentified_list_members_are_kept_until_the_list_itself_changes():
     cases = [
         [{"unknown": "a"}],
         [{"qLibraryId": "same"}, {"qLibraryId": "same"}],
     ]
     for previous in cases:
-        current = [copy.deepcopy(item) | {"engineDefault": True} for item in previous]
-        merged, conflicts = _merge_target(
-            copy.deepcopy(previous), current, previous, previous_observed=current
-        )
-        assert conflicts == []
-        assert merged == previous
-        assert all("engineDefault" not in item for item in merged)
+        current = [item | {"engineDefault": True} for item in previous]
+        merged, conflicts = _merge_target(previous, current, previous, previous_observed=current)
+        assert (merged, conflicts) == (current, [])
+
+        desired = [item | {"edited": True} for item in previous]
+        merged, conflicts = _merge_target(desired, current, previous, previous_observed=current)
+        assert (merged, conflicts) == (desired, [])
+
+
+def test_relabelling_a_column_keeps_its_undeclared_sort_tiebreaker(inline_table):
+    doc, spec, snapshot, library = inline_table
+    doc.normalize = False
+    plan = plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library)
+    run_apply(doc, (spec, snapshot, library, plan))
+    table = next(value for value in doc.props.values() if "qHyperCubeDef" in value)
+    criterion = table["qHyperCubeDef"]["qDimensions"][0]["qDef"]["qSortCriterias"][0]
+    assert "qSortByAscii" not in criterion
+    criterion["qSortByAscii"] = -1
+
+    live = asyncio.run(capture_live(doc))
+    rows, matched = compare(spec, live, APP)
+    assert {row["status"] for row in rows} == {"matches"}
+    baseline = ownership_baseline(spec, APP, matched, strict_arrays=True)
+    snapshot, library = inspection_documents(live, APP)
+    data = spec.model_dump(mode="json")
+    data["dimensions"]["region"]["label"] = "Area"
+    edited = parse_spec(data)
+    plan = plan_frontend(edited, snapshot, app_id=APP, library_snapshot=library, baseline=baseline)
+    run_apply(doc, (edited, snapshot, library, plan), baseline=baseline)
+
+    table = next(value for value in doc.props.values() if "qHyperCubeDef" in value)
+    definition = table["qHyperCubeDef"]["qDimensions"][0]["qDef"]
+    assert definition["qFieldLabels"] == ["Area"]
+    assert definition["qSortCriterias"][0]["qSortByAscii"] == -1
 
 
 @pytest.fixture
