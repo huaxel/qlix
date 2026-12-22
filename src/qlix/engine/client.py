@@ -873,7 +873,9 @@ def dict_contains(actual: Any, expected: Mapping[str, Any]) -> bool:
     if not isinstance(actual, dict):
         return False
     for key, value in expected.items():
-        current = actual.get(key)
+        if key not in actual:
+            return False
+        current = actual[key]
         if isinstance(value, Mapping):
             if not dict_contains(current, value):
                 return False

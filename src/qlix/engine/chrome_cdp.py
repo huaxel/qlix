@@ -280,7 +280,7 @@ class CdpPage:
             self._session_id = session_id
             await self._wait_for_qlik_document()
             await self.evaluate("() => location.origin")
-        except Exception:
+        except BaseException:  # cancellation must release the socket too
             await self.close()
             raise
 

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import subprocess
@@ -17,7 +18,12 @@ from qlix.engine.chrome_cdp import (
     CdpUnavailableError,
     discover_chrome_cdp_url,
 )
-from qlix.engine.client import BrowserEngineTransport, QlikEngineError
+from qlix.engine.client import (
+    BrowserEngineTransport,
+    QlikEngineError,
+    cells_match,
+    dict_contains,
+)
 from qlix.engine.terminal_page import discover_terminal_browser_target, match_qlik_tab_url
 
 TARGET_A = "A" * 32
@@ -629,3 +635,43 @@ async def test_browser_transport_still_translates_engine_errors():
     with pytest.raises(QlikEngineError) as raised:
         await transport.rpc(1, "GetDocList")
     assert not isinstance(raised.value, CdpPageUnavailableError)
+
+
+async def test_cancelled_cdp_attach_closes_its_connection():
+    waiting = asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def fake_cdp(websocket):
+        try:
+            async for raw in websocket:
+                msg = json.loads(raw)
+                if msg["method"] == "Target.getTargets":
+                    waiting.set()  # leave the attach blocked on this reply
+        finally:
+            disconnected.set()
+
+    async with websockets.serve(fake_cdp, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        page = CdpPage(
+            f"ws://127.0.0.1:{port}/devtools/browser/test", "https://qlik.example.test/azure"
+        )
+        attach = asyncio.create_task(page.connect())
+        try:
+            async with asyncio.timeout(5):
+                await waiting.wait()
+            attach.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await attach
+            async with asyncio.timeout(5):
+                await disconnected.wait()
+            assert page._socket is None
+            assert page._reader is None
+        finally:
+            await page.close()
+
+
+def test_expected_null_requires_the_key_to_be_present():
+    assert not dict_contains({}, {"a": None})
+    assert not dict_contains({"nested": {}}, {"nested": {"a": None}})
+    assert not cells_match([{"name": "x"}], [{"name": "x", "bounds": None}])
+    assert dict_contains({"a": None, "added": 1}, {"a": None})
