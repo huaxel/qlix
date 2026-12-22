@@ -4,7 +4,13 @@ The goal is to create or update a native Qlik app from Git-tracked **QVS load sc
 
 The pitch has prior art. [Prior art](docs/prior-art.md) records what Git-driven Qlik deployment already does, which claims would be false, and why ownership beats snapshotting.
 
-## 0.9.4
+## 0.9.5
+
+- **Editing columns no longer erases settings adoption accepted silently.** Since 0.9.2 `app adopt` accepts some undeclared member settings, such as a custom total label, but adding, removing or reordering columns, or changing an inline measure's formula, replaced the whole list and dropped them without a conflict. Members are now paired by identity. The check after each write pairs them the same way, so a setting you removed while also moving columns is reported if Qlik kept it. Changing a formula while also changing the number of measures still resets that one measure. Lists inside a column had the same problem on any edit: relabelling a column dropped an undeclared sort tie-breaker. A list you did not change is now left as Qlik stored it; changing a sort still replaces that sort. Audited by marking 83 646 tolerated undeclared slots across 137 specs and planning 630 edits: 235 kinds of silent loss on 0.9.4, none after. Offline evidence only; plans for such edits get a new `planHash`.
+- **A cancelled Chrome attach releases its connection.** Stopping qlix while it waited for the Qlik tab left the DevTools socket and its reader open; cancellation now runs the same cleanup as an error.
+- **Cell checks no longer read a missing key as `null`.** An expected `null` now requires the key to be present in the live cell.
+
+## Released in [0.9.4](https://pypi.org/project/qlix/0.9.4/)
 
 - **Empty `listbox_options` entries are rejected again.** `ListboxOptionsSpec.nonempty` compared booleans against `None` inside `all(...)`, so `listbox_options: {"region": {}}` passed despite the validator. It now compares the values directly; both filter and listbox objects fail with *"Listbox options must declare at least one setting."* Regression test covers both.
 
@@ -118,7 +124,7 @@ The pitch has prior art. [Prior art](docs/prior-art.md) records what Git-driven 
 - **Released in 0.3.3–0.3.4 for the Atom cutover:** `dsl plan` exits `2` on conflicts, broker `inspect` also writes the private full inventory as `state.json`, `dsl compile` adds `--summary`, `--output` and `--indent` (validated inventory, exclusive private file creation), and the export fixture verifier gained `--sheets-only`.
 - **Released in 0.3.5–0.3.6:** static QVS lineage, lineage in offline `app check`, published-app master-template inventory fixes, early inspection-conflict counts, and exact numeric equivalence for browser-round-tripped frontend properties.
 - **Verified live on disposable apps:** separate and combined PEM deployment, blank-app initialization, browser-SSO frontend apply and restore, no-op replanning, KPI rendering in the PEM pilot, and non-empty export and adoption. Published-app base sheets were exported separately; community-sheet visibility remains unverified. See [the pilot](examples/BI-AS-CODE.md) and QLX-09/10 below.
-- **Atom consumer:** `main` locks qlix 0.5.0. The generic live apply wrapper was already retired in the 0.3.6 cutover. The [synthetic browser rehearsal](docs/ui-driver-cdp.md#live-consumer-rehearsal) passed with 0.5.0; production dashboard acceptance was not part of that run. [Cutover criteria](CUTOVER.md).
+- **Atom consumer:** the lock moved to qlix 0.9.3 on 2026-12-22. The generic live apply wrapper was already retired in the 0.3.6 cutover. The [synthetic browser rehearsal](docs/ui-driver-cdp.md#live-consumer-rehearsal) passed with 0.5.0; production dashboard acceptance was not part of that run. [Cutover criteria](CUTOVER.md).
 
 ## Architectural principles
 
