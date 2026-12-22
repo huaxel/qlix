@@ -24,6 +24,24 @@ from qlix.engine import client as qlik_engine
 SRC = str(Path(__file__).resolve().parents[1] / "src")
 
 
+@pytest.fixture(autouse=True)
+def default_stop_signals():
+    """Undo ignored signals inherited from the caller (``nohup``, a shell's ``&``).
+
+    qlix keeps an ignored signal ignored on purpose, so without this the stop
+    tests time out whenever the suite itself runs in the background.
+    """
+    defaults = {
+        signal.SIGINT: signal.default_int_handler,
+        signal.SIGTERM: signal.SIG_DFL,
+        signal.SIGHUP: signal.SIG_DFL,
+    }
+    previous = {sig: signal.signal(sig, handler) for sig, handler in defaults.items()}
+    yield
+    for sig, handler in previous.items():
+        signal.signal(sig, handler)
+
+
 def _probe_env(tmp: Path, **extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in {"QLIX_RUNTIME_DIR"}}
     env.update(PYTHONPATH=SRC, **extra)
