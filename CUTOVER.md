@@ -53,8 +53,7 @@ In transient copies of the saved object, adding that property as a string
 expression populated `qDimensionInfo.othersLabel` with `Autres`; the Dutch
 control populated it with `Overige`. The hypercube rows were unchanged in
 both cases. The compiler now supplies this property for dynamic labels on
-legacy `table` objects only. The updated wheel passed the local gate; its
-saved-sheet browser behavior has not been verified. Keep the Atom pin unchanged.
+legacy `table` objects only. The updated wheel passed the local gate. **Verified on a disposable app on 2026-12-22:** qlix 0.9.3 compiled a top-2 legacy table with dynamic `others_label_expression` and `table_totals_label`; at 1280 × 800 the browser rendered `A 8`, `B 5`, `Autres 5` and `Grand total 18`. Atom's lock moved to qlix 0.9.3 the same day after its 460 offline tests and the other frontend expectations were updated (`NEXT-qlix-093-upgrade`).
 
 Recompiling the same 45 specs from Atom `9fccc4924` against the newer rehearsal
 build (qlix `bf50aff` plus local fixes) found 38 differing specs, versus 35 with
