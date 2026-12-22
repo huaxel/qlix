@@ -866,7 +866,9 @@ def test_a_filter_child_title_and_label_are_declared_separately():
     declaration = spec["sheets"]["sheet"]["objects"]["flt1"]
     assert declaration["listbox_ids"] == {"staffid_name": "lb1"}
     assert declaration["listbox_options"]["staffid_name"]["title"] == "Active staff"
-    assert declaration["listbox_options"]["staffid_name"]["field_labels"] == ["=StaffId & '-' & Name"]
+    assert declaration["listbox_options"]["staffid_name"]["field_labels"] == [
+        "=StaffId & '-' & Name"
+    ]
     assert declaration["listbox_options"]["staffid_name"]["label_expression"] == (
         "$(f.Trans(t.regime))"
     )

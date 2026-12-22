@@ -228,8 +228,8 @@ It is not a substitute for `model` (tables, fields, and associations) or for
 are deciding how to improve an existing app: `inventory` for what it declares,
 `model` for what the data looks like, `app export` for how the sheets are built.
 
-Live evidence (2026-12-07, personal PEM profile, client-managed Qlik Sense): the
-one app reported 5 sheets, 52 master dimensions, 13 master measures, and 7
+Live evidence (2026-12-07, personal PEM profile, client-managed Qlik Sense): one
+app reported 5 sheets, 52 master dimensions, 13 master measures, and 7
 variables, and a repeat run produced a byte-identical file. Every master carried
 a `qMetaDef` title and every dimension its `qFieldDefs`, so display names need no
 second read. The published copy of that app returned the same five sheet titles

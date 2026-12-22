@@ -62,7 +62,7 @@ build (qlix `bf50aff` plus local fixes) found 38 differing specs, versus 35 with
 label, but only 24 in nine specs had totals enabled in the baseline. In 17 specs,
 186 chart measure entries gained a `qNumFormat` and `isCustomFormatted: false`;
 this was a property addition, not a measured display change. Start with currency
-and timestamp rendering: One domain alone accounts for 94 of those entries.
+and timestamp rendering: one domain alone accounts for 94 of those entries.
 The format rehearsal added a separate sheet to the same disposable app. Qlik
 rendered `16 000,25 €` for both currency KPIs and `09/12/2026 16:00` for both
 timestamp KPIs, whether the measure was inline or referenced from the library.

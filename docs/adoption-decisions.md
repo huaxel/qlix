@@ -8,7 +8,7 @@ scaffold proposes 124 objects across 42 sheets; read-only adoption matches all
 a non-goal. The `listbox` object type is separately supported (see
 [what is not blocked](#what-is-not-blocked)).
 
-The evidencing case is the live app **App A**, captured read-only with 0.5.1:
+The evidencing case is a live production app, called **App A** here, captured read-only with 0.5.1:
 42 sheets, 1 044 objects, 203 master items, 243 model fields.
 
 ## Original blockers discovered before implementation
@@ -567,7 +567,7 @@ where there is by definition nothing to compare against.
 
 ## Evidence
 
-Capture and hashes: `README.md` in a private capture directory, outside this repository ``. Counts above derive from the
+Capture and hashes are kept privately, outside this repository. Counts above derive from the
 private export (`.private/frontend.json`): 1 229 hypercube/list-object bindings,
 of which 833 resolve to an entry in the app's master library; object types
 enumerated per sheet.
