@@ -8,14 +8,15 @@ Atom retired its offline compiler, diff, inspection, and schema wrappers, and
 retired the live `apply_frontend.py` wrapper in `e723a1d66`. Its three-target
 Qlikfile still runs through the offline manifest gate.
 
-**Keep Atom pinned pending an upgrade rehearsal.** At Atom `9fccc4924`,
-`python/uv.lock` pins qlix 0.5.2. The same 460 offline planner, compiler,
+**Atom moved to qlix 0.9.3 on 2026-12-22.** The comparison below is the evidence
+that held the pin before then. At Atom `9fccc4924`,
+`python/uv.lock` pinned qlix 0.5.2. The same 460 offline planner, compiler,
 straight-table, and field tests passed on 0.5.2; 16 failed on an unmodified
 0.7.0 build and on the manifest-lint candidate. All 45 tracked frontend specs
 outside `qlik/specs/acceptance/` compiled on both versions, but 35 emitted
 different native JSON, including sort, format, and totals properties. Passing
 `app check` alone is not upgrade evidence. Review those differences against
-Qlik on a disposable app before changing the pin or accepting new expectations.
+Qlik on a disposable app before any later pin change or new expectations.
 
 Only two tracked specs use top-N with a remainder row. The existing bilingual
 label expression in one overview spec emitted unchanged in

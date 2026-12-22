@@ -146,20 +146,15 @@ Recorded so nobody re-audits them:
   deliberate concurrent-edit drift guards. The performance version of that finding (pipelining
   `capture_live` RPCs under a bounded semaphore) is desirable but needs a latency spike against a
   real Engine before it is worth a plan.
-- **`dict_contains` matching a missing key against an expected `None`** (`engine/client.py:866-875`):
-  real but narrow — it can only mis-verify when a declared expectation is literally `None`, and no
-  current spec produces one. A P3 plan should add a `key not in actual` guard plus a test; not in
-  this wave.
-- **`CdpPage.connect` not closing its socket on `CancelledError`** (`chrome_cdp.py:268-285`): a
-  narrow leak on cancellation during the SSO wait. Worth a P3 plan, but it needs a test that can
-  cancel deterministically; defer until 003 has landed (003 is the same file's neighbours and a
-  reviewer can then judge both).
+- **`dict_contains` matching a missing key against an expected `None`**, and **`CdpPage.connect` not
+  closing its socket on `CancelledError`**: deferred here, both fixed on 2026-12-22 with regression
+  tests in `tests/test_browser_fallbacks.py`.
 - **`app check` exit-code / doc drift that is already correct**: `CLI.md`'s `## Exit codes` section
   and `src/qlix/exit_codes.py` agree at `16fc0a1`; nothing to do.
-- **App A counts in `docs/adoption-decisions.md`**: audited as "three conflicting counts", then
-  rejected — 124 scaffolded objects, 166 matched entities, 201 declared of 605 cells and 1 044
-  objects (including nested) use different denominators and are consistent with each other. Do not
-  "fix" them.
+- **App A counts in `docs/adoption-decisions.md`**: first rejected as a difference in denominators,
+  then corrected on 2026-12-22. The opening's 124 objects / 166 entities predated the 77 filter
+  panes later recovered (124 + 77 = 201); it now gives the current 201 / 652. The 605 cells and
+  1 044 objects do use different denominators.
 - **Test-suite "~90 s of avoidable overhead"**: overstated. Only ~21 s is deterministic shutdown
   waiting (two tests) plus ~3 s of repeated `openssl` keygen. 006 targets exactly that and states
   the measured baseline rather than a wish.

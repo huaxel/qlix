@@ -3,8 +3,8 @@
 **Status: implemented; read-only whole-app adoption verified, never wrote to the app.**
 Identity pinning, library references, unmanaged declarations, and conservative
 object scaffolding are implemented and covered by tests. The latest App A
-scaffold proposes 124 objects across 42 sheets; read-only adoption matches all
-166 entities and replans as a no-op. No apply ran. Extension pass-through stays
+scaffold declares 201 objects across 42 sheets; read-only adoption matches all
+652 entities (including 409 nested listboxes) and replans as a no-op. No apply ran. Extension pass-through stays
 a non-goal. The `listbox` object type is separately supported (see
 [what is not blocked](#what-is-not-blocked)).
 
@@ -551,14 +551,18 @@ where there is by definition nothing to compare against.
   scaffold generation require exact dictionary keys within arrays, apart from the
   Engine-owned properties of [Decision C](#decision-c--the-engines-saved-form-is-not-part-of-the-claim).
   At apply time,
-  the planner recursively merges same-order arrays only when every member has a
+  the planner recursively merges arrays when every member has a
   unique stable identity (`qLibraryId`, object ID, action identity, field list, or
-  measure expression) and that identity agrees across desired/current/baseline;
-  this preserves Engine-added member keys during ordinary edits. The prior
+  measure expression) and the live members still match the baseline in order.
+  Members are paired by identity, so adding, removing or reordering columns keeps
+  the settings of those that remain; an inline measure whose formula changes in an
+  otherwise equal-length list keeps its slot's settings. A list whose members have no
+  identity, such as sort criteria, is left as stored until its own declaration changes.
+  This preserves Engine-added member keys during ordinary edits. The prior
   declared members and the observed baseline values are tracked separately: a
   newly claimed member field that already differs from the desired value
   conflicts, and removing a previously declared field retires it only if its
-  observed value has not drifted. Reorders, membership changes, and unidentified
+  observed value has not drifted. A new or substituted field or master, and unidentified
   arrays remain atomic replacements. Verify these semantics against a disposable
   Engine before relying on them for writes.
 - **Landing the current working-tree changes**: the historical 0.5.2 rehearsal
