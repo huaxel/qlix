@@ -4,7 +4,11 @@ The goal is to create or update a native Qlik app from Git-tracked **QVS load sc
 
 The pitch has prior art. [Prior art](docs/prior-art.md) records what Git-driven Qlik deployment already does, which claims would be false, and why ownership beats snapshotting.
 
-## 0.9.2
+## 0.9.3
+
+- **Documentation and test fixtures use synthetic identifiers.** Runtime behavior, plan formats and `planHash` are unchanged from 0.9.2.
+
+## Released in [0.9.2](https://pypi.org/project/qlix/0.9.2/)
 
 - **Adoption compares through the Engine's saved form, not the declaration's text.** `app adopt` no longer demands that a declaration equal the object the Engine stores. The Engine recomputes pagination and column ordering from geometry, adds per-member defaults to cube dimensions and measures, and drops the inline mirror of a library master, so an app qlix itself deployed became unadoptable once the Engine re-saved it: no ownership baseline could be written and the frontend layer could not be applied. On a live app, 85 of 333 declared entities read as `differs` (465 leaves, 455 Engine-owned and none behavioural); after the change the same app matches 333 of 333 and a deployed sheet can be planned and applied again. Three documented classes: layout keys are never compared, per-member defaults compare only inside `qHyperCubeDef` or `qListObjectDef` (mini-chart defaults inside `qMiniChartDef`), and a library mirror compares only where the object carries a `qLibraryId`. The same names outside their Engine-owned home stay claims — null suppression on a chart dimension, a title on an object with no mirror, a counted total's `qSuppressOther` — so a declaration that adds, drops or reorders an owned property still fails.
 - **Upgrade notes.** Adoption tolerates Engine-owned properties only in those three classes; no plan format or `planHash` changes. The classes were audited by mutating every declared leaf of the evidencing app (27 597 probes); the first run found an over-reach where `color.formatting.numFormatFromTemplate` on the object shared a name with the measure default inside a cube, which is why the defaults are scoped to the cube containers.
