@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from .broker import endpoint
 from .checks import check_script, script_syntax_locations
+from .endpoint import endpoint
 from .engine.certificate import canonical_engine_endpoint
 from .engine.load_script import get_script
 from .manifest import load_manifest

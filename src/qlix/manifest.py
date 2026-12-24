@@ -42,6 +42,11 @@ class ManifestMissing(FileNotFoundError):
     ``except OSError`` handlers and the JSON error contract are unchanged.
     """
 
+    diagnostic_hint = (
+        "Run `qlix init` in this directory to create Qlikfile.toml, "
+        "or pass the path to an existing one."
+    )
+
 
 @dataclass(frozen=True)
 class ManifestTarget:

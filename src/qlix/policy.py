@@ -231,13 +231,32 @@ class PolicyFileMissing(PolicyError):
     matching on message text; the message itself is unchanged for JSON callers.
     """
 
+    diagnostic_hint = (
+        "Write a policy that binds the target to one connection, endpoint, app UUID "
+        "and the operations you grant, then keep it outside the checkout "
+        "($XDG_CONFIG_HOME/qlix/policy.toml, or QLIX_POLICY_FILE for CI). "
+        "See `Targets, policy, and read-only preflight` in README.md."
+    )
+
 
 class CredentialFileMissing(PolicyError):
     """A PEM credential the resolution expected is absent or unreadable as a file."""
 
+    diagnostic_hint = (
+        "Export root.pem, client.pem and client_key.pem from the QMC into a directory "
+        "outside this checkout, readable only by you, and point the profile's cert_dir there."
+    )
+
 
 class ProfileFileMissing(PolicyError):
     """The direct-profile config the policy names is absent."""
+
+    diagnostic_hint = (
+        "Add a `[direct.NAME]` table with engine_url, cert_dir, user_directory "
+        "and user_id to $XDG_CONFIG_HOME/qlix/config.toml (default ~/.config), or drop "
+        "`profile` from the policy target and give it those same four keys inline. "
+        "See `Read Engine metadata directly with a client certificate` in README.md."
+    )
 
 
 def assert_trusted_policy_location(

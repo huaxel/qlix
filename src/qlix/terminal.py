@@ -37,45 +37,9 @@ def _style(text: str, code: str, *, color: bool) -> str:
 
 
 def diagnostic(exc: ValueError | OSError) -> str:
-    from .manifest import ManifestMissing
-    from .policy import CredentialFileMissing, PolicyFileMissing, ProfileFileMissing
-
-    if isinstance(exc, ManifestMissing):
-        # The first command in the "Start here" list, run before `qlix init`,
-        # used to be a dead end; name the step that creates the file.
-        return (
-            f"error: {terminal_text(str(exc))}\n"
-            "hint: Run `qlix init` in this directory to create Qlikfile.toml, "
-            "or pass the path to an existing one."
-        )
-    if isinstance(exc, PolicyFileMissing):
-        return (
-            f"error: {terminal_text(str(exc))}\n"
-            "hint: Write a policy that binds the target to one connection, endpoint, app UUID "
-            "and the operations you grant, then keep it outside the checkout "
-            "($XDG_CONFIG_HOME/qlix/policy.toml, or QLIX_POLICY_FILE for CI). "
-            "See `Targets, policy, and read-only preflight` in README.md."
-        )
-    if isinstance(exc, ProfileFileMissing):
-        # The next step is writing a profile, not exporting a certificate: the
-        # credential hint sent the operator to the QMC for a missing config. The
-        # path follows the same XDG rule qlix reads, and the second route edits the
-        # policy, because a policy-bound target cannot take --engine-url spellings.
-        # Both routes name every required key: an inline target needs four, and a
-        # partial list sends the operator into a second error before the first clears.
-        return (
-            f"error: {terminal_text(str(exc))}\n"
-            "hint: Add a `[direct.NAME]` table with engine_url, cert_dir, user_directory "
-            "and user_id to $XDG_CONFIG_HOME/qlix/config.toml (default ~/.config), or drop "
-            "`profile` from the policy target and give it those same four keys inline. "
-            "See `Read Engine metadata directly with a client certificate` in README.md."
-        )
-    if isinstance(exc, CredentialFileMissing):
-        return (
-            f"error: {terminal_text(str(exc))}\n"
-            "hint: Export root.pem, client.pem and client_key.pem from the QMC into a directory "
-            "outside this checkout, readable only by you, and point the profile's cert_dir there."
-        )
+    hint = getattr(exc, "diagnostic_hint", None)
+    if isinstance(hint, str):
+        return f"error: {terminal_text(str(exc))}\nhint: {hint}"
     if isinstance(exc, OSError) and exc.filename is not None and exc.filename2 is None:
         path = terminal_text(str(exc.filename))
         if isinstance(exc, FileNotFoundError):
