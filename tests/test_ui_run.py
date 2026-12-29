@@ -1,10 +1,12 @@
 import json
 import shutil
+import time
 from pathlib import Path
 
 import pytest
 
 from qlix.cli import main
+from qlix.ui_run import run_ui
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 APP = "00000000-0000-0000-0000-000000000001"
@@ -55,3 +57,36 @@ def test_runner_requires_valid_manifest_before_loading_driver(tmp_path, capsys):
     marker.unlink()
     assert main(args) == 1
     assert not marker.exists()  # An existing output never starts a browser driver.
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is required")
+def test_runner_timeout_kills_a_hung_driver(tmp_path):
+    manifest, driver, report = (tmp_path / name for name in ("manifest", "driver.mjs", "report"))
+    assert (
+        main(
+            [
+                "dsl",
+                "ui-manifest",
+                str(EXAMPLES / "synthetic-smoke.yaml"),
+                str(EXAMPLES / "synthetic-smoke-ui.yaml"),
+                "--base-url",
+                BASE,
+                "--app",
+                APP,
+                "--output",
+                str(manifest),
+            ]
+        )
+        == 0
+    )
+    driver.write_text(
+        "export async function withTab() {\n"
+        "  setInterval(() => {}, 1000);\n"
+        "  await new Promise(() => {});\n"
+        "}\n"
+    )
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="deadline"):
+        run_ui(manifest, driver, report, timeout_seconds=0.5)
+    assert time.monotonic() - started < 5
+    assert not report.exists()
