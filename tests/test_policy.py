@@ -613,6 +613,31 @@ def test_policy_file_must_be_a_regular_file(project, tmp_path):
         assert_trusted_policy_location(directory, project)
 
 
+def test_policy_in_writable_non_sticky_parent_is_refused(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o777)
+    policy = shared / "policy.toml"
+    policy.write_text("version = 1\n")
+    policy.chmod(0o600)
+    with pytest.raises(PolicyError, match="parent directory"):
+        assert_trusted_policy_location(policy, project / "Qlikfile.toml")
+
+
+def test_policy_in_sticky_world_writable_parent_is_allowed(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o1777)
+    policy = shared / "policy.toml"
+    policy.write_text("version = 1\n")
+    policy.chmod(0o600)
+    assert assert_trusted_policy_location(policy, project / "Qlikfile.toml") == policy.resolve()
+
+
 def test_resolution_is_synchronous(trusted, project):
     # Guard the contract: resolution must not open a transport or an event loop.
     resolved = resolve(write_policy(trusted, SSO_POLICY), project)

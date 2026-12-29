@@ -291,8 +291,26 @@ def assert_trusted_policy_location(
             f"The {label} must live outside the checked-out repository; "
             "a checkout cannot grant itself access."
         )
-    if resolved.stat().st_mode & 0o022:
+    info = resolved.stat()
+    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+        raise PolicyError(f"{label.capitalize()} file {resolved} is owned by another user.")
+    if info.st_mode & 0o022:
         raise PolicyError(f"{label.capitalize()} file {resolved} is writable by group or others.")
+    for directory in resolved.parents:
+        try:
+            directory_info = directory.stat()
+        except OSError as exc:
+            raise PolicyError(
+                f"Could not verify the parent directory of {label} file {resolved}: "
+                f"{exc.strerror or exc}."
+            ) from None
+        # A sticky world-writable directory such as /tmp protects our own entries
+        # from unlink/rename; a non-sticky writable directory can swap the file.
+        if directory_info.st_mode & 0o022 and not directory_info.st_mode & 0o1000:
+            raise PolicyError(
+                f"The parent directory {directory} of {label} file {resolved} is writable "
+                "by group or others."
+            )
     return resolved
 
 
