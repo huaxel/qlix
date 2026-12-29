@@ -1898,7 +1898,9 @@ def main(argv: list[str] | None = None) -> int:
             or (args.op == "dsl" and args.dsl_op in {"validate-fields", "validate-expressions"})
         ) and result["valid"] is not True:
             return 1
-    except (ValueError, OSError) as exc:
+    except Exception as exc:
+        if not _is_user_facing_error(exc):
+            raise
         if _use_terminal_diagnostics(args):
             from .terminal import diagnostic
 
@@ -1907,6 +1909,17 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 1
     return 0
+
+
+def _is_user_facing_error(exc: BaseException) -> bool:
+    """Whether an exception is part of the CLI's clean error contract."""
+    if isinstance(exc, (ValueError, OSError)):
+        return True
+    try:
+        from .dsl.spec import QlikSpecError
+    except ImportError:
+        return False
+    return isinstance(exc, QlikSpecError)
 
 
 def _use_terminal_diagnostics(args: argparse.Namespace) -> bool:

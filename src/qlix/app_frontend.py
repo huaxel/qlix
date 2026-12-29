@@ -24,7 +24,7 @@ from .dsl.runtime import (
     inspection_documents,
     require_live_supported,
 )
-from .dsl.spec import FrontendSpec, parse_spec
+from .dsl.spec import FrontendSpec, QlikSpecError, parse_spec
 from .engine.client import Document, EngineSession
 from .engine.load_script import get_script
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_ERROR, EXIT_OK
@@ -318,7 +318,7 @@ def run(args: argparse.Namespace) -> int:
         code = EXIT_ERROR
         error = (
             str(exc)
-            if isinstance(exc, (ValueError, OSError))
+            if isinstance(exc, (ValueError, OSError, QlikSpecError))
             else f"Frontend stopped ({type(exc).__name__})."
         )
     print(

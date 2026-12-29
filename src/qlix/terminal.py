@@ -36,7 +36,7 @@ def _style(text: str, code: str, *, color: bool) -> str:
     return f"\x1b[{code}m{text}\x1b[0m" if color else text
 
 
-def diagnostic(exc: ValueError | OSError) -> str:
+def diagnostic(exc: Exception) -> str:
     hint = getattr(exc, "diagnostic_hint", None)
     if isinstance(hint, str):
         return f"error: {terminal_text(str(exc))}\nhint: {hint}"

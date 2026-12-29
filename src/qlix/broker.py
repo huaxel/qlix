@@ -233,6 +233,13 @@ def _public_error(exc: Exception) -> str:
     kind = type(exc).__name__
     if type(exc) is ValueError:
         return _first_line(exc) or kind
+    try:
+        from qlix.dsl.spec import QlikSpecError
+    except ImportError:
+        pass
+    else:
+        if isinstance(exc, QlikSpecError):
+            return _first_line(exc) or kind
     if isinstance(
         exc, (RuntimeError, PermissionError, FileNotFoundError, TimeoutError)
     ) or kind in (

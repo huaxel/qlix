@@ -86,6 +86,57 @@ def test_explain_plan_cli_stays_additive(
             assert args.review_plan == output and args.manifest == FIXTURE
 
 
+def test_app_plan_reports_invalid_sheet_yaml_without_traceback(tmp_path, monkeypatch, capsys):
+    manifest = tmp_path / "Qlikfile.toml"
+    script = tmp_path / "load.qvs"
+    sheets = tmp_path / "sheets.yaml"
+    manifest.write_text(
+        'version = 1\n[targets.smoke]\nconnection = "p"\n'
+        'script = "load.qvs"\nsheets = "sheets.yaml"\n'
+    )
+    script.write_text("LET x = 1;\n")
+    sheets.write_text("version: 1\napp: x\nsheets: [bad\n")
+    target = ResolvedTarget(
+        "smoke", "direct", "p", APP, frozenset({"read"}), tmp_path / "policy.toml"
+    )
+    monkeypatch.setattr(app_plan, "resolve_target", lambda *a, **k: target)
+    output = tmp_path / "out.json"
+    code = main(["app", "plan", str(manifest), "--target", "smoke", "--output", str(output)])
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == "" and "Traceback" not in captured.err
+    assert json.loads(captured.err)["error"]
+    assert not output.exists()
+
+
+def test_app_adopt_reports_invalid_sheet_yaml_without_traceback(tmp_path, capsys):
+    manifest = tmp_path / "Qlikfile.toml"
+    script = tmp_path / "load.qvs"
+    sheets = tmp_path / "sheets.yaml"
+    manifest.write_text(
+        f'version = 1\n[targets.smoke]\nconnection = "p"\n'
+        f'script = "load.qvs"\nsheets = "sheets.yaml"\napp = "{APP}"\n'
+    )
+    script.write_text("LET x = 1;\n")
+    sheets.write_text("version: 1\napp: x\nsheets: [bad\n")
+    code = main(
+        ["app", "adopt", str(manifest), "--target", "smoke", "--output", str(tmp_path / "b.json")]
+    )
+    captured = capsys.readouterr()
+    assert code == 1
+    assert captured.out == "" and "Traceback" not in captured.err
+    assert json.loads(captured.err)["error"]
+
+
+def test_broker_public_error_preserves_safe_spec_reason():
+    from qlix import broker
+    from qlix.dsl.runtime import ApplyError, PreflightError
+
+    assert broker._public_error(ApplyError("Live state changed.")) == "Live state changed."
+    refusal = PreflightError("No persistent write attempted.", ApplyError("detail"))
+    assert broker._public_error(refusal) == "No persistent write attempted. Detail: detail"
+
+
 def test_upgrade_explanation_separates_compiler_yaml_and_combined_updates():
     import asyncio
     import copy

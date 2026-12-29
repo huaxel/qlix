@@ -16,7 +16,7 @@ from .artifacts import durable_json
 from .dsl.field_audit import collect_fields
 from .dsl.planner import canonical_json, load_plan_json
 from .dsl.runtime import PreflightError, require_live_supported
-from .dsl.spec import parse_spec
+from .dsl.spec import QlikSpecError, parse_spec
 from .engine.reload import ReloadRejectedError, ReloadUncertainError
 from .exit_codes import EXIT_CHECK_FAILED, EXIT_ERROR, EXIT_OK
 from .manifest import load_manifest
@@ -270,7 +270,10 @@ def run(args: argparse.Namespace) -> int:
         code = EXIT_ERROR
         error = (
             str(exc)
-            if isinstance(exc, (ValueError, OSError, ReloadRejectedError, ReloadUncertainError))
+            if isinstance(
+                exc,
+                (ValueError, OSError, QlikSpecError, ReloadRejectedError, ReloadUncertainError),
+            )
             else f"Deployment stopped ({type(exc).__name__})."
         )
     finally:

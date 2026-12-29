@@ -16,7 +16,7 @@ from .artifacts import durable_json
 from .dsl.compiler import compile_spec_to_dict
 from .dsl.field_audit import collect_fields
 from .dsl.planner import load_plan_json
-from .dsl.spec import parse_spec
+from .dsl.spec import QlikSpecError, parse_spec
 from .engine.client import Document, EngineSession
 from .engine.load_script import get_script, save_script
 from .engine.reload import ReloadRejectedError, ReloadUncertainError, reload_open_document
@@ -224,7 +224,10 @@ def run(args: argparse.Namespace) -> int:
         code = EXIT_ERROR
         error = (
             str(exc)
-            if isinstance(exc, (ValueError, OSError, ReloadRejectedError, ReloadUncertainError))
+            if isinstance(
+                exc,
+                (ValueError, OSError, QlikSpecError, ReloadRejectedError, ReloadUncertainError),
+            )
             else f"Reload stopped ({type(exc).__name__})."
         )
     print(
