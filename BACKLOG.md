@@ -4,7 +4,15 @@ The goal is to create or update a native Qlik app from Git-tracked **QVS load sc
 
 The pitch has prior art. [Prior art](docs/prior-art.md) records what Git-driven Qlik deployment already does, which claims would be false, and why ownership beats snapshotting.
 
-## 0.9.5
+## 0.9.6
+
+- **Spec failures stay in the error contract.** Malformed or invalid sheet YAML in `app plan`, `app adopt` and other frontend commands now returns the normal error line or JSON object instead of an unhandled traceback. Brokered frontend and planning failures keep their safe reason instead of reporting only `ApplyError` or `QlikSpecError`, and typed validation errors still retain their subclasses.
+- **One script content digest.** Stored-script comparisons in `app check`, `script plan`, `script apply`, `script-hash`, reload checks and frontend reviews strip a UTF-8 BOM and normalize CRLF/CR line endings to LF. Explicit syntax staging still requires exact readback bytes. Plans or reviews made from CRLF or BOM scripts can change `planHash`; regenerate them before applying.
+- **Incremental frontend apply.** Direct frontend apply no longer captures the complete live object graph around every entity write, which made large applies quadratic. It still keeps full captures at preflight, pre-save and post-save, and checks inventories, model fields and the touched object graph per write. On the fake-engine fixture a 10-entity apply uses about 105 object reads instead of 230.
+- **Trusted policy files check ownership and directories.** Policy, profile and PEM files must be owned by the current user, and no ancestor directory may be group or world writable unless sticky. A file in a shared writable directory is refused.
+- **`dsl ui-run` is bounded.** The packaged runner now runs through the stoppable signal path with a 600-second deadline and kills the child process group on timeout or cancellation.
+
+## Released in [0.9.5](https://pypi.org/project/qlix/0.9.5/)
 
 - **Editing columns no longer erases settings adoption accepted silently.** Since 0.9.2 `app adopt` accepts some undeclared member settings, such as a custom total label, but adding, removing or reordering columns, or changing an inline measure's formula, replaced the whole list and dropped them without a conflict. Members are now paired by identity. The check after each write pairs them the same way, so a setting you removed while also moving columns is reported if Qlik kept it. Changing a formula while also changing the number of measures still resets that one measure. Lists inside a column had the same problem on any edit: relabelling a column dropped an undeclared sort tie-breaker. A list you did not change is now left as Qlik stored it; changing a sort still replaces that sort. Audited by marking 83 646 tolerated undeclared slots across 137 specs and planning 630 edits: 235 kinds of silent loss on 0.9.4, none after. Offline evidence only; plans for such edits get a new `planHash`.
 - **A cancelled Chrome attach releases its connection.** Stopping qlix while it waited for the Qlik tab left the DevTools socket and its reader open; cancellation now runs the same cleanup as an error.
