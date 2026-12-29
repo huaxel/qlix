@@ -311,6 +311,45 @@ def saved_inputs(doc, spec, baseline):
     return spec, snapshot, library, plan
 
 
+def test_apply_touches_only_bounded_objects_per_entity():
+    objects = {
+        f"kpi{i}": {"type": "kpi", "measure": "count", "position": [0, i, 4, 1]} for i in range(10)
+    }
+    spec = parse_spec(
+        {
+            "version": 1,
+            "app": "sample",
+            "dimensions": {},
+            "measures": {
+                "count": {"expression": "Sum(Count)", "label": "Nombre", "format": "integer"}
+            },
+            "sheets": {"overview": {"title": "Vue", "grid": [24, 50], "objects": objects}},
+        }
+    )
+    doc = FakeDocument()
+    reads = 0
+    read_object = doc.get_object
+
+    async def counting_get_object(key):
+        nonlocal reads
+        reads += 1
+        return await read_object(key)
+
+    doc.get_object = counting_get_object
+    snapshot = {
+        "appId": APP,
+        "sheets": [],
+        "libraryObjects": [],
+        "modelFields": list(doc.model_fields),
+    }
+    library = {"appId": APP, "masterLibraryComplete": True, "masters": {}}
+    plan = plan_frontend(spec, snapshot, app_id=APP, library_snapshot=library)
+    assert run_apply(doc, (spec, snapshot, library, plan))["status"] == "verified"
+    # Full-state capture per entity was quadratic (about 230 get_object reads for 10 entities);
+    # incremental verification stays linear here.
+    assert reads < 160
+
+
 def test_creates_in_dependency_order_and_records_verified_baseline(inputs):
     doc = FakeDocument()
     result = run_apply(doc, inputs)

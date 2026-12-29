@@ -698,50 +698,6 @@ def _preflight(
     _require_plan_applies(state, plan, live, owned)
 
 
-def _check_transition(
-    before: dict[str, Any],
-    after: dict[str, Any],
-    kind: str,
-    key: str,
-    desired: dict[str, Any],
-    create: bool,
-    parent: str | None,
-    parent_properties: dict[str, Any] | None = None,
-    *,
-    reviewed_before: dict[str, Any] | None,
-) -> None:
-    if after["modelFields"] != before["modelFields"]:
-        raise ApplyError("Model field inventory changed during frontend mutation.")
-    group = "masters" if kind in {"dimension", "measure"} else "objects"
-    for category in ("objects", "masters"):
-        expected_ids = set(before[category]) | ({key} if create and category == group else set())
-        if set(after[category]) != expected_ids:
-            raise ApplyError("Global inventory changed during mutation.")
-        allowed_changes = {key}
-        if parent_properties is not None and category == "objects" and parent is not None:
-            allowed_changes.add(parent)
-        for other in before[category]:
-            if other not in allowed_changes and canonical_json(
-                before[category][other]
-            ) != canonical_json(after[category][other]):
-                raise ApplyError(f"Unrelated live properties changed during mutation: {other}.")
-    if not matches_reviewed_write(desired, after[group].get(key), before=reviewed_before):
-        raise ApplyError(f"Engine did not retain intended properties: {key}.")
-    if parent_properties is not None and (
-        parent is None or not matches_declared(parent_properties, after["objects"].get(parent))
-    ):
-        raise ApplyError(f"Engine did not retain intended parent properties: {parent}.")
-    expected_parents = dict(before["parents"])
-    expected_children = copy.deepcopy(before["children"])
-    if create and group == "objects":
-        expected_children[key] = []
-        if parent is not None:
-            expected_parents[key] = parent
-            expected_children[parent] = sorted(expected_children[parent] + [key])
-    if expected_parents != after["parents"] or expected_children != after["children"]:
-        raise ApplyError("Live child graph changed unexpectedly during mutation.")
-
-
 async def _verify_layout(doc: EngineDocument, entity: dict[str, Any], expected_type: str) -> None:
     handle = await _handle(doc, entity["kind"], entity["id"])
     layout = await handle.get_layout()
@@ -807,6 +763,238 @@ async def _bind_entity_write(
     return partial(handle.create_child, props, parent_properties), parent_properties
 
 
+def _object_inventory_codes(roots: object) -> dict[str, str]:
+    if not isinstance(roots, list):
+        raise ApplyError("Missing persistent object inventory.")
+    codes: dict[str, str] = {}
+    for item in roots:
+        if not isinstance(item, dict):
+            raise ApplyError("Invalid generic inventory entry.")
+        key, kind = _info(item.get("qInfo"))
+        if key in codes:
+            raise ApplyError(f"Duplicate generic inventory ID: {key}.")
+        codes[key] = kind
+    return codes
+
+
+def _master_inventory_ids(inventory: object) -> dict[str, list[str]]:
+    if not isinstance(inventory, dict) or not (
+        {"dimension", "measure"} <= set(inventory) <= {"dimension", "measure", "masterobject"}
+    ):
+        raise ApplyError("Incomplete master inventory.")
+    result: dict[str, list[str]] = {}
+    for kind in ("dimension", "measure"):
+        ids = inventory[kind]
+        if (
+            not isinstance(ids, list)
+            or any(not isinstance(item, str) or not item for item in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ApplyError("Invalid master inventory.")
+        result[kind] = sorted(ids)
+    return result
+
+
+def _expected_object_codes(
+    state: dict[str, Any], create_key: str | None = None, create_type: str | None = None
+) -> dict[str, str]:
+    codes = {name: props["qInfo"]["qType"] for name, props in state["objects"].items()}
+    if create_key is not None and create_type is not None:
+        codes[create_key] = create_type
+    return codes
+
+
+def _expected_master_ids(
+    state: dict[str, Any], create_key: str | None = None, create_type: str | None = None
+) -> dict[str, list[str]]:
+    result = {
+        master_kind: sorted(
+            name
+            for name, props in state["masters"].items()
+            if props["qInfo"]["qType"] == master_kind
+        )
+        for master_kind in ("dimension", "measure")
+    }
+    if create_key is not None and create_type in {"dimension", "measure"}:
+        result[create_type] = sorted({*result[create_type], create_key})
+    return result
+
+
+async def _verify_live_state(
+    doc: EngineDocument,
+    state: dict[str, Any],
+    *,
+    kind: str,
+    key: str,
+    create: bool,
+    parent: str | None,
+    include_metadata: bool = False,
+) -> None:
+    """Verify drift cheaply before a mutation without re-reading every object.
+
+    The full object graph was captured once at preflight. Before each write we
+    check the inventory, masters, model fields, and any existing object this
+    write can overwrite. The full capture before save still checks every
+    unrelated property and child edge.
+    """
+    actual_codes = _object_inventory_codes(await doc.list_objects())
+    expected_codes = _expected_object_codes(state)
+    if actual_codes != expected_codes:
+        synthetic: dict[str, Any] = {}
+        for name, object_type in actual_codes.items():
+            props = state["objects"].get(name)
+            if props is not None and props["qInfo"]["qType"] == object_type:
+                synthetic[name] = props
+            else:
+                synthetic[name] = {"qInfo": {"qId": name, "qType": object_type}}
+        _raise_state_drift(
+            "Live state changed between reviewed mutations.",
+            state,
+            {**state, "objects": synthetic},
+        )
+    if include_metadata:
+        actual_masters = _master_inventory_ids(await doc.list_master_ids())
+        expected_masters = _expected_master_ids(state)
+        if actual_masters != expected_masters:
+            synthetic_masters: dict[str, Any] = {}
+            for master_kind, ids in actual_masters.items():
+                for master_id in ids:
+                    props = state["masters"].get(master_id)
+                    if props is not None and props["qInfo"]["qType"] == master_kind:
+                        synthetic_masters[master_id] = props
+                    else:
+                        synthetic_masters[master_id] = {
+                            "qInfo": {"qId": master_id, "qType": master_kind}
+                        }
+            _raise_state_drift(
+                "Live state changed between reviewed mutations.",
+                state,
+                {**state, "masters": synthetic_masters},
+            )
+        fields = await _read_model_fields(doc)
+        if sorted(fields) != state["modelFields"]:
+            _raise_state_drift(
+                "Model field inventory changed during frontend mutation.",
+                state,
+                {**state, "modelFields": sorted(fields)},
+            )
+    group = "masters" if kind in {"dimension", "measure"} else "objects"
+    if not create:
+        expected = state[group].get(key)
+        if expected is None:
+            raise ApplyError(f"Managed live object is missing: {key}.")
+        actual = await (await _handle(doc, kind, key)).get_properties()
+        if not isinstance(actual, dict) or canonical_json(actual) != canonical_json(expected):
+            synthetic_group = dict(state[group])
+            if isinstance(actual, dict):
+                synthetic_group[key] = actual
+            else:
+                synthetic_group.pop(key, None)
+            _raise_state_drift(
+                "Live state changed between reviewed mutations.",
+                state,
+                {**state, group: synthetic_group},
+            )
+    if parent is not None and parent in state["objects"]:
+        parent_actual = await (await _handle(doc, "object", parent)).get_properties()
+        if not isinstance(parent_actual, dict) or canonical_json(parent_actual) != canonical_json(
+            state["objects"][parent]
+        ):
+            synthetic_objects = dict(state["objects"])
+            if isinstance(parent_actual, dict):
+                synthetic_objects[parent] = parent_actual
+            else:
+                synthetic_objects.pop(parent, None)
+            _raise_state_drift(
+                "Live state changed between reviewed mutations.",
+                state,
+                {**state, "objects": synthetic_objects},
+            )
+
+
+async def _verify_entity_transition(
+    doc: EngineDocument,
+    state: dict[str, Any],
+    *,
+    kind: str,
+    key: str,
+    desired: dict[str, Any],
+    create: bool,
+    parent: str | None,
+    parent_properties: dict[str, Any] | None,
+    reviewed_before: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Read back only the touched object and graph, returning the updated state."""
+    group = "masters" if kind in {"dimension", "measure"} else "objects"
+    handle = await _handle(doc, kind, key)
+    actual = await handle.get_properties()
+    expected_type = desired["qInfo"]["qType"]
+    if not isinstance(actual, dict) or _info(actual.get("qInfo")) != (key, expected_type):
+        raise ApplyError(f"Engine layout identity differs: {key}.")
+    if not matches_reviewed_write(desired, actual, before=reviewed_before):
+        raise ApplyError(f"Engine did not retain intended properties: {key}.")
+    fields = await _read_model_fields(doc)
+    if sorted(fields) != state["modelFields"]:
+        raise ApplyError("Model field inventory changed during frontend mutation.")
+    actual_codes = _object_inventory_codes(await doc.list_objects())
+    if actual_codes != _expected_object_codes(
+        state,
+        key if create and kind in {"sheet", "object"} else None,
+        expected_type if create and kind in {"sheet", "object"} else None,
+    ):
+        raise ApplyError("Global inventory changed during mutation.")
+    if kind in {"dimension", "measure"}:
+        actual_masters = _master_inventory_ids(await doc.list_master_ids())
+        if actual_masters != _expected_master_ids(
+            state,
+            key if create else None,
+            expected_type if create else None,
+        ):
+            raise ApplyError("Global inventory changed during mutation.")
+    parent_actual = None
+    if parent_properties is not None and parent is not None:
+        parent_actual = await (await _handle(doc, "object", parent)).get_properties()
+        if not isinstance(parent_actual, dict) or not matches_declared(
+            parent_properties, parent_actual
+        ):
+            raise ApplyError(f"Engine did not retain intended parent properties: {parent}.")
+    expected_children = copy.deepcopy(state["children"])
+    if create and group == "objects":
+        expected_children[key] = []
+        if parent is not None:
+            expected_children[parent] = sorted(expected_children.get(parent, []) + [key])
+    if kind in {"sheet", "object"}:
+        infos = await handle.get_child_infos()
+        if not isinstance(infos, list):
+            raise ApplyError("Missing child inventory.")
+        child_ids = sorted(_info(info)[0] for info in infos)
+        if child_ids != expected_children.get(key, []):
+            raise ApplyError("Live child graph changed unexpectedly during mutation.")
+        if parent_properties is not None and parent is not None:
+            parent_infos = await (await _handle(doc, "object", parent)).get_child_infos()
+            if not isinstance(parent_infos, list):
+                raise ApplyError("Missing child inventory.")
+            parent_child_ids = sorted(_info(info)[0] for info in parent_infos)
+            if parent_child_ids != expected_children.get(parent, []):
+                raise ApplyError("Live child graph changed unexpectedly during mutation.")
+    new_state: dict[str, Any] = {
+        "objects": dict(state["objects"]),
+        "masters": dict(state["masters"]),
+        "children": {name: list(items) for name, items in state["children"].items()},
+        "parents": dict(state["parents"]),
+        "modelFields": list(state["modelFields"]),
+    }
+    new_state[group][key] = copy.deepcopy(actual)
+    if parent_actual is not None and parent is not None:
+        new_state["objects"][parent] = copy.deepcopy(parent_actual)
+    if create and group == "objects":
+        new_state["children"][key] = []
+        if parent is not None:
+            new_state["parents"][key] = parent
+            new_state["children"][parent] = sorted(new_state["children"].get(parent, []) + [key])
+    return new_state
+
+
 async def _apply_scheduled_entity(
     doc: EngineDocument,
     entity: dict[str, Any],
@@ -839,9 +1027,14 @@ async def _apply_scheduled_entity(
     # A second sheet operation installs its final cells; duplicate final writes are no-ops.
     if not create and matches_reviewed_write(props, state[group][key], before=reviewed_before):
         return state
-    fresh = await capture_live(doc)
-    if canonical_json(fresh) != canonical_json(state):
-        _raise_state_drift("Live state changed between reviewed mutations.", state, fresh)
+    await _verify_live_state(
+        doc,
+        state,
+        kind=kind,
+        key=key,
+        create=create,
+        parent=parent,
+    )
     attempt = {
         "id": key,
         "kind": kind,
@@ -852,11 +1045,15 @@ async def _apply_scheduled_entity(
     record["status"] = "mutating"
     try:
         checkpoint(copy.deepcopy(record))
-        journal_state = await capture_live(doc)
-        if canonical_json(journal_state) != canonical_json(state):
-            _raise_state_drift(
-                "Live state changed while journaling the mutation.", state, journal_state
-            )
+        await _verify_live_state(
+            doc,
+            state,
+            kind=kind,
+            key=key,
+            create=create,
+            parent=parent,
+            include_metadata=True,
+        )
         write, parent_properties = await _bind_entity_write(
             doc, kind, key, props, state, indexed, create=create, parent=parent
         )
@@ -872,19 +1069,17 @@ async def _apply_scheduled_entity(
         checkpoint(copy.deepcopy(record))
         if actual_id != key:
             raise ApplyError(f"Engine substituted a requested stable ID: {key}.")
-    after = await capture_live(doc)
-    _check_transition(
+    new_state = await _verify_entity_transition(
+        doc,
         state,
-        after,
-        kind,
-        key,
-        props,
-        create,
-        parent,
-        parent_properties,
+        kind=kind,
+        key=key,
+        desired=props,
+        create=create,
+        parent=parent,
+        parent_properties=parent_properties,
         reviewed_before=reviewed_before,
     )
-    new_state = after
     attempt["status"] = "verified"
     checkpoint(copy.deepcopy(record))
     return new_state
