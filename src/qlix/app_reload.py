@@ -8,7 +8,6 @@ import os
 import sys
 import uuid
 from collections.abc import Callable
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +31,7 @@ from .policy import (
 )
 from .progress import Progress
 from .script_apply import verify_review
+from .script_identity import script_digest
 from .stoppable import run_stoppable
 
 
@@ -40,7 +40,7 @@ class ReloadCheckError(ValueError):
 
 
 async def _check_script(session: EngineSession, document: Document, expected: str) -> None:
-    actual = sha256((await get_script(session, document.handle)).encode("utf-8")).hexdigest()
+    actual = script_digest(await get_script(session, document.handle))
     if actual != expected:
         raise ReloadCheckError("The app script no longer matches the reviewed digest.")
 

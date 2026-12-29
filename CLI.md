@@ -856,8 +856,11 @@ under `scriptSyntax` and exits **2** without opening the persistent app. On
 acceptance qlix continues with normal live preflight. `scriptSyntax.scriptSha256`
 hashes the exact script bytes checked, while the tracked-script comparison
 ignores a UTF-8 BOM and normalizes line endings. These digests can differ.
-Neither step reloads or saves the app, and a successful syntax check does not
-verify reload or browser rendering.
+Script planning, brokered `script-hash`, reload checks, and frontend reviews use
+that same BOM-stripped LF content digest for stored-script comparisons; explicit
+syntax readback still checks the exact bytes sent. Neither step reloads or saves
+the app, and a successful syntax check does not verify reload or browser
+rendering.
 
 ### Require Engine syntax acceptance before script review
 

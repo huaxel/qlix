@@ -42,6 +42,7 @@ from .policy import (
     open_direct_session,
     resolve_target,
 )
+from .script_identity import script_digest
 from .stoppable import run_stoppable
 
 
@@ -60,7 +61,7 @@ def _binding(target: ResolvedTarget) -> dict[str, str]:
 
 
 async def _model_state(session: EngineSession, doc: Document, digest: str) -> str:
-    actual = sha256((await get_script(session, doc.handle)).encode("utf-8")).hexdigest()
+    actual = script_digest(await get_script(session, doc.handle))
     if actual != digest:
         raise ReviewError("Saved app script does not match the tracked script.")
     timestamp = (await doc.get_app_layout()).get("qLastReloadTime")
@@ -269,7 +270,7 @@ def run(args: argparse.Namespace) -> int:
         )
         spec = parse_spec(declared.sheets)
         require_live_supported(spec)
-        digest = sha256(declared.script.read_bytes()).hexdigest()
+        digest = script_digest(declared.script.read_bytes().decode("utf-8"))
         if planning:
             if args.output.exists() or args.output.is_symlink():
                 raise FileExistsError(f"Artifact already exists: {args.output}")

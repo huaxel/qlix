@@ -25,6 +25,7 @@ from .policy import (
     open_direct_session,
     resolve_target,
 )
+from .script_identity import script_digest
 
 
 class ScriptSyntaxRejected(ValueError):
@@ -100,7 +101,7 @@ async def direct_plan_basis(
     return {
         "appId": str(target.app_id),
         "endpoint": base,
-        "sha256": hashlib.sha256(live.encode("utf-8")).hexdigest(),
+        "sha256": script_digest(live),
     }
 
 
@@ -140,7 +141,7 @@ def plan_script(
         raise ValueError("Observed script hash is missing a canonical endpoint.")
     if not isinstance(live_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", live_digest):
         raise ValueError("Observed script hash is invalid.")
-    candidate_digest = hashlib.sha256(candidate).hexdigest()
+    candidate_digest = script_digest(candidate.decode("utf-8"))
     plan: dict[str, Any] = {
         "schemaVersion": 1,
         "kind": "qlix/script-plan",

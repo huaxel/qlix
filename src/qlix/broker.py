@@ -31,6 +31,7 @@ from uuid import UUID
 from .broker_cli import BACKENDS
 from .endpoint import endpoint as endpoint
 from .inventory_cli import exact_app_id, filter_apps, selected_app
+from .script_identity import script_digest
 
 if TYPE_CHECKING:
     import argparse
@@ -1091,7 +1092,7 @@ async def serve(
                 from qlix.engine.load_script import get_script
 
                 script = await get_script(session, doc.handle)
-                digest = {"appId": app, "sha256": hashlib.sha256(script.encode()).hexdigest()}
+                digest = {"appId": app, "sha256": script_digest(script)}
                 if op != "script_hash":
                     digest["endpoint"] = url
                 if syntax is not None:

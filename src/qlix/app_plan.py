@@ -39,12 +39,13 @@ from .policy import (
     resolve_target,
 )
 from .progress import Progress
+from .script_identity import script_digest
 from .script_plan import ScriptSyntaxRejected, check_direct_script_syntax, plan_script
 from .stoppable import StopRequested, run_stoppable
 
 
 async def _observe(session: EngineSession, doc: Document) -> tuple[str, str | None]:
-    digest = sha256((await get_script(session, doc.handle)).encode("utf-8")).hexdigest()
+    digest = script_digest(await get_script(session, doc.handle))
     stamp = (await doc.get_app_layout()).get("qLastReloadTime")
     return digest, stamp if isinstance(stamp, str) and stamp.strip() else None
 

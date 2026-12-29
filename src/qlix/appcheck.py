@@ -50,6 +50,7 @@ from .policy import (
 from .qvd_header import QvdHeader
 from .qvd_lineage import parse_prefixes, summarize_qvds
 from .reference import Reference, load_reference
+from .script_identity import script_digest
 from .script_lineage import LineageError, analyze_path
 from .script_lint import attach_lint_scope, bind_qvd_sources, lint_script
 from .script_plan import ScriptSyntaxRejected, check_direct_script_syntax, require_syntax_acceptance
@@ -59,17 +60,6 @@ KIND = "qlix/app-check"
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _DETAIL_LIMIT = 240
-
-
-def script_digest(text: str) -> str:
-    """Hash a script the way Qlik stores it: BOM removed, line endings LF.
-
-    Normalising here keeps a CRLF checkout from reporting false drift against
-    the LF script the Engine returns, while any real character change still
-    changes the digest.
-    """
-    normalized = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    return sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def _first_line(value: object) -> str:

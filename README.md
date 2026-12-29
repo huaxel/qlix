@@ -338,7 +338,7 @@ The diff is private and the JSON summary contains only hashes, a change flag, an
 
 ### 5. Rehearse and apply
 
-`qlix script apply candidate.qvs --review-plan script-plan.json` rehearses offline. Saving requires `--apply --confirm-plan HASH --base-url URL --artifacts-dir EXISTING_DIR`, an exact candidate and target match, a transient syntax check, and a fresh live script comparison. It backs up the old script privately, journals attempts, and reopens the app to verify the script after saving. It does **not** reload, verify the data model, or roll back automatically.
+`qlix script apply candidate.qvs --review-plan script-plan.json` rehearses offline. Saving requires `--apply --confirm-plan HASH --base-url URL --artifacts-dir EXISTING_DIR`, an exact candidate and target match, a transient syntax check, and a fresh live script comparison. Stored-script comparisons ignore a UTF-8 BOM and normalize CRLF/CR line endings to LF, matching `app check`; syntax staging still requires exact readback bytes. It backs up the old script privately, journals attempts, and reopens the app to verify the script after saving. It does **not** reload, verify the data model, or roll back automatically.
 
 To reuse an existing sign-in, start the broker with `qlix connect NAME --url URL --script-write-app APP_UUID` and pass `--connection NAME` to `script apply`. The script permission is separate from frontend writes. The broker rechecks the exact candidate and reviewed target, then opens and closes each Engine socket in sequence under that one sign-in. Reconnect clears write scopes. This path is covered by fake Engine tests; do not treat it as live acceptance.
 

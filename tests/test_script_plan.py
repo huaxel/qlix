@@ -8,21 +8,29 @@ from qlix import broker
 from qlix.checks import script_syntax_locations
 from qlix.cli import main
 from qlix.script_apply import verify_review
+from qlix.script_identity import script_digest
 from qlix.script_plan import plan_script, require_syntax_acceptance
 
 APP = UUID("00000000-0000-0000-0000-000000000001")
 ENDPOINT = "https://example.invalid/proxy"
 SCRIPT = b"LET v = 1;\r\n"
-OBSERVED = {"appId": str(APP), "endpoint": ENDPOINT, "sha256": hashlib.sha256(SCRIPT).hexdigest()}
+RAW_SCRIPT_SHA = hashlib.sha256(SCRIPT).hexdigest()
+OBSERVED = {
+    "appId": str(APP),
+    "endpoint": ENDPOINT,
+    "sha256": script_digest(SCRIPT.decode("utf-8")),
+}
 
 
-def test_exact_noop_and_hash_binds_endpoint_and_bytes():
+def test_noop_and_hash_bind_endpoint_and_normalized_content():
     plan = plan_script(SCRIPT, APP, OBSERVED)
     assert plan == plan_script(SCRIPT, APP, dict(reversed(list(OBSERVED.items()))))
     assert plan["target"] == {"endpoint": ENDPOINT, "appId": str(APP)}
     assert plan["status"] == "noop"
+    assert plan["candidateScriptSha256"] == OBSERVED["sha256"]
     assert not (plan["syntaxChecked"] or plan["reloaded"] or plan["saved"])
-    changed = plan_script(SCRIPT.replace(b"\r\n", b"\n"), APP, OBSERVED)
+    assert plan_script(SCRIPT.replace(b"\r\n", b"\n"), APP, OBSERVED)["status"] == "noop"
+    changed = plan_script(b"LET v = 2;\r\n", APP, OBSERVED)
     assert changed["status"] == "changed"
     other = plan_script(SCRIPT, APP, {**OBSERVED, "endpoint": ENDPOINT + "-other"})
     assert len({plan["planHash"], changed["planHash"], other["planHash"]}) == 3
@@ -77,7 +85,7 @@ def test_cli_plan_sends_only_target_never_script_and_refuses_existing_output(
 def test_syntax_verdict_must_match_candidate_and_be_consistent(override):
     with pytest.raises(ValueError):
         require_syntax_acceptance(
-            SCRIPT, {"valid": True, "errorCount": 0, "scriptSha256": OBSERVED["sha256"], **override}
+            SCRIPT, {"valid": True, "errorCount": 0, "scriptSha256": RAW_SCRIPT_SHA, **override}
         )
 
 

@@ -31,6 +31,7 @@ from .policy import (
     direct_endpoint,
     direct_sessions,
 )
+from .script_identity import script_digest
 from .script_plan import plan_script, resolve_script_target
 from .stoppable import StopRequested, run_stoppable
 
@@ -58,7 +59,7 @@ def verify_review(candidate: bytes, reviewed: dict[str, Any]) -> dict[str, Any]:
 
 
 def _digest(script: str) -> str:
-    return hashlib.sha256(script.encode("utf-8")).hexdigest()
+    return script_digest(script)
 
 
 async def _apply(candidate: bytes, plan: dict[str, Any], directory: Path) -> dict[str, Any]:
@@ -125,7 +126,10 @@ async def apply_with_sessions(
         # Use the reviewed route, but don't open the persistent app in this session.
         async with session_context() as session:
             syntax = await check_script(session, script)
-            if syntax.get("valid") is not True or syntax.get("scriptSha256") != desired:
+            if (
+                syntax.get("valid") is not True
+                or syntax.get("scriptSha256") != hashlib.sha256(candidate).hexdigest()
+            ):
                 raise ValueError("Transient syntax check did not validate the reviewed candidate.")
     progress("Checking live script against the review")
     async with session_context() as session:

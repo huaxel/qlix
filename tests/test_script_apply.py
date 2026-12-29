@@ -10,6 +10,7 @@ import pytest
 from qlix import script_apply
 from qlix.cli import main
 from qlix.engine.client import Document, QlikEngineError
+from qlix.script_identity import script_digest
 from qlix.script_plan import plan_script
 
 APP = UUID("00000000-0000-0000-0000-000000000001")
@@ -24,7 +25,7 @@ def plan(candidate=AFTER):
         {
             "appId": str(APP),
             "endpoint": TARGET,
-            "sha256": hashlib.sha256(BEFORE.encode()).hexdigest(),
+            "sha256": script_digest(BEFORE),
         },
     )
 

@@ -708,7 +708,10 @@ class Lifecycle(unittest.TestCase):
                 self.assertEqual(
                     plan["observedScriptSha256"], hashlib.sha256(b"LET test = 1;").hexdigest()
                 )
-                self.assertEqual(plan["candidateScriptSha256"], hashlib.sha256(text).hexdigest())
+                self.assertEqual(
+                    plan["candidateScriptSha256"],
+                    hashlib.sha256(b"LET test = 1;\n").hexdigest(),
+                )
                 self.assertEqual(
                     self._call(env, "script", "check", str(script)),
                     {
@@ -1767,7 +1770,8 @@ class Lifecycle(unittest.TestCase):
                 result = json.loads(output.read_text())
                 self.assertTrue(result["syntaxChecked"])
                 self.assertEqual(
-                    result["candidateScriptSha256"], hashlib.sha256(script.read_bytes()).hexdigest()
+                    result["candidateScriptSha256"],
+                    hashlib.sha256(b"LOAD 1;\n").hexdigest(),
                 )
                 self.assertEqual(self._call(env, "connections")[0]["engine_socket_opens"], 4)
             finally:
