@@ -99,35 +99,47 @@ def summary(since_seconds: float) -> dict[str, Any]:
     limits: list[dict[str, Any]] = []
     terminal_logouts: list[dict[str, Any]] = []
     path = _path()
-    for source in (path.with_name(LOG_NAME + ".1"), path):
-        try:
-            text = source.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            continue
-        for raw in text.splitlines():
+    lock_fd: int | None = None
+    try:
+        lock_fd = os.open(path.with_name(LOG_NAME + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_SH)
+    except OSError:
+        if lock_fd is not None:
+            os.close(lock_fd)
+        lock_fd = None
+    try:
+        for source in (path.with_name(LOG_NAME + ".1"), path):
             try:
-                entry = json.loads(raw)
-            except json.JSONDecodeError:
+                text = source.read_text(encoding="utf-8")
+            except FileNotFoundError:
                 continue
-            if not isinstance(entry, dict) or not isinstance(entry.get("time"), (int, float)):
-                continue
-            if entry["time"] < cutoff:
-                continue
-            event = entry.get("event")
-            if event == "session-limit":
-                limits.append(entry)
-            elif event == "terminal-logout":
-                terminal_logouts.append(entry)
-            elif event == "sign-in" and isinstance(entry.get("id"), str):
-                sessions[entry["id"]] = {**entry, "status": None}
-            elif event == "sign-out" and entry.get("id") in sessions:
-                if not entry.get("signed_in"):
-                    status = "sign-in failed; may hold a slot"
-                elif entry.get("logout_acknowledged"):
-                    status = "logged out"
-                else:
-                    status = "logout unconfirmed; may hold a slot"
-                sessions[entry["id"]].update(status=status, closed=entry["time"])
+            for raw in text.splitlines():
+                try:
+                    entry = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(entry, dict) or not isinstance(entry.get("time"), (int, float)):
+                    continue
+                if entry["time"] < cutoff:
+                    continue
+                event = entry.get("event")
+                if event == "session-limit":
+                    limits.append(entry)
+                elif event == "terminal-logout":
+                    terminal_logouts.append(entry)
+                elif event == "sign-in" and isinstance(entry.get("id"), str):
+                    sessions[entry["id"]] = {**entry, "status": None}
+                elif event == "sign-out" and entry.get("id") in sessions:
+                    if not entry.get("signed_in"):
+                        status = "sign-in failed; may hold a slot"
+                    elif entry.get("logout_acknowledged"):
+                        status = "logged out"
+                    else:
+                        status = "logout unconfirmed; may hold a slot"
+                    sessions[entry["id"]].update(status=status, closed=entry["time"])
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
     here = socket.gethostname()
     rows = []
     for session in sessions.values():

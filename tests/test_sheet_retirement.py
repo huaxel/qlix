@@ -340,6 +340,7 @@ def test_combined_app_apply_requires_frontend_retire_for_a_pure_retirement(tmp_p
     sheets.write_text(yaml.safe_dump(_spec(include_old=False, retire=[OLD_SHEET])))
     for name in ("root.pem", "client.pem", "client_key.pem"):
         (tmp_path / name).touch()
+        (tmp_path / name).chmod(0o600)
     policy_file = tmp_path / "policy.toml"
     endpoint = "wss://engine.invalid:4747"
 

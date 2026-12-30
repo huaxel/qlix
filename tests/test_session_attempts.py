@@ -43,7 +43,7 @@ assert.equal(sockets, 1);
     _run_shim_check(setup, check)
 
 
-def test_previous_closing_socket_blocks_replacement():
+def test_previous_closing_socket_is_released_after_close_timeout():
     setup = """
 window.__qlikShimConfig = {closeTimeoutMs: 1};
 let sockets = 0;
@@ -61,7 +61,37 @@ globalThis.WebSocket = class {
 const shim = window.__qlikEngine;
 await shim.open('wss://example.invalid/app/a');
 await shim.close();  // Browser does not deliver a close event.
-await assert.rejects(shim.open('wss://example.invalid/app/b'), /not closed/);
-assert.equal(sockets, 1);
+await shim.open('wss://example.invalid/app/b');
+assert.equal(sockets, 2);
 """
+    _run_shim_check(setup, check)
+
+
+def test_existing_shim_socket_is_closed_before_a_new_broker_attaches():
+    setup = """
+window.__qlikShimConfig = {closeTimeoutMs: 1};
+let sockets = 0;
+globalThis.WebSocket = class {
+    static CLOSED = 3;
+    constructor() {
+        sockets++;
+        this.readyState = 1;
+        queueMicrotask(() => this.onmessage({data: '{"method":"OnConnected"}'}));
+    }
+    close() { this.readyState = 2; }
+};
+"""
+    reinstall = _ENGINE_SHIM_JS.strip().removesuffix(";")
+    check = (
+        """
+const shim = window.__qlikEngine;
+await shim.open('wss://example.invalid/app/a');
+// A previous broker died without closing its in-page socket.
+await ("""
+        + reinstall
+        + """);
+await window.__qlikEngine.open('wss://example.invalid/app/b');
+assert.equal(sockets, 2);
+"""
+    )
     _run_shim_check(setup, check)

@@ -294,7 +294,13 @@ def assert_trusted_policy_location(
     info = resolved.stat()
     if hasattr(os, "getuid") and info.st_uid != os.getuid():
         raise PolicyError(f"{label.capitalize()} file {resolved} is owned by another user.")
-    if info.st_mode & 0o022:
+    if label == "PEM credential":
+        if info.st_mode & 0o077:
+            raise PolicyError(
+                f"PEM credential file {resolved} is accessible by group or others; "
+                "it must be readable only by its owner."
+            )
+    elif info.st_mode & 0o022:
         raise PolicyError(f"{label.capitalize()} file {resolved} is writable by group or others.")
     for directory in resolved.parents:
         try:

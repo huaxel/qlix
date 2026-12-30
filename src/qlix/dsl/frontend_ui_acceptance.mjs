@@ -226,7 +226,8 @@ export function visibleButtonBackground(el) {
 export function validateManifest(m) {
   const packageKeys = ["packageHash", "deliveryPlanHash", "baselineHash"];
   const isPackage = packageKeys.some(key => Object.hasOwn(m, key));
-  keys(m, ["schemaVersion", "baseUrl", "appId", "logicalApp", "specHash", "suiteHash", "startSheet", "steps", "cleanup", ...(isPackage ? packageKeys : [])]);
+  const hasSheetObjects = Object.hasOwn(m, "sheetObjects");
+  keys(m, ["schemaVersion", "baseUrl", "appId", "logicalApp", "specHash", "suiteHash", "startSheet", "steps", "cleanup", ...(hasSheetObjects ? ["sheetObjects"] : []), ...(isPackage ? packageKeys : [])]);
   if (isPackage) requireThat(packageKeys.every(key => typeof m[key] === "string" && /^[0-9a-f]{64}$/.test(m[key])));
   requireThat(m.schemaVersion === 1 && typeof m.appId === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(m.appId));
   requireThat(/^[A-Za-z_][A-Za-z0-9_-]*$/.test(m.logicalApp));
@@ -236,8 +237,21 @@ export function validateManifest(m) {
   requireThat(base.protocol === "https:" && !base.username && !base.password && !base.search && !base.hash);
   requireThat(!/[\s\\%\p{Cc}\p{Cf}]/u.test(m.baseUrl) && !m.baseUrl.endsWith("/") && !/^https:\/\/[^/]*@/i.test(m.baseUrl));
   requireThat(!m.baseUrl.split("/").some(part => part === "." || part === ".."));
-  const sheet = id => typeof id === "string" && id.startsWith(`${m.logicalApp}__sheet__`) && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(id);
-  const object = (id, parent) => typeof id === "string" && id.startsWith(`${parent}__obj__`) && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(id);
+  const engineId = id => typeof id === "string" && /^(?!__)[A-Za-z0-9_][A-Za-z0-9_-]{2,511}$/.test(id);
+  const sheetMap = hasSheetObjects ? m.sheetObjects : null;
+  if (hasSheetObjects) {
+    requireThat(sheetMap !== null && typeof sheetMap === "object" && !Array.isArray(sheetMap));
+    for (const [sheetId, ids] of Object.entries(sheetMap)) {
+      requireThat(engineId(sheetId) && Array.isArray(ids) && ids.length <= 10000 && new Set(ids).size === ids.length);
+      requireThat(ids.every(engineId));
+    }
+  }
+  const sheet = id => engineId(id) && (hasSheetObjects
+    ? Object.hasOwn(sheetMap, id)
+    : id.startsWith(`${m.logicalApp}__sheet__`));
+  const object = (id, parent) => engineId(id) && (hasSheetObjects
+    ? Array.isArray(sheetMap[parent]) && sheetMap[parent].includes(id)
+    : id.startsWith(`${parent}__obj__`));
   const button = (b, parent) => {
     keys(b, ["id", "label", "enabled"]);
     requireThat(object(b.id, parent) && typeof b.label === "string" && b.label.trim() && typeof b.enabled === "boolean");

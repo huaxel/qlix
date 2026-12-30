@@ -69,6 +69,7 @@ class QlikEngineError(RuntimeError):
     """
 
     detail: str | None = None
+    session_limit_recorded: bool = False
 
 
 def _created_id(result: Any, properties: Mapping[str, Any], method: str) -> str:
@@ -232,7 +233,7 @@ def restore_property_states(properties: Any, states: list[dict[str, Any]]) -> No
 # A failed or ambiguous production handshake never opens a replacement socket.
 _ENGINE_SHIM_JS = """
 (() => {
-  if (window.__qlikEngine) return;
+  const install = () => {
   // Test overrides via window.__qlikShimConfig (used by the Node harness);
   // production defaults apply when the config is absent.
   const _config = window.__qlikShimConfig || {};
@@ -253,6 +254,10 @@ _ENGINE_SHIM_JS = """
       call.reject(new Error(message));
     }
     pending.clear();
+  }
+
+  function clearSocket(socket) {
+    if (ws === socket) ws = null;
   }
 
   window.__qlikEngine = {
@@ -389,6 +394,7 @@ _ENGINE_SHIM_JS = """
         !socket
         || (typeof socket.readyState === "number" && socket.readyState === WebSocket.CLOSED)
       ) {
+        clearSocket(socket);
         failPending("The engine session was closed");
         return;
       }
@@ -397,13 +403,16 @@ _ENGINE_SHIM_JS = """
       // transport loss and leave the Engine session counted until proxy expiry.
       await new Promise((resolve) => {
         let settled = false;
+        let timedOut = false;
         const previousOnClose = socket.onclose;
         let timer;
         const finish = () => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          if (socket.onclose === onClose) socket.onclose = previousOnClose;
+          if (socket.onclose === onClose) {
+            socket.onclose = timedOut ? null : previousOnClose;
+          }
           resolve();
         };
         const onClose = (event) => {
@@ -414,12 +423,29 @@ _ENGINE_SHIM_JS = """
           }
         };
         socket.onclose = onClose;
-        timer = setTimeout(finish, CLOSE_TIMEOUT_MS);
+        timer = setTimeout(() => {
+          timedOut = true;
+          finish();
+        }, CLOSE_TIMEOUT_MS);
         try { socket.close(); } catch (_) { finish(); }
       });
+      clearSocket(socket);
       failPending("The engine session was closed");
     },
   };
+  };
+  if (window.__qlikEngine) {
+    const previous = window.__qlikEngine;
+    return Promise.resolve()
+      .then(() => previous.close())
+      .catch(() => {})
+      .then(() => {
+        window.__qlikEngine = null;
+        install();
+      });
+  }
+  install();
+  return Promise.resolve();
 })();
 """
 
@@ -464,6 +490,7 @@ class BrowserEngineTransport:
                     "...(window.__qlikShimConfig || {}), rpcTimeoutMs: timeoutMs }; }",
                     self._rpc_timeout_ms,
                 )
+            # The shim releases a previous broker's socket before installing.
             await self._page.evaluate(_ENGINE_SHIM_JS)
             self._installed = True
 
@@ -552,6 +579,8 @@ class EngineSession:
                 self._on_rpc_session_limit()
             wrapped: QlikEngineError = QlikSessionLimitError(f"{method} failed: {exc}")
             wrapped.detail = exc.detail
+            if self._on_rpc_session_limit is not None:
+                wrapped.session_limit_recorded = True
             raise wrapped from exc
         except QlikEngineError as exc:
             wrapped = QlikEngineError(f"{method} failed: {exc}")
@@ -1111,30 +1140,10 @@ def write_private_text(path: Path, payload: str) -> None:
     The published file is mode 0600: local artifacts derived from the live
     app (snapshots, backups, patch records) stay readable only by the owner.
     """
-    import os
-    import tempfile
+    from ..artifacts import durable_bytes
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            temporary = Path(handle.name)
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-        temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    durable_bytes(path, payload.encode("utf-8"), replace=True)
 
 
 def write_private_json(path: Path, record: Mapping[str, Any]) -> None:
@@ -1151,100 +1160,6 @@ def write_patch(patch_path: Path, record: Mapping[str, Any]) -> None:
     next preflight treats the unrecorded drift as a refusal, not a revert.
     """
     write_private_json(patch_path, record)
-
-
-def write_patch_exclusive(patch_path: Path, record: Mapping[str, Any]) -> None:
-    """Publish a patch record, refusing to replace an existing one.
-
-    Writes through a private, fsynced temporary file and publishes with an
-    atomic exclusive link: concurrent writers either publish first or get
-    FileExistsError, never a truncated or interleaved record. Raises
-    FileExistsError naming the path when a record already exists.
-    """
-    import os
-    import tempfile
-
-    patch_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        dir=patch_path.parent, prefix=f".{patch_path.name}.", suffix=".tmp"
-    )
-    temporary = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
-        try:
-            os.link(temporary, patch_path)
-        except FileExistsError:
-            raise FileExistsError(f"Patch record already exists: {patch_path}") from None
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def write_patch_intent(patch_path: Path, record: Mapping[str, Any]) -> Path:
-    """Persist an overwritable intent record before a live mutation.
-
-    Called before mutating the live app: if the run then dies between the
-    engine save and the final record publication, the intent file still
-    documents what was being changed and how to recover. The intent path is
-    ``<patch>-intent.json``; it is superseded by the verified record and may
-    be overwritten by a later attempt, because every mutation is
-    re-preflighted from the reviewed snapshot before the engine write.
-    Remove it with ``retire_patch_intent()`` once the verified record is
-    published.
-    """
-    intent_path = patch_path.with_name(f"{patch_path.stem}-intent{patch_path.suffix}")
-    write_patch(intent_path, {**record, "intent": True})
-    return intent_path
-
-
-def retire_patch_intent(intent_path: Path) -> None:
-    """Remove a superseded intent record after the verified patch is published."""
-    intent_path.unlink(missing_ok=True)
-
-
-def write_apply_failure(
-    failure_path: Path,
-    app_id: str,
-    *,
-    saved: bool,
-    originals: Mapping[str, Any],
-    error: BaseException,
-) -> None:
-    """Write a private failure record capturing pre-state for manual recovery.
-
-    Used by the single-save label/repair tools: a mid-mutation or post-save
-    verification failure leaves either dirty in-memory state (another session's
-    save may persist it) or a saved-but-unverified app. The record documents the
-    captured pre-state so an operator can restore manually.
-    """
-    record: dict[str, Any] = {
-        "appId": app_id,
-        "state": "uncertain" if not saved else "saved-but-unverified",
-        "saved": saved,
-        "error": str(error),
-    }
-    record["originals"] = dict(originals)
-    write_patch(failure_path, record)
-
-
-def retire_patch(patch_path: Path, slug: str = "reverted") -> Path:
-    """Rename a consumed patch record aside, preserving it as evidence.
-
-    Called after a successful revert: the active slot becomes free for a new
-    apply while the consumed record (with its rollback data) survives under a
-    timestamped name. Collision-safe, so repeated reverts never overwrite
-    earlier evidence.
-    """
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    retired = unique_path(
-        patch_path.with_name(f"{patch_path.stem}.{slug}-{timestamp}{patch_path.suffix}")
-    )
-    patch_path.replace(retired)
-    return retired
 
 
 def valid_base_url(value: str) -> str:
@@ -1280,24 +1195,6 @@ def valid_base_url(value: str) -> str:
         host = f"[{host}]"
     netloc = f"{host}:{port}" if port not in (None, 443) else host
     return f"https://{netloc}{parsed.path.rstrip('/')}"
-
-
-def add_base_url_argument(parser: argparse.ArgumentParser, default: str | None = None) -> None:
-    parser.add_argument(
-        "--base-url",
-        type=valid_base_url,
-        default=default,
-        help="Qlik host plus virtual-proxy prefix",
-    )
-
-
-def add_apply_argument(parser: argparse.ArgumentParser, help_text: str) -> None:
-    parser.add_argument("--apply", action="store_true", help=help_text)
-
-
-def require_apply_for_revert(args: argparse.Namespace) -> None:
-    """Refuse a live --revert restore unless --apply confirms write intent."""
-    require(args.apply, "--revert restores live objects; pass --apply to confirm the write.")
 
 
 _LOG = logging.getLogger(__name__)
@@ -1361,8 +1258,10 @@ async def browser_page(base_url: str) -> AsyncIterator[Any]:
     try:
         async with _browser_page(clean_base) as page:
             yield page
-    except QlikSessionLimitError:
-        broker.note_session_limit(clean_base)
+    except QlikSessionLimitError as exc:
+        if not getattr(exc, "session_limit_recorded", False):
+            broker.note_session_limit(clean_base)
+            exc.session_limit_recorded = True
         raise
     finally:
         if fd is not None:
@@ -1433,7 +1332,8 @@ async def _browser_page(base_url: str) -> AsyncIterator[Any]:
                                 "the virtual-proxy inactivity timeout."
                             )
                 finally:
-                    await context.close()
+                    with suppress(Exception):
+                        await context.close()
     finally:
         signin_log.closed(entry, clean_base, signed_in=signed_in, logout_acknowledged=acknowledged)
 

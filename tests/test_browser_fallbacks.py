@@ -345,6 +345,46 @@ async def test_cdp_page_reports_closed_connection_as_unavailable():
             await page.close()
 
 
+async def test_cdp_send_failure_marks_the_connection_unavailable():
+    page = CdpPage("ws://127.0.0.1:9222/devtools/browser/test", "https://qlik.example.test/azure")
+
+    class BrokenSocket:
+        async def send(self, _payload):
+            raise OSError("broken pipe")
+
+        async def close(self):
+            pass
+
+    page._socket = BrokenSocket()
+    with pytest.raises(CdpPageUnavailableError):
+        await page._send("Runtime.evaluate", {}, timeout=1)
+    assert page._read_error is not None
+
+
+async def test_cdp_close_fails_pending_requests_promptly():
+    page = CdpPage("ws://127.0.0.1:9222/devtools/browser/test", "https://qlik.example.test/azure")
+
+    class IdleSocket:
+        async def send(self, _payload):
+            pass
+
+        async def close(self):
+            pass
+
+    page._socket = IdleSocket()
+    task = asyncio.create_task(page._send("Runtime.evaluate", {}, timeout=60))
+    try:
+        async with asyncio.timeout(1):
+            while not page._pending:
+                await asyncio.sleep(0)
+        await page.close()
+        with pytest.raises(CdpPageUnavailableError):
+            await asyncio.wait_for(task, timeout=1)
+    finally:
+        if not task.done():
+            task.cancel()
+
+
 async def test_cdp_page_surfaces_in_page_error():
     async def fake_cdp(websocket):
         async for raw in websocket:

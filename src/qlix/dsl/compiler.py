@@ -45,6 +45,8 @@ from .spec import (
     SheetNavigationSpec,
     SheetSpec,
     ThresholdExpressionSpec,
+    effective_object_id,
+    effective_sheet_id,
     parse_spec,
 )
 
@@ -3214,11 +3216,11 @@ def compile_spec(spec: FrontendSpec) -> dict[str, Any]:
     compiled_sheets: list[dict[str, Any]] = []
     sheets = spec_copy.resolved_sheets()
 
-    sheet_ids = {key: (spec.id or f"{app}__sheet__{key}") for key, spec in sheets}
+    sheet_ids = {key: effective_sheet_id(app, key, sheet_spec) for key, sheet_spec in sheets}
     object_ids = {
-        (key, obj_key): (obj_spec.id or f"{sheet_ids[key]}__obj__{obj_key}")
-        for key, spec in sheets
-        for obj_key, obj_spec in spec.resolved_objects()
+        (key, obj_key): effective_object_id(app, key, sheet_spec, obj_key, obj_spec)
+        for key, sheet_spec in sheets
+        for obj_key, obj_spec in sheet_spec.resolved_objects()
     }
 
     for sheet_key, sheet_spec in sheets:

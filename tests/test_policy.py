@@ -273,6 +273,7 @@ def test_direct_profile_policy_resolves(trusted, project, direct_config, tmp_pat
     cert_dir.mkdir(parents=True)
     for name in ("root.pem", "client.pem", "client_key.pem"):
         (cert_dir / name).touch()
+        (cert_dir / name).chmod(0o600)
     resolved = resolve(write_policy(trusted, DIRECT_PROFILE), project)
     assert resolved.transport == "direct"
     assert isinstance(resolved.direct, DirectProfile)
@@ -339,6 +340,7 @@ def test_inline_direct_policy_resolves(trusted, project, monkeypatch):
     cert_dir.mkdir()
     for name in ("root.pem", "client.pem", "client_key.pem"):
         (cert_dir / name).touch()
+        (cert_dir / name).chmod(0o600)
     body = INLINE_DIRECT.replace("/srv/qlix/certs", str(cert_dir))
     resolved = resolve(write_policy(trusted, body), project)
     assert resolved.direct is not None
@@ -392,6 +394,7 @@ def test_transport_support_and_grants_are_independent(
         cert_dir.mkdir()
         for name in ("root.pem", "client.pem", "client_key.pem"):
             (cert_dir / name).touch()
+            (cert_dir / name).chmod(0o600)
         body = body.replace("/srv/qlix/certs", str(cert_dir))
     read_only = write_policy(trusted, body)
     with pytest.raises(PolicyError, match="does not grant"):
@@ -680,6 +683,14 @@ def test_read_refuses_a_credential_inside_the_same_git_worktree(tmp_path):
 def test_read_refuses_a_group_writable_credential_file(trusted, project, tmp_path):
     cert_dir = _pem_set(tmp_path / "private").resolve()
     (cert_dir / "client_key.pem").chmod(0o666)
+    body = INLINE_DIRECT.replace("/srv/qlix/certs", str(cert_dir))
+    with pytest.raises(PolicyError, match="(?i)PEM credential"):
+        resolve(write_policy(trusted, body), project)
+
+
+def test_read_refuses_a_group_readable_credential_file(trusted, project, tmp_path):
+    cert_dir = _pem_set(tmp_path / "private").resolve()
+    (cert_dir / "client_key.pem").chmod(0o644)
     body = INLINE_DIRECT.replace("/srv/qlix/certs", str(cert_dir))
     with pytest.raises(PolicyError, match="(?i)PEM credential"):
         resolve(write_policy(trusted, body), project)

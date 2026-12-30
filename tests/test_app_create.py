@@ -27,6 +27,7 @@ def project(tmp_path, monkeypatch):
     certs.mkdir()
     for key in ("root.pem", "client.pem", "client_key.pem"):
         (certs / key).touch()
+        (certs / key).chmod(0o600)
     policy = tmp_path / "policy.toml"
     policy.write_text(
         'version = 1\n[targets.sandbox]\ntransport = "direct"\nconnection = "sandbox"\n'

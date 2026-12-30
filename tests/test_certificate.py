@@ -11,7 +11,12 @@ import pytest
 
 from qlix import broker
 from qlix.cli import main
-from qlix.engine.certificate import _user_header, canonical_engine_endpoint, certificate_session
+from qlix.engine.certificate import (
+    _tls_context,
+    _user_header,
+    canonical_engine_endpoint,
+    certificate_session,
+)
 from qlix.engine.client import QlikEngineError, QlikSessionLimitError, is_not_found_error
 from qlix.engine.inspection import list_fields
 
@@ -102,7 +107,17 @@ def tls_material(tmp_path_factory):
             "-out",
             f"{name}.pem",
         )
+    for name in ("root.pem", "client.pem", "client_key.pem"):
+        (directory / name).chmod(0o600)
     return directory
+
+
+def test_tls_context_refuses_group_readable_credentials(tls_material, tmp_path):
+    directory = tmp_path / "tls"
+    shutil.copytree(tls_material, directory)
+    (directory / "client_key.pem").chmod(0o644)
+    with pytest.raises(ValueError, match="accessible by group or others"):
+        _tls_context(directory)
 
 
 @pytest.fixture

@@ -219,6 +219,7 @@ def test_reload_cli_requires_exact_noop_review_and_grant(tmp_path, monkeypatch, 
     )
     for name in ("root.pem", "client.pem", "client_key.pem"):
         (tmp_path / name).touch()
+        (tmp_path / name).chmod(0o600)
     policy = tmp_path / "policy.toml"
     template = f'''version = 1
 [targets.smoke]

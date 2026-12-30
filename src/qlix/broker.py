@@ -64,10 +64,10 @@ class BrokerBusyError(ValueError):
 def _terminal_browser_executable() -> Path:
     found = shutil.which("terminal-browser")
     if not found:
-        raise RuntimeError("terminal-browser executable not found on PATH")
+        raise ValueError("terminal-browser executable not found on PATH")
     path = Path(found).absolute()
     if not path.is_absolute():
-        raise RuntimeError("terminal-browser executable must be an absolute path")
+        raise ValueError("terminal-browser executable must be an absolute path")
     return path
 
 
@@ -1180,15 +1180,18 @@ async def serve(
                     raise ValueError("operation cancelled during broker shutdown") from None
                 raise
             except Exception as exc:
-                if isinstance(exc, QlikSessionLimitError) and not stop.is_set():
-                    state["state"] = "session-limit"  # no automatic retry
+                if isinstance(exc, QlikSessionLimitError):
+                    # The refusal happened even if shutdown was already requested;
+                    # always record the cooldown and sign-in event.
                     note_session_limit(url)
-                    if backend == "terminal-browser":
-                        # The tab belongs to the user. Retain the binding for explicit logout.
-                        with suppress(Exception):
-                            await asyncio.wait_for(close_engine(), timeout=7)
-                    else:
-                        release_browser.set()
+                    if not stop.is_set():
+                        state["state"] = "session-limit"  # no automatic retry
+                        if backend == "terminal-browser":
+                            # The tab belongs to the user. Retain the binding for explicit logout.
+                            with suppress(Exception):
+                                await asyncio.wait_for(close_engine(), timeout=7)
+                        else:
+                            release_browser.set()
                 elif (
                     type(exc).__name__
                     in ("TerminalPageUnavailableError", "CdpPageUnavailableError")

@@ -398,6 +398,22 @@ def validate_library_id(value: str | None) -> str | None:
     return value
 
 
+def effective_sheet_id(app: str, sheet_key: str, sheet: SheetSpec) -> str:
+    """The Engine ID a sheet compiles to: pinned ID, else its derived logical ID."""
+    return sheet.id or f"{app}__sheet__{sheet_key}"
+
+
+def effective_object_id(
+    app: str,
+    sheet_key: str,
+    sheet: SheetSpec,
+    object_key: str,
+    obj: ObjectSpec,
+) -> str:
+    """The Engine ID an object compiles to: pinned ID, else its derived logical ID."""
+    return obj.id or f"{effective_sheet_id(app, sheet_key, sheet)}__obj__{object_key}"
+
+
 class DimensionSpec(StrictBaseModel):
     """Specification for a field-backed, calculated, drill-down, or cyclic dimension."""
 
@@ -4427,11 +4443,11 @@ class FrontendSpec(StrictBaseModel):
         for reference in sorted(references):
             add(reference, "referenced library item")
         for sheet_key, sheet in sheet_entries:
-            sheet_id = sheet.id or f"{self.app}__sheet__{sheet_key}"
+            sheet_id = effective_sheet_id(self.app, sheet_key, sheet)
             where = f"sheets.{sheet_key}"
             add(sheet_id, where)
             for obj_key, obj in sheet.resolved_objects():
-                obj_id = obj.id or f"{sheet_id}__obj__{obj_key}"
+                obj_id = effective_object_id(self.app, sheet_key, sheet, obj_key, obj)
                 location = f"{where}.objects.{obj_key}"
                 add(obj_id, location)
                 if obj.type == "filter":

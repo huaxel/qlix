@@ -106,6 +106,29 @@ def test_missing_policy_names_the_policy_step(tmp_path, monkeypatch, capsys, std
         assert "hint:" not in captured.err
 
 
+def test_missing_terminal_browser_is_a_clean_cli_error(tmp_path, monkeypatch, capsys):
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path / "runtime"))
+    args = [
+        "connect",
+        "work",
+        "--url",
+        "https://example.invalid",
+        "--backend",
+        "terminal-browser",
+        "--browser",
+        "123-1",
+        "--target",
+        "A" * 32,
+    ]
+    assert main(args) == 1
+    captured = capsys.readouterr()
+    assert "terminal-browser executable not found on PATH" in json.loads(captured.err)["error"]
+    assert "Traceback" not in captured.err
+
+
 def test_credential_and_policy_steps_get_different_hints(tmp_path):
     from qlix.policy import CredentialFileMissing, PolicyFileMissing, ProfileFileMissing
     from qlix.terminal import diagnostic

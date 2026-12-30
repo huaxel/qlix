@@ -60,8 +60,14 @@ def _key_password() -> str:
 def _tls_context(directory: Path) -> ssl.SSLContext:
     # ssl reports a missing PEM as a bare errno; name the file the operator must supply.
     for name in ("root.pem", "client.pem", "client_key.pem"):
-        if not (directory / name).is_file():
-            raise ValueError(f"Certificate file is missing: {directory / name}")
+        path = directory / name
+        if not path.is_file():
+            raise ValueError(f"Certificate file is missing: {path}")
+        if path.stat().st_mode & 0o077:
+            raise ValueError(
+                f"PEM credential file {path} is accessible by group or others; "
+                "it must be readable only by its owner."
+            )
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.load_verify_locations(cafile=directory / "root.pem")
     context.load_cert_chain(directory / "client.pem", directory / "client_key.pem", _key_password)

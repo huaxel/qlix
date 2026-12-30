@@ -110,6 +110,27 @@ def test_python_refusal_starts_shared_cooldown(fake_browser: dict[str, Any]) -> 
     assert fake_browser["launches"] == 1
 
 
+def test_unhandled_rpc_refusal_records_one_session_limit_event(
+    fake_browser: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from qlix import signin_log
+
+    transport = qlik_engine.BrowserEngineTransport
+    monkeypatch.setattr(transport, "open", AsyncMock())
+    monkeypatch.setattr(transport, "close", AsyncMock())
+    monkeypatch.setattr(
+        transport, "rpc", AsyncMock(side_effect=qlik_engine.QlikSessionLimitError("refused"))
+    )
+
+    async def run() -> None:
+        with pytest.raises(qlik_engine.QlikSessionLimitError):
+            async with qlik_engine.engine_session(BASE) as session:
+                await session.open_doc("app-id")
+
+    asyncio.run(run())
+    assert len(signin_log.summary(3600)["session_limit_events"]) == 1
+
+
 def test_handled_rpc_refusal_starts_shared_cooldown(
     fake_browser: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -135,6 +156,8 @@ def test_handled_rpc_refusal_starts_shared_cooldown(
 
 
 def test_handled_nested_refusal_starts_shared_cooldown(fake_browser: dict[str, Any]) -> None:
+    from qlix import signin_log
+
     async def run() -> None:
         async with qlik_engine.browser_page(BASE):
             with pytest.raises(qlik_engine.QlikSessionLimitError, match="refused"):
@@ -146,6 +169,7 @@ def test_handled_nested_refusal_starts_shared_cooldown(fake_browser: dict[str, A
 
     asyncio.run(run())
     assert fake_browser["launches"] == 1
+    assert len(signin_log.summary(3600)["session_limit_events"]) == 1
 
 
 def test_nested_pages_reuse_one_sign_in(fake_browser: dict[str, Any]) -> None:
@@ -189,6 +213,63 @@ def test_nested_page_for_another_server_is_refused(fake_browser: dict[str, Any])
     with pytest.raises(qlik_engine.QlikEngineError, match="another base URL"):
         asyncio.run(run())
     assert fake_browser["log"][-2:] == ["main:logout", "context:close"]
+
+
+@pytest.mark.parametrize("primary", [ValueError("primary failure"), asyncio.CancelledError()])
+def test_context_cleanup_error_does_not_replace_the_primary_error(
+    fake_browser: dict[str, Any], monkeypatch: pytest.MonkeyPatch, primary: BaseException
+) -> None:
+    async def open_authenticated_page(_playwright: Any, _base: str) -> tuple[Any, Any]:
+        context = FakeContext(fake_browser["log"])
+
+        async def failing_close() -> None:
+            fake_browser["log"].append("context:close")
+            raise RuntimeError("teardown failed")
+
+        context.close = failing_close  # type: ignore[method-assign]
+        return context, FakePage(fake_browser["log"], "main")
+
+    monkeypatch.setattr(auth, "open_authenticated_page", open_authenticated_page)
+
+    async def run() -> None:
+        async with qlik_engine.browser_page(BASE):
+            raise primary
+
+    with pytest.raises(type(primary)) as raised:
+        asyncio.run(run())
+    assert raised.value is primary
+    assert fake_browser["log"][-2:] == ["main:logout", "context:close"]
+
+
+def test_cancellation_during_context_close_is_not_swallowed(
+    fake_browser: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    close_started = asyncio.Event()
+
+    async def open_authenticated_page(_playwright: Any, _base: str) -> tuple[Any, Any]:
+        context = FakeContext(fake_browser["log"])
+
+        async def slow_close() -> None:
+            close_started.set()
+            await asyncio.Event().wait()
+
+        context.close = slow_close  # type: ignore[method-assign]
+        return context, FakePage(fake_browser["log"], "main")
+
+    monkeypatch.setattr(auth, "open_authenticated_page", open_authenticated_page)
+
+    async def run() -> None:
+        async def page_run() -> None:
+            async with qlik_engine.browser_page(BASE):
+                pass
+
+        task = asyncio.create_task(page_run())
+        await close_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
 
 
 def test_failed_logout_still_closes_the_browser() -> None:

@@ -13,6 +13,30 @@ APP = "00000000-0000-0000-0000-000000000001"
 BASE = "https://example.invalid/proxy"
 
 
+def test_ui_manifest_uses_pinned_sheet_and_object_ids():
+    from qlix.dsl.compiler import compile_spec
+    from qlix.dsl.spec import load_yaml_file, parse_spec
+    from qlix.dsl.ui_acceptance import compile_ui_acceptance, load_ui_acceptance
+
+    data = load_yaml_file(EXAMPLES / "synthetic-smoke.yaml")
+    data["sheets"]["pilot"]["id"] = "sheet-live-id"
+    data["sheets"]["pilot"]["objects"]["constant"]["id"] = "kpi-live-id"
+    spec = parse_spec(data)
+    suite = load_ui_acceptance(EXAMPLES / "synthetic-smoke-ui.yaml")
+    manifest = compile_ui_acceptance(spec, suite, BASE, APP)
+    compiled = compile_spec(spec)
+    assert compiled["sheets"][0]["id"] == "sheet-live-id"
+    assert manifest["startSheet"] == "sheet-live-id"
+    assert manifest["steps"][0]["readyObject"] == "kpi-live-id"
+    assert manifest["steps"][0]["values"][0]["id"] == "kpi-live-id"
+    assert manifest["steps"][0]["texts"][0]["id"] == "sheet-live-id__obj__series"
+    assert manifest["sheetObjects"]["sheet-live-id"] == [
+        "kpi-live-id",
+        "sheet-live-id__obj__series",
+        "sheet-live-id__obj__rows",
+    ]
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is required")
 def test_runner_requires_valid_manifest_before_loading_driver(tmp_path, capsys):
     manifest, driver, report = (tmp_path / name for name in ("manifest", "driver.mjs", "report"))

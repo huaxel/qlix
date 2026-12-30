@@ -252,6 +252,51 @@ def test_unclosed_sign_in_from_dead_process_is_flagged(
     assert statuses == {"gone": "no logout recorded; may hold a slot", "live": "open"}
 
 
+def test_summary_reads_both_log_files_under_one_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(signin_log, "MAX_LOG_BYTES", 500)
+    signin_log.record("sign-in", id="old", endpoint="e", backend="b")
+    started = tmp_path / "writer-started"
+    writer = textwrap.dedent(
+        """
+        import os
+        from pathlib import Path
+        from qlix import signin_log
+        signin_log.MAX_LOG_BYTES = 500
+        Path(os.environ["WRITER_STARTED"]).write_text("1")
+        signin_log.record("sign-in", id="new", endpoint="x" * 600, backend="b")
+        """
+    )
+    env = _probe_env(tmp_path, QLIX_RUNTIME_DIR=str(tmp_path), WRITER_STARTED=str(started))
+    original_read_text = Path.read_text
+    process: subprocess.Popen[str] | None = None
+
+    def read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal process
+        if path == tmp_path / signin_log.LOG_NAME and process is None:
+            process = subprocess.Popen(
+                [sys.executable, "-c", writer], env=env, text=True, stdout=subprocess.PIPE
+            )
+            deadline = time.monotonic() + 10
+            while not started.exists():
+                if time.monotonic() >= deadline:
+                    raise AssertionError("writer did not start")
+                time.sleep(0.01)
+            time.sleep(0.2)
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    try:
+        report = signin_log.summary(3600)
+        assert {row["id"] for row in report["sign_ins"]} == {"old"}
+    finally:
+        if process is not None:
+            process.wait(timeout=30)
+    assert "new" in {row["id"] for row in signin_log.summary(3600)["sign_ins"]}
+
+
 def test_log_rotates_instead_of_growing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("QLIX_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(signin_log, "MAX_LOG_BYTES", 400)

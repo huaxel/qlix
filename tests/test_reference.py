@@ -220,6 +220,34 @@ def test_ref_sync_cli_writes_a_reference(tmp_path, monkeypatch, capsys):
     assert [entry.name for entry in reference.functions] == ["fAbs", "Rank"]
 
 
+def test_ref_sync_direct_engine_error_is_a_cli_error(tmp_path, monkeypatch, capsys):
+    from contextlib import asynccontextmanager
+
+    from qlix.engine import certificate
+    from qlix.engine.client import QlikEngineError
+
+    config = tmp_path / "config"
+    (config / "qlix").mkdir(parents=True)
+    (config / "qlix" / "config.toml").write_text(
+        '[direct.work]\nengine_url = "wss://engine.invalid:4747"\ncert_dir = "/private"\n'
+        'user_directory = "dir"\nuser_id = "user"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+
+    @asynccontextmanager
+    async def failing_session(*_args, **_kwargs):
+        raise QlikEngineError("Engine refused the function catalogue.")
+        yield
+
+    monkeypatch.setattr(certificate, "certificate_session", failing_session)
+    output = tmp_path / "functions.json"
+    assert main(["ref", "sync", "--profile", "work", "-o", str(output)]) == 1
+    captured = capsys.readouterr()
+    assert "Engine refused the function catalogue." in json.loads(captured.err)["error"]
+    assert not output.exists()
+
+
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_ref_import_replays_qix_capture_without_a_broker(tmp_path, monkeypatch, capsys, wrapped):
     monkeypatch.setattr("qlix.broker.ask", lambda *a, **k: pytest.fail("must run offline"))

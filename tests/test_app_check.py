@@ -562,6 +562,7 @@ def direct_policy(tmp_path, cert_dir, *, credentials=True):
         cert_dir.mkdir(parents=True, exist_ok=True)
         for name in ("root.pem", "client.pem", "client_key.pem"):
             (cert_dir / name).touch()
+            (cert_dir / name).chmod(0o600)
     directory = tmp_path / "trusted"
     directory.mkdir(exist_ok=True)
     path = directory / "policy.toml"

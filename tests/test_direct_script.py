@@ -25,6 +25,7 @@ def direct(tmp_path, monkeypatch):
     cert_dir.mkdir()
     for name in ("root.pem", "client.pem", "client_key.pem"):
         (cert_dir / name).touch()
+        (cert_dir / name).chmod(0o600)
     source = repo / "load.qvs"
     source.write_text(AFTER)
     (repo / "sheet.yaml").touch()

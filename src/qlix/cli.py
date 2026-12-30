@@ -986,6 +986,7 @@ async def _direct(args: argparse.Namespace) -> Any:
     direct_scope = {
         "transport": "direct",
         "engine_url": target.engine_url,
+        "cert_dir": str(target.cert_dir),
         "user_directory": target.user_directory,
         "user_id": target.user_id,
         "connect_ip": target.connect_ip,
@@ -1349,6 +1350,7 @@ def _ref(args: argparse.Namespace) -> Any:
     if args.profile is not None:
         from .direct_config import load_direct_profile
         from .engine.certificate import certificate_session
+        from .engine.client import QlikEngineError
         from .engine.functions import read_function_catalogue
 
         profile = load_direct_profile(args.profile)
@@ -1363,7 +1365,10 @@ def _ref(args: argparse.Namespace) -> Any:
             ) as session:
                 return await read_function_catalogue(session)
 
-        catalogue = asyncio.run(read())
+        try:
+            catalogue = asyncio.run(read())
+        except QlikEngineError as exc:
+            raise ValueError(str(exc)) from exc
     else:
         from . import broker
         from .inventory_setup import broker_name

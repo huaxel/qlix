@@ -893,6 +893,28 @@ test("conflicting tab actions and cross-sheet panel IDs are rejected before brow
   assert.throws(() => validateManifest(wrongSheet));
 });
 
+test("pinned engine IDs are accepted through the explicit sheetObjects map", () => {
+  const pinnedSheet = "sheet-live-id", pinnedObj = "kpi-live-id";
+  const sheetObjects = {[pinnedSheet]: [pinnedObj], "other-sheet-id": ["other-object-id"]};
+  const pinned = manifest({
+    startSheet: pinnedSheet,
+    sheetObjects,
+    steps: [step("check", {sheet: pinnedSheet, expectSheet: pinnedSheet,
+      readyObject: pinnedObj, values: [{id: pinnedObj, text: "1"}]})],
+    cleanup: [step("cleanup", {sheet: pinnedSheet, expectSheet: pinnedSheet,
+      readyObject: pinnedObj, values: [{id: pinnedObj, text: "1"}], click: null})],
+  });
+  assert.doesNotThrow(() => validateManifest(pinned));
+  const crossSheet = structuredClone(pinned);
+  crossSheet.steps[0].values[0].id = "other-object-id";
+  assert.throws(() => validateManifest(crossSheet));
+  const unknownSheet = structuredClone(pinned);
+  unknownSheet.startSheet = "missing-sheet-id";
+  assert.throws(() => validateManifest(unknownSheet));
+  assert.throws(() => validateManifest({...manifest(), sheetObjects: null}));
+  assert.throws(() => validateManifest({...manifest(), sheetObjects: []}));
+});
+
 
 test("overflow tabs use the native menu once and preserve active-panel checks", async () => {
   const tab = fakeNativeTab({overflow: true});

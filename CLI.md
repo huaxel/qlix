@@ -901,8 +901,9 @@ The target's trusted policy must grant both `read` and `script_syntax`. The
 latter permits staging the candidate in a separate transient Engine app only;
 it neither grants `script_save` nor permits a reload. SSO checks the policy
 endpoint and app UUID in the receiving broker. For PEM, the certificate files
-must be outside the tracked workspace. This adds SSO planning only; it does
-not change `script apply` routing or write permissions.
+must be outside the tracked workspace and accessible only by their owner. This
+adds SSO planning only; it does not change `script apply` routing or write
+permissions.
 
 For a combined review, use `app plan --check-script-syntax` with the same
 policy grants. A syntax rejection exits **2** before the persistent app is

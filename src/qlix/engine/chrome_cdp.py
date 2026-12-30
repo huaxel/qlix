@@ -224,7 +224,7 @@ class CdpPage:
         self._next_id = 0
         self._send_lock = asyncio.Lock()
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
-        self._read_error: CdpPageError | None = None
+        self._read_error: CdpPageUnavailableError | None = None
         self._session_id: str | None = None
         self._target_id: str | None = None
 
@@ -367,6 +367,11 @@ class CdpPage:
             raise CdpPageError("Multiple matching Chrome tabs; keep one intended Hub tab open.")
         return candidates[0][1]
 
+    def _fail_pending(self, error: CdpPageUnavailableError) -> None:
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(CdpPageUnavailableError(str(error)))
+
     async def _read_loop(self) -> None:
         try:
             while True:
@@ -382,9 +387,7 @@ class CdpPage:
         except Exception:
             error = CdpPageUnavailableError("Chrome CDP connection closed.")
             self._read_error = error
-            for future in self._pending.values():
-                if not future.done():
-                    future.set_exception(CdpPageUnavailableError(str(error)))
+            self._fail_pending(error)
 
     async def _send(
         self,
@@ -408,7 +411,13 @@ class CdpPage:
                     if self._socket is None:
                         raise CdpPageUnavailableError("Chrome CDP connection is not open.")
                     self._pending[msg_id] = future
-                    await self._socket.send(json.dumps(payload))
+                    try:
+                        await self._socket.send(json.dumps(payload))
+                    except Exception as exc:
+                        error = CdpPageUnavailableError("Chrome CDP connection closed.")
+                        self._read_error = error
+                        self._fail_pending(error)
+                        raise error from exc
                 reply = await future
         except TimeoutError as exc:
             raise CdpPageError(f"Chrome CDP request {method} timed out.") from exc
@@ -474,6 +483,11 @@ class CdpPage:
         if session_id is not None and self._socket is not None and self._read_error is None:
             with suppress(Exception):
                 await self._send("Target.detachFromTarget", {"sessionId": session_id}, timeout=2)
+        error = self._read_error
+        if error is None:
+            error = CdpPageUnavailableError("Chrome CDP connection closed.")
+            self._read_error = error
+        self._fail_pending(error)
         reader = self._reader
         self._reader = None
         if reader is not None:

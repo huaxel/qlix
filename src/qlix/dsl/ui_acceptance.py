@@ -30,6 +30,8 @@ from .spec import (
     ObjectSpec,
     StrictBaseModel,
     ValidationError,
+    effective_object_id,
+    effective_sheet_id,
     load_yaml_file,
     validate_identifier,
 )
@@ -493,7 +495,16 @@ def compile_ui_acceptance(
     def sheet(key: str) -> str:
         if key not in spec.sheets:
             raise ValidationError("UI acceptance references an undefined sheet.")
-        return f"{spec.app}__sheet__{key}"
+        return effective_sheet_id(spec.app, key, spec.sheets[key])
+
+    def object_id(sheet_key: str, key: str) -> str:
+        if sheet_key not in spec.sheets:
+            raise ValidationError("UI acceptance references an undefined sheet.")
+        sheet_spec = spec.sheets[sheet_key]
+        objects = dict(sheet_spec.resolved_objects())
+        if key not in objects:
+            raise ValidationError("UI acceptance references an undefined object.")
+        return effective_object_id(spec.app, sheet_key, sheet_spec, key, objects[key])
 
     def obj(
         sheet_key: str, key: str, required_type: str | tuple[str, ...]
@@ -503,7 +514,7 @@ def compile_ui_acceptance(
         allowed_types = (required_type,) if isinstance(required_type, str) else required_type
         if key not in objects or objects[key].type not in allowed_types:
             raise ValidationError("UI acceptance target is missing or has the wrong object type.")
-        return objects[key], f"{sheet(sheet_key)}__obj__{key}"
+        return objects[key], object_id(sheet_key, key)
 
     def tab_selection(sheet_key: str, selection: UiTabSelection) -> dict[str, Any]:
         container, container_id = obj(sheet_key, selection.container, CONTAINER_OBJECT_TYPES)
@@ -516,11 +527,9 @@ def compile_ui_acceptance(
         return {
             "id": container_id,
             "label": selected.label,
-            "activeId": f"{sheet(sheet_key)}__obj__{selected.object}",
+            "activeId": object_id(sheet_key, selected.object),
             "inactiveIds": [
-                f"{sheet(sheet_key)}__obj__{tab.object}"
-                for tab in tabs
-                if tab.object != selected.object
+                object_id(sheet_key, tab.object) for tab in tabs if tab.object != selected.object
             ],
         }
 
@@ -575,7 +584,13 @@ def compile_ui_acceptance(
         ]
         if not target_objects:
             raise ValidationError("UI acceptance requires a rendered object on the target sheet.")
-        result["readyObject"] = f"{sheet(target)}__obj__{target_objects[0][0]}"
+        result["readyObject"] = effective_object_id(
+            spec.app,
+            target,
+            spec.sheets[target],
+            target_objects[0][0],
+            target_objects[0][1],
+        )
         if step.click is not None:
             button, key = obj(step.sheet, step.click, "button")
             result["click"] = {
@@ -615,7 +630,7 @@ def compile_ui_acceptance(
                 raise ValidationError("UI text assertion references an undefined object.")
             result["texts"].append(
                 {
-                    "id": f"{sheet(target)}__obj__{text_check.object}",
+                    "id": object_id(target, text_check.object),
                     "text": text_check.text,
                 }
             )
@@ -682,4 +697,11 @@ def compile_ui_acceptance(
         "startSheet": start,
         "steps": sequences[0],
         "cleanup": sequences[1],
+        "sheetObjects": {
+            effective_sheet_id(spec.app, key, sheet): [
+                effective_object_id(spec.app, key, sheet, obj_key, obj)
+                for obj_key, obj in sheet.resolved_objects()
+            ]
+            for key, sheet in spec.sheets.items()
+        },
     }

@@ -163,7 +163,7 @@ Replace `apps` with `sheets --app UUID` or `fields --app UUID`.
 - Direct mode verifies the Engine TLS certificate and hostname. It never uses an HTTP proxy, follows redirects, starts a browser, or falls back to SSO.
 - It opens one socket per command and exposes only these read commands. It does not support QRS, writes, or named broker connections.
 - The server still determines what the asserted Qlik identity can access. The certificate is not itself a read-only credential.
-- It does not load PFX bundles or encrypted PEM keys; request a PEM export provisioned under your organization's secret-handling policy.
+- It does not load PFX bundles or encrypted PEM keys; request a PEM export provisioned under your organization's secret-handling policy. The PEM files must be readable and writable only by their owner (for example mode `0600`); group- or world-accessible credentials are refused.
 
 If the Engine hostname is not locally resolvable, pass `--connect-ip 192.0.2.10` with the IP your administrator supplied. Keep the approved hostname in `--engine-url`: the override changes only the TCP destination, not the TLS or WebSocket hostname, and does not change DNS or the system hosts file.
 
@@ -516,7 +516,7 @@ combined with `--target`.
 
 - Policy lives in `$XDG_CONFIG_HOME/qlix/policy.toml`, or at the absolute path in `QLIX_POLICY_FILE` for CI. A policy inside the Qlikfile's directory or Git worktree is refused.
 - SSO targets name an existing broker connection and its exact endpoint. The receiving broker re-checks that endpoint before opening an Engine session, so a reconnect between requests cannot redirect the check.
-- Direct targets name a `[direct.NAME]` profile or carry inline `engine_url`/`cert_dir`/`user_directory`/`user_id`/`connect_ip` settings. Every direct operation — reads included — requires `root.pem`, `client.pem` and `client_key.pem` to exist outside the tracked directory and the checkout, and to be owner-writable only; a checkout cannot name its own credentials.
+- Direct targets name a `[direct.NAME]` profile or carry inline `engine_url`/`cert_dir`/`user_directory`/`user_id`/`connect_ip` settings. Every direct operation — reads included — requires `root.pem`, `client.pem` and `client_key.pem` to exist outside the tracked directory and the checkout, and to be readable and writable only by their owner; a checkout cannot name its own credentials.
 - Target-aware adapters implement `read`; the direct adapter also implements the guarded `script_save`, `reload`, `frontend_apply`, and separate `frontend_retire` workflows below. Grants are independent of adapter support. Start with `read` and grant additional operations only where intended. `app check` never saves, reloads, or otherwise mutates the app. Transport identifies how to connect, not what an identity may do: trusted policy limits `qlix`, and Qlik enforces its own permissions. The [backlog](BACKLOG.md#architectural-principles) describes how guarded writes will extend this boundary.
 
 See [the example manifest](examples/Qlikfile.toml) and [example policy](examples/policy.example.toml).

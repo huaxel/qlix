@@ -195,6 +195,12 @@ class EngineSession:
                 raise CdpPageUnavailableError('Chrome CDP connection closed.')
             if os.environ.get('FAKE_SESSION_LIMIT'):
                 raise QlikSessionLimitError('session limit reached (code 1001)')
+            if os.environ.get('FAKE_BLOCK_THEN_SESSION_LIMIT'):
+                home = Path(os.environ['HOME'])
+                (home / 'rpc-started').touch()
+                while not (home / 'release-rpc').exists():
+                    await asyncio.sleep(0.01)
+                raise QlikSessionLimitError('session limit reached (code 1001)')
             if os.environ.get('FAKE_BLOCK_RPC'):
                 home = Path(os.environ['HOME'])
                 (home / 'rpc-started').touch()
@@ -810,6 +816,31 @@ class Lifecycle(unittest.TestCase):
                 self._wait_until(lambda: not self._call(env, "connections"))
                 self.assertTrue((p / "engine-closed").exists())
                 self.assertEqual((p / "cleanups").read_text(), "cleanup\n")
+            finally:
+                if self._call(env, "connections"):
+                    self._call(env, "disconnect", "work")
+
+    def test_session_limit_during_shutdown_still_records_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            env = make_env(tmp, FAKE_BLOCK_THEN_SESSION_LIMIT="1")
+            url = "https://example.invalid/proxy"
+            status = self._call(env, "connect", "work", "--url", url, "--wait")
+            pid = status["pid"]
+            try:
+                with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                    fut = pool.submit(self._call, env, "apps", ok=False)
+                    try:
+                        self._wait_until((p / "rpc-started").exists)
+                        os.kill(pid, signal.SIGTERM)
+                    finally:
+                        (p / "release-rpc").touch()
+                    error = fut.result()
+                self.assertIn("QlikSessionLimitError", error["error"])
+                self._wait_until(lambda: not self._call(env, "connections"))
+                self.assertEqual(len(list((p / "runtime").glob("*.session-limit"))), 1)
+                sign_ins = self._call(env, "sign-ins")
+                self.assertEqual(len(sign_ins["session_limit_events"]), 1)
             finally:
                 if self._call(env, "connections"):
                     self._call(env, "disconnect", "work")

@@ -222,6 +222,40 @@ def test_direct_inventory_cache_reuses_apps_and_sheets(
     assert calls == ["apps", "sheets"]
 
 
+def test_direct_cache_key_includes_cert_dir(isolated_cache, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    config = tmp_path / "qlix"
+    config.mkdir()
+    config_path = config / "config.toml"
+    template = (
+        '[direct.work]\nengine_url = "wss://private.invalid:4747"\ncert_dir = "{cert}"\n'
+        'user_directory = "dir"\nuser_id = "user"\n'
+    )
+    config_path.write_text(template.format(cert="/first"), encoding="utf-8")
+    calls: list[str] = []
+
+    class Session:
+        pass
+
+    @asynccontextmanager
+    async def direct(_url, cert_dir, *, app=None, **_):
+        calls.append(str(cert_dir))
+        yield Session()
+
+    async def list_apps(_session):
+        return [{"id": str(APP), "name": "Finance"}]
+
+    monkeypatch.setattr(certificate, "certificate_session", direct)
+    monkeypatch.setattr(inspection, "list_apps", list_apps)
+    monkeypatch.setenv("QLIX_CACHE_TTL", "300")
+    assert main(["direct", "--profile", "work", "apps"]) == 0
+    capsys.readouterr()
+    config_path.write_text(template.format(cert="/second"), encoding="utf-8")
+    assert main(["direct", "--profile", "work", "apps"]) == 0
+    assert json.loads(capsys.readouterr().out) == [{"id": str(APP), "name": "Finance"}]
+    assert calls == ["/first", "/second"]
+
+
 def test_cache_cli_tty_formatting(isolated_cache, monkeypatch, capsys):
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
